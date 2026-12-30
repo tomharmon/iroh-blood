@@ -68,6 +68,17 @@ test "an endpoint is found by what it publishes" {
             let serving = fork { serve_packets(listener, store) ?? () }
             defer serving.join_ok()
             defer token.cancel()
+            let direct = PkarrClient { url: url.clone() }
+            let relay = iroh.base.RelayUrl.parse("https://relay.test")?
+            let key = iroh.base.SecretKey.from_bytes([8; 32])
+            let mine = iroh.dns.EndpointInfo.new(key.public())
+            mine.add(.Relay(relay))
+            let signed = try mine.sign(key, 5, 30)
+            key.wipe()
+            assert (try direct.resolve(mine.id)) is .Err(.NotFound)
+            direct.publish(signed?)?
+            assert iroh.dns.EndpointInfo.from_packet(direct.resolve(mine.id)?)? == mine
+            assert (try PkarrClient { url: "nowhere" }.resolve(mine.id)) is .Err(.BadUrl)
             run() {
                 let lookups: Vec<Lookup> = [.Pkarr(PkarrOptions { url: url.clone(), filter: .All })]
                 let server = Endpoint.bind(Options { lookups: lookups.clone(), user_data: .Some(iroh.dns.UserData.new("hi")?), ..loopback_options("echo") })?
