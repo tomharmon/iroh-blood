@@ -49,10 +49,24 @@ struct Seat {
     closing_at: Option<u64>
     /// The network changed under its sockets.
     wants_new_sockets: bool
+    /// Addresses the application vouches for, and the one that the router forwards to us.
+    external: Vec<iroh.base.IpPort>
+    portmapped: Option<iroh.base.IpPort>
+    /// The latest report on the network.
+    report: Option<Report>
+    /// The application says that the network has changed, or something else calls for a new report.
+    is_shaken: bool
+    is_survey_due: bool
+    /// What came in for the report under way, and how many tasks are still at it.
+    findings: Vec<Finding>
+    asking: u64
 }
 
 fn new_seat(options: Options, relays: iroh.relay.RelayMap, bound: Vec<iroh.base.IpPort>) -> Seat {
-    Seat { options: options.clone(), relays: relays.clone(), bound: bound.clone(), closing_at: .None, wants_new_sockets: false }
+    Seat {
+        options: options.clone(), relays: relays.clone(), bound: bound.clone(), closing_at: .None, wants_new_sockets: false
+        external: options.external_addrs.clone(), portmapped: .None, report: .None, is_shaken: false, is_survey_due: false, findings: [], asking: 0
+    }
 }
 
 pub struct State {
@@ -120,6 +134,7 @@ fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base
     s.sockets.push_linear(move sockets)
     s.socket_owners.push(id)
     s.job(.Drive(id))
+    s.job(.Survey(id))
     id
 }
 

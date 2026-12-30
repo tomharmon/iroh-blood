@@ -47,3 +47,38 @@ test "endpoints without sockets talk over a relay" {
         }?
     }
 }
+
+test "endpoints find their home relay and meet there, then directly" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open, iroh.relay.Switchboard.Live
+        iroh.relay.Gate.Open
+    } {
+        with_relay { url =>
+            run() {
+                let relays = RelayMode.Only(iroh.relay.RelayMap.of([iroh.relay.RelayConfig { url: url.clone(), quic_port: .None, auth_token: .None }]))
+                let server = Endpoint.bind(Options { alpns: [b"echo".to_vec()], relays: relays.clone(), ..direct_options() })?
+                let client = Endpoint.bind(Options { relays, ..direct_options() })?
+                assert server.wait_online()?
+                let .Some(home) = server.home_relay() else { fail Unmet.NotOnline }
+                assert home.url == url && home.status == .Connected
+                let .Some(report) = server.report() else { fail Unmet.NotOnline }
+                assert report.latency(url).is_some() && report.captive_portal == .Some(false)
+                scope {
+                    let serving = fork { server.serve { c => echo(c) } }
+                    defer serving.join_ok()
+                    defer server.close() ?? ()
+                    let c = client.connect(iroh.base.EndpointAddr.new(server.id()).with_relay(url.clone()), b"echo")?
+                    let deadline = iroh.net.after_ms(5_000)
+                    while !c.paths().any({ p => p.addr.is_ip() && p.is_selected }) && iroh.net.now_ns() < deadline { let _ = doze(client.number, 10) }
+                    assert c.paths().any({ p => p.addr.is_ip() && p.is_selected })
+                    let (send, recv) = c.open_bi()?
+                    send.write(b"over there")?
+                    send.finish()?
+                    assert recv.read_to_end(100)? == b"over there".to_vec()
+                }
+            }
+        }?
+    }
+}
+
+enum Unmet { NotOnline }

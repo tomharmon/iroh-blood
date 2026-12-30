@@ -146,6 +146,7 @@ struct Node {
     places: Places
     remotes: Map<iroh.base.EndpointId, Remote>
     links: Map<u64, Link>
+    soundings: Map<u64, Sounding>
     direct: Vec<DirectAddr>
     home: Option<iroh.base.RelayUrl>
     lines: Map<iroh.base.RelayUrl, RelayLine>
@@ -187,7 +188,7 @@ fn Node.new(o: NodeOptions) -> Node {
     for t in o.custom { custom.insert(t, std.VecDeque.new()) }
     Node {
         id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed })
-        places: Places.new(), remotes: Map.new(), links: Map.new(), direct: [], home: .None, lines: Map.new()
+        places: Places.new(), remotes: Map.new(), links: Map.new(), soundings: Map.new(), direct: [], home: .None, lines: Map.new()
         policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
         udp: std.VecDeque.new(), custom: move custom, visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
         network: 0, is_closing: false, metrics: Metrics {}
@@ -548,6 +549,7 @@ priv fn Node.settle(mut n: Node, now: u64) -> bool {
                 }
             }
             .Gone(id) => {
+                if n.soundings.remove(id.raw).is_some() { n.tell(.Surveyor) }
                 n.leave(now, id.raw)
                 n.tell(.Whole(id.raw))
                 n.tell(.Endpoint)
@@ -560,6 +562,7 @@ priv fn Node.settle(mut n: Node, now: u64) -> bool {
 
 priv fn Node.on_event(mut n: Node, now: u64, id: iroh.quic.ConnId, event: iroh.quic.Event) {
     let raw = id.raw
+    if n.on_sounding(raw, event) { return }
     match event {
         .Connected => {
             n.enter(now, id)

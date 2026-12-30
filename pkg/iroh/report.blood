@@ -1,5 +1,7 @@
 namespace iroh
 
+// What the network around us is like, worked out from measurements. No I/O in here; `survey` does that.
+
 /// How we know that we can be reached at an address.
 @derive(Copy, Eq, Show)
 pub enum AddrSource {
@@ -21,4 +23,185 @@ pub enum AddrSource {
 pub struct DirectAddr {
     pub addr: iroh.base.IpPort
     pub source: AddrSource
+}
+
+/// How the distance to a relay was measured.
+@derive(Copy, Eq, Show)
+pub enum Probe { Https, QuicV4, QuicV6 }
+
+@derive(Eq)
+pub struct Latency {
+    pub relay: iroh.base.RelayUrl
+    pub probe: Probe
+    /// The round trip in microseconds.
+    pub rtt: u64
+}
+
+/// Where a relay sees us.
+struct Sighting {
+    relay: iroh.base.RelayUrl
+    at: iroh.base.IpPort
+    rtt: u64
+}
+
+/// What we found out about our place in the network.
+@derive(Eq)
+pub struct Report {
+    /// Whether QUIC got through to some relay, by either version of IP.
+    pub udp_v4: bool = false
+    pub udp_v6: bool = false
+    /// Our public address and port, as the nearest relay sees them.
+    pub global_v4: Option<iroh.base.IpPort> = .None
+    pub global_v6: Option<iroh.base.IpPort> = .None
+    /// Whether different relays see us at different addresses. That makes direct connections hard.
+    /// `.None` if we could not ask two of them.
+    pub mapping_varies_v4: Option<bool> = .None
+    pub mapping_varies_v6: Option<bool> = .None
+    pub latencies: Vec<Latency> = []
+    /// The relay that suits us best.
+    pub preferred: Option<iroh.base.RelayUrl> = .None
+    /// Whether something between us and the internet makes us log in first, if we asked.
+    pub captive_portal: Option<bool> = .None
+}
+
+/// Whether datagrams get out at all.
+pub fn Report.has_udp(r: Report) -> bool { r.udp_v4 || r.udp_v6 }
+
+/// The shortest round trip to a relay, in microseconds, by whatever means.
+pub fn Report.latency(r: Report, relay: iroh.base.RelayUrl) -> Option<u64> {
+    let best: Option<u64> = .None
+    for l in r.latencies { if l.relay == relay { best = earlier(best, .Some(l.rtt)) } }
+    best
+}
+
+/// Puts together what was measured.
+fn Report.of(sightings: Vec<Sighting>, https: Vec<(iroh.base.RelayUrl, u64)>, captive_portal: Option<bool>) -> Report {
+    let v4 = sightings.filter { s => !s.at.is_v6() }
+    let v6 = sightings.filter { s => s.at.is_v6() }
+    let latencies: Vec<Latency> = []
+    for s in sightings {
+        latencies.push(Latency { relay: s.relay.clone(), probe: if s.at.is_v6() { .QuicV6 } else { .QuicV4 }, rtt: s.rtt })
+    }
+    for h in https { latencies.push(Latency { relay: h.0.clone(), probe: .Https, rtt: h.1 }) }
+    Report {
+        udp_v4: !v4.is_empty(), udp_v6: !v6.is_empty(), global_v4: nearest(v4), global_v6: nearest(v6)
+        mapping_varies_v4: varies(v4), mapping_varies_v6: varies(v6), latencies, captive_portal
+    }
+}
+
+priv fn nearest(seen: Vec<Sighting>) -> Option<iroh.base.IpPort> {
+    let best: Option<Sighting> = .None
+    for s in seen { if (if best is .Some(b) { s.rtt < b.rtt } else { true }) { best = .Some(s.clone()) } }
+    if best is .Some(b) { .Some(b.at) } else { .None }
+}
+
+priv fn varies(seen: Vec<Sighting>) -> Option<bool> {
+    if seen.len() < 2 { return .None }
+    .Some(seen.any({ s => s.at != seen[0].at }))
+}
+
+/// How long reports count when choosing a relay, and how often to look at all relays again.
+priv const MEMORY_US: u64 = 300_000_000
+
+/// The reports of the last few minutes.
+struct History {
+    past: Vec<(u64, Report)>
+    full_at: Option<u64>
+}
+
+fn History.new() -> History { History { past: [], full_at: .None } }
+
+priv fn History.latest(h: History) -> Option<Report> {
+    if h.past.is_empty() { return .None }
+    .Some(h.past[h.past.len() - 1].1.clone())
+}
+
+/// Whether it is time to ask all relays, rather than only refresh what we know.
+fn History.wants_full(h: History, now: u64, is_major: bool) -> bool {
+    if is_major { return true }
+    let .Some(at) = h.full_at else { return true }
+    if now > at + MEMORY_US { return true }
+    // Whoever sat behind a login page may have logged in by now.
+    if h.latest() is .Some(last) { last.captive_portal == .Some(true) && !last.has_udp() } else { true }
+}
+
+/// Completes a new report with what it takes earlier ones to say, and keeps it.
+fn History.conclude(mut h: History, now: u64, report: Report, is_full: bool) -> Report {
+    let out = report.clone()
+    let last = h.latest()
+    // What the network was like before a full look may no longer be so.
+    if !is_full { if last is .Some(l) {
+        if out.mapping_varies_v4.is_none() { out.mapping_varies_v4 = l.mapping_varies_v4 }
+        if out.mapping_varies_v6.is_none() { out.mapping_varies_v6 = l.mapping_varies_v6 }
+        if out.captive_portal.is_none() { out.captive_portal = l.captive_portal }
+    } }
+    if is_full { h.full_at = .Some(now) }
+    h.past.retain { p => p.0 + MEMORY_US >= now }
+    let previous: Option<iroh.base.RelayUrl> = if last is .Some(l) { l.preferred.clone() } else { .None }
+    out.preferred = h.prefer(out, previous)
+    h.past.push((now, out.clone()))
+    out
+}
+
+/// The relay that lately was nearest among those in reach.
+priv fn History.prefer(h: History, now: Report, previous: Option<iroh.base.RelayUrl>) -> Option<iroh.base.RelayUrl> {
+    let best: Option<(iroh.base.RelayUrl, u64)> = .None
+    for l in now.latencies {
+        let rtt = l.rtt
+        for p in h.past { if p.1.latency(l.relay) is .Some(before) { rtt = std.num.min(rtt, before) } }
+        if (if best is .Some(b) { rtt < b.1 } else { true }) { best = .Some((l.relay.clone(), rtt)) }
+    }
+    // An incremental report reaches only the relays we stay in touch with, which says nothing against
+    // the others.
+    let .Some(b) = best else { return previous.clone() }
+    if previous is .Some(p) {
+        let .Some(rtt) = now.latency(p) else { return .Some(b.0.clone()) }
+        // Moving costs others the way to us for a while, so it has to be worth it.
+        if b.1 * 3 > rtt * 2 { return .Some(p.clone()) }
+    }
+    .Some(b.0.clone())
+}
+
+/// What there is to say about our addresses.
+struct Whereabouts {
+    /// What our sockets are bound to.
+    bound: Vec<iroh.base.IpPort>
+    /// The addresses of this machine's interfaces, with port 0.
+    interfaces: Vec<iroh.base.IpPort>
+    report: Option<Report> = .None
+    portmapped: Option<iroh.base.IpPort> = .None
+    configured: Vec<iroh.base.IpPort> = []
+}
+
+/// Every address at which someone may reach us directly, the most telling source first.
+fn Whereabouts.direct_addrs(w: Whereabouts) -> Vec<DirectAddr> {
+    let out: Vec<DirectAddr> = []
+    if w.portmapped is .Some(a) { add_direct(mut out, a, .Portmapped) }
+    if w.report is .Some(r) {
+        if r.global_v4 is .Some(a) {
+            add_direct(mut out, a, .Observed)
+            // Behind a NAT that gives every destination another port, only a fixed one is any use.
+            if r.mapping_varies_v4 == .Some(true) {
+                for b in w.bound { if !b.is_v6() { add_direct(mut out, a.with_port(b.port()), .Forwarded) } }
+            }
+        }
+        if r.global_v6 is .Some(a) { add_direct(mut out, a, .Observed) }
+    }
+    for b in w.bound {
+        if !b.is_unspecified() {
+            add_direct(mut out, b, .Local)
+            continue
+        }
+        for i in w.interfaces { if i.is_v6() == b.is_v6() && !i.is_loopback() { add_direct(mut out, i.with_port(b.port()), .Local) } }
+    }
+    for a in w.configured { add_direct(mut out, a, .Configured) }
+    if out.is_empty() {
+        // Without a network there are still the others on this machine.
+        for b in w.bound { for i in w.interfaces { if i.is_v6() == b.is_v6() && i.is_loopback() { add_direct(mut out, i.with_port(b.port()), .Local) } } }
+    }
+    out
+}
+
+priv fn add_direct(mut to: Vec<DirectAddr>, addr: iroh.base.IpPort, source: AddrSource) {
+    if !to.any({ d => d.addr == addr }) { to.push(DirectAddr { addr, source }) }
 }

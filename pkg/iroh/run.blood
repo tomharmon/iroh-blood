@@ -68,6 +68,7 @@ priv fn work()
     match job {
         .Drive(endpoint) => drive(endpoint)
         .Relay { endpoint, url } => keep_relay(endpoint, url)
+        .Survey(endpoint) => survey(endpoint)
         _ => {}
     }
 }
@@ -170,4 +171,5 @@ fn State.rebound(mut s: State, endpoint: u64, bound: Vec<iroh.base.IpPort>) {
 fn State.close(mut s: State, endpoint: u64) {
     let _ = s.seats.modify(endpoint) { mut seat => if seat.closing_at.is_none() { seat.closing_at = .Some(now_us()) } }
     let _ = s.stir(endpoint) { mut n, now => if !n.is_closing { n.close(now) } }
+    for topic in [Topic.Surveyor, .Publisher, .Portmapper] { s.ring(endpoint, topic) }
 }

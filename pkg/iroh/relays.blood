@@ -12,6 +12,7 @@ pub enum RelayStatus {
 }
 
 /// A relay we are connected to, or trying to be.
+@derive(Eq)
 pub struct RelayView {
     pub url: iroh.base.RelayUrl
     pub status: RelayStatus

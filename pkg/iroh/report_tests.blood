@@ -1,0 +1,57 @@
+namespace iroh
+
+fn relay_url(name: str) -> iroh.base.RelayUrl fails { iroh.base.BadRelayUrl } { iroh.base.RelayUrl.parse("https://$name.example./")? }
+
+fn ip_port(text: str) -> iroh.base.IpPort fails { std.Malformed } { iroh.base.IpPort.parse(text)? }
+
+test "a report tells hard NATs from easy ones" {
+    let (a, b) = (relay_url("a")?, relay_url("b")?)
+    let one = Sighting { relay: a.clone(), at: ip_port("203.0.113.5:4000")?, rtt: 30_000 }
+    let same = Sighting { relay: b.clone(), at: ip_port("203.0.113.5:4000")?, rtt: 20_000 }
+    let other = Sighting { relay: b.clone(), at: ip_port("203.0.113.5:4001")?, rtt: 20_000 }
+    assert Report.of([one.clone()], [], .None).mapping_varies_v4 == .None
+    assert Report.of([one.clone(), same], [], .None).mapping_varies_v4 == .Some(false)
+    let hard = Report.of([one, other], [], .None)
+    assert hard.mapping_varies_v4 == .Some(true)
+    assert hard.global_v4 == .Some(ip_port("203.0.113.5:4001")?)
+    assert hard.udp_v4 && !hard.udp_v6
+}
+
+/// A report by HTTPS alone, from relay names and milliseconds.
+fn timed(all: Vec<(str, u64)>) -> Report fails { iroh.base.BadRelayUrl } {
+    let https: Vec<(iroh.base.RelayUrl, u64)> = []
+    for t in all { https.push((relay_url(t.0)?, t.1 * 1_000)) }
+    Report.of([], https, .None)
+}
+
+fn prefers(r: Report, name: str) -> bool fails { iroh.base.BadRelayUrl } { r.preferred == .Some(relay_url(name)?) }
+
+test "the preferred relay changes only for a clear gain" {
+    let h = History.new()
+    assert h.wants_full(0, false)
+    assert prefers(h.conclude(0, timed([("a", 30), ("b", 40)])?, true), "a")?
+    assert !h.wants_full(1_000_000, false) && h.wants_full(1_000_000, true)
+    assert prefers(h.conclude(400_000_000, timed([("a", 30), ("b", 25)])?, true), "a")?
+    assert prefers(h.conclude(800_000_000, timed([("a", 30), ("b", 10)])?, true), "b")?
+    // Nothing measured is no reason to give up a relay, but its silence while others answer is.
+    assert prefers(h.conclude(801_000_000, timed([])?, false), "b")?
+    assert prefers(h.conclude(802_000_000, timed([("a", 90)])?, true), "a")?
+}
+
+test "one slow answer does not make us move" {
+    let h = History.new()
+    let _ = h.conclude(0, timed([("a", 10), ("b", 40)])?, true)
+    assert prefers(h.conclude(20_000_000, timed([("a", 200), ("b", 40)])?, true), "a")?
+}
+
+test "direct addresses come from every source once" {
+    let bound = [ip_port("0.0.0.0:7000")?].to_vec()
+    let interfaces = [ip_port("127.0.0.1:0")?, ip_port("192.168.1.9:0")?].to_vec()
+    let w = Whereabouts { bound: bound.clone(), interfaces: interfaces.clone() }
+    assert w.direct_addrs() == [DirectAddr { addr: ip_port("192.168.1.9:7000")?, source: .Local }].to_vec()
+    let seen = Report { global_v4: .Some(ip_port("203.0.113.5:4000")?), mapping_varies_v4: .Some(true) }
+    let all = Whereabouts { bound: bound.clone(), interfaces, report: .Some(seen), portmapped: .Some(ip_port("203.0.113.5:9000")?), configured: [ip_port("192.168.1.9:7000")?] }
+    assert all.direct_addrs().map({ d => d.source }) == [AddrSource.Portmapped, .Observed, .Forwarded, .Local].to_vec()
+    let offline = Whereabouts { bound, interfaces: [ip_port("127.0.0.1:0")?] }
+    assert offline.direct_addrs() == [DirectAddr { addr: ip_port("127.0.0.1:7000")?, source: .Local }].to_vec()
+}

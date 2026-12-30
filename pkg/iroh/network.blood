@@ -1,0 +1,117 @@
+namespace iroh
+
+// What an application can ask, and tell, an endpoint about the network.
+
+/// The relay by which others reach us, and how that is going. `.None` as long as none is chosen.
+pub fn Endpoint.home_relay(e: Endpoint) -> Option<RelayView> needs { Iroh } {
+    let out: Option<RelayView> = .None
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.home_view() } }
+    out
+}
+
+/// Waits until the home relay is another than in `known`, or doing differently, and answers how it is
+/// now. `.None` if the endpoint closes first.
+pub fn Endpoint.home_relay_change(e: Endpoint, known: Option<RelayView>) -> Option<RelayView>
+    needs { Iroh, std.sys.Poll } fails { Interrupted }
+{
+    let out: Option<RelayView> = .None
+    let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
+        let .Some(n) = s.nodes.get_view(e.number) else { return true }
+        let now = n.home_view()
+        if now == known || now.is_none() { return n.is_closing }
+        out = move now
+        true
+    }?
+    out
+}
+
+/// Every relay we have a connection with, or are trying to: the home relay, and those by which we
+/// lately reached others.
+pub fn Endpoint.relays(e: Endpoint) -> Vec<RelayView> needs { Iroh } {
+    let out: Vec<RelayView> = []
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) {
+        n.lines.for_each { url, l => out.push(RelayView { url: url.clone(), status: l.status.clone() }) }
+    } }
+    out
+}
+
+/// Waits until we are connected to a home relay, from when on others can find us wherever they are.
+/// False if the endpoint closes first. Without a network, or without relays, this waits forever, so you
+/// may want to go on after a while in any case.
+pub fn Endpoint.wait_online(e: Endpoint) -> bool needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let is_online = false
+    let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
+        let .Some(n) = s.nodes.get_view(e.number) else { return true }
+        if n.home_view() is .Some(v) { is_online = v.status == .Connected }
+        is_online || n.is_closing
+    }?
+    is_online
+}
+
+/// Uses a relay from now on, or uses it differently.
+pub fn Endpoint.add_relay(e: Endpoint, relay: iroh.relay.RelayConfig) needs { Iroh } {
+    Iroh.with { mut s => s.change_seat(e.number) { mut seat => seat.relays.insert(relay) } }
+}
+
+/// Uses a relay no more to be found by. Others may still be reached through it. False if we did not.
+pub fn Endpoint.remove_relay(e: Endpoint, url: iroh.base.RelayUrl) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => s.change_seat(e.number) { mut seat => out = seat.relays.remove(url) } }
+    out
+}
+
+/// What we know about our place in the network. `.None` until the first look at it is done, and without
+/// relays there is nobody to ask.
+pub fn Endpoint.report(e: Endpoint) -> Option<Report> needs { Iroh } {
+    let out: Option<Report> = .None
+    Iroh.with { mut s => if s.seats.get_view(e.number) is .Some(seat) { out = seat.report.clone() } }
+    out
+}
+
+/// The addresses at which we may be reached without a relay, and how we know.
+pub fn Endpoint.direct_addrs(e: Endpoint) -> Vec<DirectAddr> needs { Iroh } {
+    let out: Vec<DirectAddr> = []
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.direct.clone() } }
+    out
+}
+
+/// Tells the endpoint about an address at which it can be reached, such as that of a port forwarded by
+/// hand.
+pub fn Endpoint.add_external_addr(e: Endpoint, addr: std.sys.SocketAddr) needs { Iroh } {
+    let a = iroh.base.IpPort.new(addr)
+    Iroh.with { mut s => s.change_seat(e.number) { mut seat => if !seat.external.contains(a) { seat.external.push(a) } } }
+}
+
+/// False if the address was not there.
+pub fn Endpoint.remove_external_addr(e: Endpoint, addr: std.sys.SocketAddr) -> bool needs { Iroh } {
+    let a = iroh.base.IpPort.new(addr)
+    let out = false
+    Iroh.with { mut s =>
+        s.change_seat(e.number) { mut seat =>
+            out = seat.external.contains(a)
+            seat.external.retain { x => x != a }
+        }
+    }
+    out
+}
+
+/// Tells the endpoint that the network may have changed. It looks for that itself every few seconds, but
+/// some systems tell applications sooner, and some do not let them look.
+pub fn Endpoint.network_changed(e: Endpoint) needs { Iroh } {
+    Iroh.with { mut s => s.change_seat(e.number) { mut seat => seat.is_shaken = true } }
+}
+
+/// Changes something that the surveyor should act on.
+fn State.change_seat(mut s: State, endpoint: u64, act: |mut Seat| -> ()) {
+    let _ = s.seats.modify(endpoint) { mut seat =>
+        act(mut seat)
+        seat.is_survey_due = true
+    }
+    s.ring(endpoint, .Surveyor)
+}
+
+fn Node.home_view(n: Node) -> Option<RelayView> {
+    let .Some(url) = n.home else { return .None }
+    let status: RelayStatus = if n.lines.get_view(url) is .Some(l) { l.status.clone() } else { .Connecting }
+    .Some(RelayView { url: url.clone(), status })
+}
