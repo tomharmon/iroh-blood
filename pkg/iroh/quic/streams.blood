@@ -1,0 +1,822 @@
+namespace iroh.quic
+
+// Streams and their flow control. This half of the engine knows nothing of packets: it takes in
+// frames, fills outgoing payloads, and is told which of its frames arrived or were lost.
+
+/// Something the engine sent and may have to send again.
+pub enum SentFrame {
+    Stream { id: u64, start: u64, end: u64, fin: bool }
+    Crypto { start: u64, end: u64 }
+    /// We acknowledged these packets of a path; once that is known, we need not repeat it.
+    Acked { path: u32, up_to: u64 }
+    MaxData
+    MaxStreamData(u64)
+    MaxStreams(Dir)
+    Reset(u64)
+    Stop(u64)
+    /// Any frame that is simply sent again if lost.
+    Control(Frame)
+}
+
+/// What the application should look at again.
+@derive(Copy, Eq, Show)
+pub enum StreamEvent {
+    /// The peer opened a stream.
+    Opened(Dir)
+    /// The peer allows more streams.
+    Available(Dir)
+    Readable(u64)
+    Writable(u64)
+    /// The peer will read no more; the code says why.
+    Stopped { id: u64, code: u64 }
+    /// Everything written, and the end of the stream, arrived.
+    Finished(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum WriteError {
+    /// No room now. A `Writable` event follows when there is.
+    Blocked
+    Stopped(u64)
+    /// Finished, reset, or never ours to write.
+    Closed
+}
+
+pub enum ReadOutcome {
+    Data(Vec<u8>)
+    /// Nothing yet. A `Readable` event follows when there is.
+    Blocked
+    /// The peer finished and everything was read.
+    Finished
+    Reset(u64)
+    /// Already finished, stopped, or never ours to read.
+    Closed
+}
+
+pub fn stream_dir(id: u64) -> Dir { if id & 2 == 0 { .Bi } else { .Uni } }
+
+/// Which side opened the stream.
+pub fn stream_opener(id: u64) -> Side { if id & 1 == 0 { .Client } else { .Server } }
+
+priv fn stream_id(opener: Side, dir: Dir, index: u64) -> u64 {
+    index * 4 + (if dir == .Uni { 2 } else { 0 }) + (if opener == .Server { 1 } else { 0 })
+}
+
+priv fn dir_slot(dir: Dir) -> u64 { if dir == .Bi { 0 } else { 1 } }
+
+/// Bytes waiting to be sent or acknowledged. Used for streams and handshake data alike.
+struct SendBuffer {
+    data: std.bytes.Bytes
+    /// Acknowledged bytes at the front of `data`, dropped in batches to keep removal cheap.
+    dead: u64
+    /// The stream offset of `data[0]`.
+    base: u64
+    /// The first offset never sent.
+    fresh: u64
+    lost: RangeSet
+    acked: RangeSet
+}
+
+fn SendBuffer.new() -> SendBuffer {
+    SendBuffer { data: std.bytes.Bytes.new(), dead: 0, base: 0, fresh: 0, lost: RangeSet.new(), acked: RangeSet.new() }
+}
+
+/// One past the last byte written.
+fn SendBuffer.end(b: SendBuffer) -> u64 { b.base + b.data.len() }
+
+fn SendBuffer.unacked(b: SendBuffer) -> u64 { b.data.len() - b.dead }
+
+fn SendBuffer.has_pending(b: SendBuffer) -> bool { !b.lost.is_empty() || b.fresh < b.end() }
+
+/// The next run to send, lost bytes first.
+fn SendBuffer.take(mut b: SendBuffer, max: u64) -> Option<Run> {
+    if b.lost.take_front(max) is .Some(run) { return .Some(run) }
+    let len = std.num.min(b.end() - b.fresh, max)
+    if len == 0 { return .None }
+    b.fresh += len
+    .Some(Run { start: b.fresh - len, end: b.fresh })
+}
+
+fn SendBuffer.copy_to(b: SendBuffer, run: Run, mut out: std.bytes.Bytes) {
+    out.push_bytes(b.data.view_of()[run.start - b.base..run.end - b.base])
+}
+
+/// Returns how many bytes were newly acknowledged.
+fn SendBuffer.on_acked(mut b: SendBuffer, run: Run) -> u64 {
+    let before = b.unacked()
+    b.lost.remove(run)
+    let _ = b.acked.insert(run)
+    let first = if b.acked.is_empty() { Run { start: 1, end: 0 } } else { b.acked.at(0) }
+    if first.start == 0 && first.end > b.base { b.dead = first.end - b.base }
+    if b.dead > 65_536 || b.dead == b.data.len() {
+        b.data.consume(b.dead)
+        b.base += b.dead
+        b.dead = 0
+    }
+    before - b.unacked()
+}
+
+fn SendBuffer.on_lost(mut b: SendBuffer, run: Run) {
+    for part in b.acked.missing(run) { let _ = b.lost.insert(part) }
+}
+
+/// Forgets that anything was sent, for a handshake that starts over.
+fn SendBuffer.rewind(mut b: SendBuffer) {
+    b.fresh = b.base
+    b.lost = RangeSet.new()
+}
+
+/// Bytes that arrived, perhaps out of order, waiting to be read.
+struct Assembler {
+    chunks: std.BTreeMap<u64, Vec<u8>>
+    got: RangeSet
+    read_at: u64
+    /// Bytes handed to the reader, which out-of-order reads leave different from `read_at`.
+    taken: u64
+    /// Bytes held but not yet read.
+    held: u64
+}
+
+fn Assembler.new() -> Assembler {
+    Assembler { chunks: std.BTreeMap.new(), got: RangeSet.new(), read_at: 0, taken: 0, held: 0 }
+}
+
+fn Assembler.insert(mut a: Assembler, offset: u64, data: Vec<u8>) {
+    let run = Run { start: offset, end: offset + data.len() }
+    for part in a.got.missing(run) {
+        a.held += part.end - part.start
+        a.chunks.insert(part.start, data.view_of()[part.start - offset..part.end - offset].to_vec())
+    }
+    let _ = a.got.insert(run)
+}
+
+/// The next bytes in order, at most `max` of them; empty when they have not arrived.
+fn Assembler.read(mut a: Assembler, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < max {
+        let Some(chunk) = a.chunks.remove(a.read_at) else { break }
+        let room = max - out.len()
+        if chunk.len() > room {
+            out.push_bytes(chunk.view_of()[0..room])
+            a.chunks.insert(a.read_at + room, chunk.view_of()[room..chunk.len()].to_vec())
+            a.read_at += room
+        } else {
+            a.read_at += chunk.len()
+            if out.is_empty() { out = move chunk } else { out.push_bytes(chunk) }
+        }
+    }
+    a.held -= out.len()
+    a.taken += out.len()
+    out
+}
+
+/// Whatever chunk arrived earliest in the stream, with its offset, holes or not.
+fn Assembler.read_any(mut a: Assembler, max: u64) -> Option<(u64, Vec<u8>)> {
+    let .Some(entry) = a.chunks.pop_first() else { return .None }
+    let (at, chunk) = entry
+    if chunk.len() > max {
+        a.chunks.insert(at + max, chunk.view_of()[max..chunk.len()].to_vec())
+        a.held -= max
+        a.taken += max
+        return .Some((at, chunk.view_of()[0..max].to_vec()))
+    }
+    a.held -= chunk.len()
+    a.taken += chunk.len()
+    .Some((at, move chunk))
+}
+
+priv struct SendStream {
+    buffer: SendBuffer
+    priority: i64
+    /// The peer's limit on this stream.
+    max: u64
+    /// The application wrote its last byte.
+    fin: bool
+    /// The end of the stream is due to be sent.
+    fin_pending: bool
+    fin_acked: bool
+    reset: Option<u64>
+    stopped: Option<u64>
+    /// Already waiting in the send queue.
+    queued: bool
+    /// A write was refused, so the application waits to hear of room.
+    wants_room: bool
+}
+
+priv struct RecvStream {
+    data: Assembler
+    /// The limit we gave the peer.
+    max: u64
+    /// One past the highest byte seen, which is what flow control counts.
+    highest: u64
+    /// The length of the whole stream, once known.
+    size: Option<u64>
+    reset: Option<u64>
+    /// We asked the peer to stop.
+    stopped: Option<u64>
+}
+
+@derive(Copy)
+pub struct StreamLimits {
+    pub max_bidi: u64 = 100
+    pub max_uni: u64 = 100
+    /// How much of one stream may arrive unread.
+    pub stream_window: u64 = 1_250_000
+    /// How much may arrive unread across all streams.
+    pub receive_window: u64 = VARINT_MAX
+    /// How much may be written but unacknowledged.
+    pub send_window: u64 = 10_000_000
+}
+
+pub struct Streams {
+    priv side: Side
+    priv limits: StreamLimits
+    priv sending: Map<u64, SendStream>
+    priv receiving: Map<u64, RecvStream>
+    /// Streams we opened, by direction.
+    priv opened: [u64; 2]
+    /// How many the peer lets us open.
+    priv may_open: [u64; 2]
+    /// Streams the peer opened, and how many of those the application accepted.
+    priv peer_opened: [u64; 2]
+    priv accepted: [u64; 2]
+    /// How many we let the peer open.
+    priv peer_may_open: [u64; 2]
+    /// Peer limits that apply to streams not opened yet.
+    priv peer_window_bidi_local: u64
+    priv peer_window_bidi_remote: u64
+    priv peer_window_uni: u64
+    priv max_out: u64
+    priv sent_out: u64
+    priv unacked: u64
+    priv max_in: u64
+    priv got_in: u64
+    /// Bytes the application consumed or gave up on.
+    priv used_in: u64
+    /// Streams with something to send, best priority first and in turn within one priority.
+    priv queue: std.BTreeMap<i64, std.VecDeque<u64>>
+    priv control: Vec<Frame>
+    priv want_max_data: bool
+    priv want_max_streams: [bool; 2]
+    priv events: Vec<StreamEvent>
+}
+
+pub fn Streams.new(side: Side, limits: StreamLimits) -> Streams {
+    let peer = [limits.max_bidi, limits.max_uni]
+    let window = limits.receive_window
+    Streams {
+        side
+        limits
+        sending: Map.new()
+        receiving: Map.new()
+        opened: [0, 0]
+        may_open: [0, 0]
+        peer_opened: [0, 0]
+        accepted: [0, 0]
+        peer_may_open: peer
+        peer_window_bidi_local: 0
+        peer_window_bidi_remote: 0
+        peer_window_uni: 0
+        max_out: 0
+        sent_out: 0
+        unacked: 0
+        max_in: window
+        got_in: 0
+        used_in: 0
+        queue: std.BTreeMap.new()
+        control: []
+        want_max_data: false
+        want_max_streams: [false, false]
+        events: []
+    }
+}
+
+/// Applies the peer's limits: remembered ones for early data, then the real ones.
+fn Streams.set_peer_params(mut s: Streams, p: TransportParams) {
+    s.peer_window_bidi_local = p.stream_data_bidi_local
+    s.peer_window_bidi_remote = p.stream_data_bidi_remote
+    s.peer_window_uni = p.stream_data_uni
+    s.max_out = std.num.max(s.max_out, p.max_data)
+    for dir in [Dir.Bi, Dir.Uni] {
+        let max = if dir == .Bi { p.streams_bidi } else { p.streams_uni }
+        if max > s.may_open[dir_slot(dir)] {
+            s.may_open[dir_slot(dir)] = max
+            s.events.push(.Available(dir))
+        }
+    }
+    // Streams opened under older limits gain the new ones.
+    let limits = (p.stream_data_bidi_local, p.stream_data_bidi_remote, p.stream_data_uni)
+    let side = s.side
+    s.sending.for_each_mut { id, mut stream =>
+        let max = if stream_dir(id) == .Uni { limits.2 } else if stream_opener(id) == side { limits.1 } else { limits.0 }
+        stream.max = std.num.max(stream.max, max)
+    }
+    s.wake_writers()
+}
+
+priv fn Streams.initial_send_max(s: Streams, id: u64) -> u64 {
+    if stream_dir(id) == .Uni { return s.peer_window_uni }
+    if stream_opener(id) == s.side { s.peer_window_bidi_remote } else { s.peer_window_bidi_local }
+}
+
+priv fn Streams.add_halves(mut s: Streams, id: u64) {
+    let ours = stream_opener(id) == s.side
+    if ours || stream_dir(id) == .Bi {
+        s.sending.insert(id, SendStream {
+            buffer: SendBuffer.new(), priority: 0, max: s.initial_send_max(id), fin: false, fin_pending: false
+            fin_acked: false, reset: .None, stopped: .None, queued: false, wants_room: false
+        })
+    }
+    if !ours || stream_dir(id) == .Bi {
+        s.receiving.insert(id, RecvStream {
+            data: Assembler.new(), max: s.limits.stream_window, highest: 0, size: .None, reset: .None, stopped: .None
+        })
+    }
+}
+
+/// Opens a stream, or `.None` until the peer allows more.
+pub fn Streams.open(mut s: Streams, dir: Dir) -> Option<u64> {
+    let slot = dir_slot(dir)
+    if s.opened[slot] >= s.may_open[slot] {
+        if s.may_open[slot] > 0 { s.control.push(.StreamsBlocked { dir, at: s.may_open[slot] }) }
+        return .None
+    }
+    let id = stream_id(s.side, dir, s.opened[slot])
+    s.opened[slot] = s.opened[slot] + 1
+    s.add_halves(id)
+    .Some(id)
+}
+
+/// The next stream the peer opened, in the order it opened them.
+pub fn Streams.accept(mut s: Streams, dir: Dir) -> Option<u64> {
+    let slot = dir_slot(dir)
+    if s.accepted[slot] >= s.peer_opened[slot] { return .None }
+    let other: Side = if s.side == .Client { .Server } else { .Client }
+    let id = stream_id(other, dir, s.accepted[slot])
+    s.accepted[slot] = s.accepted[slot] + 1
+    .Some(id)
+}
+
+/// Queues as many bytes as there is room for, returning how many.
+pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteError } {
+    let .Some(i) = s.sending.index_of_opt(id) else { fail .Closed }
+    let total = std.num.min(s.max_out - s.sent_out, s.limits.send_window - std.num.min(s.unacked, s.limits.send_window))
+    let stream = s.sending.values_view()[i]
+    if stream.stopped is .Some(code) { fail .Stopped(code) }
+    if stream.fin || stream.reset.is_some() { fail .Closed }
+    if data.is_empty() { return 0 }
+    let max = stream.max
+    let own = max - std.num.min(max, stream.buffer.end())
+    let n = std.num.min(data.len(), std.num.min(total, own))
+    if n == 0 {
+        if stream.wants_room { fail .Blocked }
+        s.sending.with_value_mut(i) { mut v => v.wants_room = true }
+        if own == 0 {
+            s.control.push(.StreamDataBlocked { id, at: max })
+        } else if s.sent_out >= s.max_out {
+            s.control.push(.DataBlocked(s.max_out))
+        }
+        fail .Blocked
+    }
+    s.sending.with_value_mut(i) { mut v => v.buffer.data.push_bytes(data[0..n]) }
+    s.sent_out += n
+    s.unacked += n
+    s.enqueue(id)
+    n
+}
+
+/// Ends the stream after everything written so far.
+pub fn Streams.finish(mut s: Streams, id: u64) fails { WriteError } {
+    let .Some(i) = s.sending.index_of_opt(id) else { fail .Closed }
+    let stream = s.sending.values_view()[i]
+    if stream.stopped is .Some(code) { fail .Stopped(code) }
+    if stream.fin || stream.reset.is_some() { fail .Closed }
+    s.sending.with_value_mut(i) { mut v =>
+        v.fin = true
+        v.fin_pending = true
+    }
+    s.enqueue(id)
+}
+
+/// Abandons the stream; whatever has not arrived never will.
+pub fn Streams.reset(mut s: Streams, id: u64, code: u64) fails { WriteError } {
+    let .Some(i) = s.sending.index_of_opt(id) else { fail .Closed }
+    if s.sending.values_view()[i].reset.is_some() { fail .Closed }
+    s.abandon(id, code)
+}
+
+priv fn Streams.abandon(mut s: Streams, id: u64, code: u64) {
+    let .Some(i) = s.sending.index_of_opt(id) else { return }
+    let freed: u64 = 0
+    s.sending.with_value_mut(i) { mut v =>
+        freed = v.buffer.unacked()
+        v.reset = .Some(code)
+        v.fin_pending = false
+        v.buffer.lost = RangeSet.new()
+    }
+    s.unacked -= freed
+    s.send_reset(id)
+    s.wake_writers()
+}
+
+priv fn Streams.send_reset(mut s: Streams, id: u64) {
+    let .Some(stream) = s.sending.get_view(id) else { return }
+    let .Some(code) = stream.reset else { return }
+    // Everything written was counted against flow control, so it all counts here, sent or not.
+    s.control.push(.ResetStream { id, code, final_size: stream.buffer.end() })
+}
+
+pub fn Streams.set_priority(mut s: Streams, id: u64, priority: i64) -> bool {
+    s.sending.modify(id) { mut v => v.priority = priority }
+}
+
+pub fn Streams.priority(s: Streams, id: u64) -> Option<i64> {
+    if s.sending.get_view(id) is .Some(v) { .Some(v.priority) } else { .None }
+}
+
+/// Why the peer stopped reading, if it did.
+pub fn Streams.stopped(s: Streams, id: u64) -> Option<u64> {
+    if s.sending.get_view(id) is .Some(v) { v.stopped } else { .None }
+}
+
+/// Whether the sending half still exists: not yet fully acknowledged, nor reset.
+pub fn Streams.is_sending(s: Streams, id: u64) -> bool { s.sending.contains(id) }
+
+priv fn Streams.enqueue(mut s: Streams, id: u64) {
+    let .Some(i) = s.sending.index_of_opt(id) else { return }
+    let stream = s.sending.values_view()[i]
+    if stream.queued { return }
+    // Sorted ascending, so the highest priority must come out lowest.
+    let rank = -stream.priority
+    s.sending.with_value_mut(i) { mut v => v.queued = true }
+    let turn = s.queue.remove(rank) ?? std.VecDeque.new()
+    turn.push_back(id)
+    s.queue.insert(rank, move turn)
+}
+
+priv fn Streams.next_queued(mut s: Streams) -> Option<u64> {
+    while s.queue.pop_first() is .Some(entry) {
+        let (rank, turn) = entry
+        let next = turn.pop_front()
+        if !turn.is_empty() { s.queue.insert(rank, move turn) }
+        if next is .Some(id) {
+            let _ = s.sending.modify(id) { mut v => v.queued = false }
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Reads up to `max` bytes in order.
+pub fn Streams.read(mut s: Streams, id: u64, max: u64) -> ReadOutcome {
+    let .Some(i) = s.receiving.index_of_opt(id) else { return .Closed }
+    let stream = s.receiving.values_view()[i]
+    if stream.stopped.is_some() { return .Closed }
+    if stream.reset is .Some(code) {
+        s.drop_receiving(id)
+        return .Reset(code)
+    }
+    let out: Vec<u8> = []
+    let done = false
+    s.receiving.with_value_mut(i) { mut v =>
+        out = v.data.read(max)
+        done = v.size == .Some(v.data.taken)
+    }
+    if out.is_empty() {
+        if done {
+            s.drop_receiving(id)
+            return .Finished
+        }
+        return .Blocked
+    }
+    s.consumed(id, out.len())
+    .Data(move out)
+}
+
+/// Reads the earliest chunk that arrived, with its offset, without waiting for gaps to fill.
+/// `.None` when nothing is waiting. From then on `read` only tells how the stream ended.
+pub fn Streams.read_unordered(mut s: Streams, id: u64, max: u64) -> Option<(u64, Vec<u8>)> {
+    let .Some(i) = s.receiving.index_of_opt(id) else { return .None }
+    let out: Option<(u64, Vec<u8>)> = .None
+    s.receiving.with_value_mut(i) { mut v =>
+        if v.stopped.is_none() && v.reset.is_none() { out = v.data.read_any(max) }
+    }
+    if out is .Some(got) { s.consumed(id, got.1.len()) }
+    out
+}
+
+/// Grants the peer more room once enough of what it had is used up.
+priv fn Streams.consumed(mut s: Streams, id: u64, n: u64) {
+    s.used_in += n
+    s.maybe_grow_window()
+    let .Some(i) = s.receiving.index_of_opt(id) else { return }
+    let window = s.limits.stream_window
+    let stream = s.receiving.values_view()[i]
+    if stream.size.is_some() { return }
+    let want = stream.data.taken + window
+    if want - std.num.min(stream.max, want) >= window / 8 {
+        s.receiving.with_value_mut(i) { mut v => v.max = want }
+        s.control.push(.MaxStreamData { id, max: want })
+    }
+}
+
+priv fn Streams.maybe_grow_window(mut s: Streams) {
+    let want = std.num.min(s.used_in + s.limits.receive_window, VARINT_MAX)
+    if want > s.max_in && want - s.max_in >= s.limits.receive_window / 8 {
+        s.max_in = want
+        s.want_max_data = true
+    }
+}
+
+/// Asks the peer to send no more on this stream.
+pub fn Streams.stop(mut s: Streams, id: u64, code: u64) -> bool {
+    let .Some(i) = s.receiving.index_of_opt(id) else { return false }
+    if s.receiving.values_view()[i].stopped.is_some() { return false }
+    let dropped: u64 = 0
+    let settled = false
+    s.receiving.with_value_mut(i) { mut v =>
+        dropped = v.data.held
+        v.stopped = .Some(code)
+        v.data = Assembler.new()
+        settled = v.reset.is_some() || (v.size is .Some(_) && v.size == .Some(v.highest))
+    }
+    s.used_in += dropped
+    s.maybe_grow_window()
+    if settled { s.drop_receiving(id) } else { s.control.push(.StopSending { id, code }) }
+    true
+}
+
+priv fn Streams.drop_receiving(mut s: Streams, id: u64) {
+    let _ = s.receiving.remove(id)
+    s.retire(id)
+}
+
+priv fn Streams.drop_sending(mut s: Streams, id: u64) {
+    let _ = s.sending.remove(id)
+    s.retire(id)
+}
+
+/// Once both halves of a peer's stream are gone, it may open another.
+priv fn Streams.retire(mut s: Streams, id: u64) {
+    if stream_opener(id) == s.side || s.sending.contains(id) || s.receiving.contains(id) { return }
+    let slot = dir_slot(stream_dir(id))
+    s.peer_may_open[slot] = s.peer_may_open[slot] + 1
+    s.want_max_streams[slot] = true
+}
+
+pub fn Streams.set_limit(mut s: Streams, dir: Dir, max: u64) {
+    let slot = dir_slot(dir)
+    let old = if dir == .Bi { s.limits.max_bidi } else { s.limits.max_uni }
+    if dir == .Bi { s.limits.max_bidi = max } else { s.limits.max_uni = max }
+    // A promise already made cannot be taken back.
+    if max > old {
+        s.peer_may_open[slot] = s.peer_may_open[slot] + (max - old)
+        s.want_max_streams[slot] = true
+    }
+}
+
+priv fn Streams.wake_writers(mut s: Streams) {
+    if s.sent_out >= s.max_out || s.unacked >= s.limits.send_window { return }
+    let ready: Vec<u64> = []
+    s.sending.for_each_mut { id, mut v =>
+        if v.wants_room && v.max > v.buffer.end() {
+            v.wants_room = false
+            ready.push(id)
+        }
+    }
+    for id in ready { s.events.push(.Writable(id)) }
+}
+
+// What the peer sends.
+
+/// Checks that the peer may use this stream's receiving half, creating it on first sight.
+/// False means the stream is over and the frame is stale.
+priv fn Streams.admit(mut s: Streams, id: u64, for_sending: bool) -> bool fails { TransportError } {
+    let slot = dir_slot(stream_dir(id))
+    let index = id >> 2
+    let ours = stream_opener(id) == s.side
+    // A one-way stream has only its opener's sending half.
+    if stream_dir(id) == .Uni && ours != for_sending { fail TransportError.new(.StreamState, "wrong half of a one-way stream") }
+    if ours {
+        if index >= s.opened[slot] { fail TransportError.new(.StreamState, "stream was never opened") }
+    } else {
+        if index >= s.peer_may_open[slot] { fail TransportError.new(.StreamLimit, "too many streams") }
+        while s.peer_opened[slot] <= index {
+            s.add_halves(stream_id(stream_opener(id), stream_dir(id), s.peer_opened[slot]))
+            s.peer_opened[slot] = s.peer_opened[slot] + 1
+            s.events.push(.Opened(stream_dir(id)))
+        }
+    }
+    if for_sending { s.sending.contains(id) } else { s.receiving.contains(id) }
+}
+
+/// Counts newly seen bytes against both windows.
+priv fn Streams.count_in(mut s: Streams, i: u64, end: u64) fails { TransportError } {
+    let stream = s.receiving.values_view()[i]
+    if end <= stream.highest { return }
+    let grown = end - stream.highest
+    if end > stream.max { fail TransportError.new(.FlowControl, "stream limit exceeded") }
+    if s.got_in + grown > s.max_in { fail TransportError.new(.FlowControl, "connection limit exceeded") }
+    s.got_in += grown
+    s.receiving.with_value_mut(i) { mut v => v.highest = end }
+}
+
+fn Streams.on_stream(mut s: Streams, id: u64, offset: u64, data: Vec<u8>, fin: bool) fails { TransportError } {
+    if !s.admit(id, false)? { return }
+    let .Some(i) = s.receiving.index_of_opt(id) else { return }
+    let end = offset + data.len()
+    let stream = s.receiving.values_view()[i]
+    if stream.size is .Some(size) {
+        if end > size || (fin && end != size) { fail TransportError.new(.FinalSize, "stream changed its length") }
+    }
+    if fin && end < stream.highest { fail TransportError.new(.FinalSize, "stream ends before data already sent") }
+    if stream.reset.is_some() { return }
+    let before = stream.highest
+    let stopped = stream.stopped.is_some()
+    s.count_in(i, end)?
+    let settled = false
+    s.receiving.with_value_mut(i) { mut v =>
+        if fin { v.size = .Some(end) }
+        if !stopped { v.data.insert(offset, data) }
+        settled = stopped && v.size is .Some(_)
+    }
+    if stopped {
+        // Nobody will read this, so it counts as used at once.
+        s.used_in += std.num.max(end, before) - before
+        s.maybe_grow_window()
+        if settled { s.drop_receiving(id) }
+        return
+    }
+    s.events.push(.Readable(id))
+}
+
+fn Streams.on_reset(mut s: Streams, id: u64, code: u64, size: u64) fails { TransportError } {
+    if !s.admit(id, false)? { return }
+    let .Some(i) = s.receiving.index_of_opt(id) else { return }
+    let stream = s.receiving.values_view()[i]
+    if stream.size is .Some(known) {
+        if known != size { fail TransportError.new(.FinalSize, "stream changed its length") }
+    }
+    if size < stream.highest { fail TransportError.new(.FinalSize, "stream ends before data already sent") }
+    if stream.reset.is_some() { return }
+    let before = stream.highest
+    let stopped = stream.stopped.is_some()
+    s.count_in(i, size)?
+    let unread: u64 = size - before
+    s.receiving.with_value_mut(i) { mut v =>
+        unread += v.data.held
+        v.data = Assembler.new()
+        v.size = .Some(size)
+        v.reset = .Some(code)
+    }
+    s.used_in += unread
+    s.maybe_grow_window()
+    if stopped { s.drop_receiving(id) } else { s.events.push(.Readable(id)) }
+}
+
+fn Streams.on_stop(mut s: Streams, id: u64, code: u64) fails { TransportError } {
+    if !s.admit(id, true)? { return }
+    let .Some(i) = s.sending.index_of_opt(id) else { return }
+    if s.sending.values_view()[i].stopped.is_some() || s.sending.values_view()[i].reset.is_some() { return }
+    s.sending.with_value_mut(i) { mut v => v.stopped = .Some(code) }
+    s.events.push(.Stopped { id, code })
+    // The peer wants no more, so answer with a reset carrying its own code.
+    s.abandon(id, code)
+}
+
+fn Streams.on_max_stream_data(mut s: Streams, id: u64, max: u64) fails { TransportError } {
+    if !s.admit(id, true)? { return }
+    let _ = s.sending.modify(id) { mut v => v.max = std.num.max(v.max, max) }
+    s.wake_writers()
+}
+
+fn Streams.on_max_data(mut s: Streams, max: u64) {
+    if max > s.max_out {
+        s.max_out = max
+        s.wake_writers()
+    }
+}
+
+fn Streams.on_max_streams(mut s: Streams, dir: Dir, max: u64) fails { TransportError } {
+    if max > MAX_STREAMS { fail TransportError.new(.FrameEncoding, "impossible stream limit") }
+    let slot = dir_slot(dir)
+    if max > s.may_open[slot] {
+        s.may_open[slot] = max
+        s.events.push(.Available(dir))
+    }
+}
+
+// What goes out.
+
+fn Streams.has_pending(s: Streams) -> bool {
+    !s.queue.is_empty() || !s.control.is_empty() || s.want_max_data || s.want_max_streams[0] || s.want_max_streams[1]
+}
+
+/// Appends frames to `out` until it would pass `limit` bytes, noting each in `sent`.
+fn Streams.fill(mut s: Streams, mut out: std.bytes.Bytes, limit: u64, mut sent: Vec<SentFrame>) {
+    // The longest control frame here is three varints and a type.
+    if s.want_max_data && out.len() + 9 <= limit {
+        s.want_max_data = false
+        Frame.MaxData(s.max_in).encode(mut out)
+        sent.push(.MaxData)
+    }
+    for dir in [Dir.Bi, Dir.Uni] {
+        if s.want_max_streams[dir_slot(dir)] && out.len() + 9 <= limit {
+            s.want_max_streams[dir_slot(dir)] = false
+            Frame.MaxStreams { dir, max: s.peer_may_open[dir_slot(dir)] }.encode(mut out)
+            sent.push(.MaxStreams(dir))
+        }
+    }
+    while !s.control.is_empty() && out.len() + 25 <= limit {
+        let Some(frame) = s.control.try_remove(0) else { break }
+        frame.encode(mut out)
+        match frame {
+            .MaxStreamData { id, max } => sent.push(.MaxStreamData(id))
+            .ResetStream { id, code, final_size } => sent.push(.Reset(id))
+            .StopSending { id, code } => sent.push(.Stop(id))
+            // Blocked notices only help the peer debug; a lost one is not worth repeating.
+            _ => {}
+        }
+    }
+    let again: Vec<u64> = []
+    while out.len() + 20 < limit {
+        let .Some(id) = s.next_queued() else { break }
+        let .Some(i) = s.sending.index_of_opt(id) else { continue }
+        if s.sending.values_view()[i].reset.is_some() { continue }
+        let room = limit - out.len()
+        let more = false
+        s.sending.with_value_mut(i) { mut v =>
+            let at = if v.buffer.lost.is_empty() { v.buffer.fresh } else { v.buffer.lost.at(0).start }
+            let head = stream_header_len(id, at, room)
+            let run = v.buffer.take(room - head) ?? Run { start: v.buffer.end(), end: v.buffer.end() }
+            // The end can ride along only with the last byte.
+            let fin = v.fin_pending && !v.buffer.has_pending() && run.end == v.buffer.end()
+            if run.end > run.start || fin {
+                push_stream_header(mut out, id, run.start, run.end - run.start, fin)
+                v.buffer.copy_to(run, mut out)
+                sent.push(.Stream { id, start: run.start, end: run.end, fin })
+                if fin { v.fin_pending = false }
+            }
+            more = v.buffer.has_pending() || v.fin_pending
+        }
+        if more { again.push(id) }
+    }
+    for id in again { s.enqueue(id) }
+}
+
+fn Streams.on_acked(mut s: Streams, id: u64, start: u64, end: u64, fin: bool) {
+    let .Some(i) = s.sending.index_of_opt(id) else { return }
+    let freed: u64 = 0
+    let done = false
+    s.sending.with_value_mut(i) { mut v =>
+        if v.reset.is_none() {
+            if end > start { freed = v.buffer.on_acked(Run { start, end }) }
+            if fin { v.fin_acked = true }
+            done = v.fin_acked && v.buffer.unacked() == 0
+        }
+    }
+    s.unacked -= freed
+    if done {
+        s.drop_sending(id)
+        s.events.push(.Finished(id))
+    }
+    if freed > 0 { s.wake_writers() }
+}
+
+fn Streams.on_lost(mut s: Streams, id: u64, start: u64, end: u64, fin: bool) {
+    let .Some(i) = s.sending.index_of_opt(id) else { return }
+    if s.sending.values_view()[i].reset.is_some() { return }
+    s.sending.with_value_mut(i) { mut v =>
+        v.buffer.on_lost(Run { start, end })
+        if fin && !v.fin_acked { v.fin_pending = true }
+    }
+    s.enqueue(id)
+}
+
+fn Streams.on_reset_acked(mut s: Streams, id: u64) { s.drop_sending(id) }
+
+fn Streams.resend_control(mut s: Streams, frame: SentFrame) {
+    match frame {
+        .MaxData => { s.want_max_data = true }
+        .MaxStreams(dir) => { s.want_max_streams[dir_slot(dir)] = true }
+        .MaxStreamData(id) => {
+            if s.receiving.get_view(id) is .Some(v) {
+                if v.size.is_none() && v.stopped.is_none() { s.control.push(.MaxStreamData { id, max: v.max }) }
+            }
+        }
+        .Reset(id) => s.send_reset(id)
+        .Stop(id) => {
+            if s.receiving.get_view(id) is .Some(v) {
+                if v.stopped is .Some(code) { s.control.push(.StopSending { id, code }) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The server refused our early data: every stream it knew nothing about is gone.
+fn Streams.forget_early(mut s: Streams) {
+    s = Streams.new(s.side, s.limits)
+}
+
+pub fn Streams.take_events(mut s: Streams) -> Vec<StreamEvent> { std.mem.take(mut s.events) }

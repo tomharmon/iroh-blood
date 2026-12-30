@@ -1,0 +1,111 @@
+namespace iroh.quic
+
+/// Numbers from `start` up to but not including `end`.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub start: u64
+    pub end: u64
+}
+
+/// A set of numbers kept as sorted, separate runs. Tracks stream bytes and packet numbers, which
+/// both arrive nearly in order and so collapse into very few runs.
+pub struct RangeSet { priv runs: Vec<Run> }
+
+pub fn RangeSet.new() -> RangeSet { RangeSet { runs: [] } }
+
+pub fn RangeSet.is_empty(s: RangeSet) -> bool { s.runs.is_empty() }
+
+/// How many separate runs there are.
+pub fn RangeSet.pieces(s: RangeSet) -> u64 { s.runs.len() }
+
+pub fn RangeSet.at(s: RangeSet, i: u64) -> Run { s.runs[i] }
+
+/// The first run that ends at or after `n`, by binary search.
+priv fn RangeSet.seek(s: RangeSet, n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.runs[mid].end < n { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn RangeSet.contains(s: RangeSet, n: u64) -> bool {
+    let i = s.seek(n + 1)
+    i < s.runs.len() && s.runs[i].start <= n
+}
+
+/// Adds a run, returning how many of its numbers were new.
+pub fn RangeSet.insert(mut s: RangeSet, run: Run) -> u64 {
+    if run.end <= run.start { return 0 }
+    let from = s.seek(run.start)
+    let merged = run
+    let known: u64 = 0
+    let to = from
+    while to < s.runs.len() && s.runs[to].start <= run.end {
+        let old = s.runs[to]
+        let lo = std.num.max(old.start, run.start)
+        let hi = std.num.min(old.end, run.end)
+        if hi > lo { known += hi - lo }
+        merged.start = std.num.min(merged.start, old.start)
+        merged.end = std.num.max(merged.end, old.end)
+        to += 1
+    }
+    if to == from + 1 {
+        s.runs[from] = merged
+        return run.end - run.start - known
+    }
+    let out: Vec<Run> = Vec.with_capacity(s.runs.len() + 1)
+    for i in 0..from { out.push(s.runs[i]) }
+    out.push(merged)
+    for i in to..s.runs.len() { out.push(s.runs[i]) }
+    s.runs = move out
+    run.end - run.start - known
+}
+
+pub fn RangeSet.remove(mut s: RangeSet, run: Run) {
+    if run.end <= run.start || s.runs.is_empty() { return }
+    let out: Vec<Run> = Vec.with_capacity(s.runs.len() + 1)
+    for old in s.runs {
+        if old.end <= run.start || old.start >= run.end {
+            out.push(old)
+            continue
+        }
+        if old.start < run.start { out.push(Run { start: old.start, end: run.start }) }
+        if old.end > run.end { out.push(Run { start: run.end, end: old.end }) }
+    }
+    s.runs = move out
+}
+
+/// The parts of `run` this set lacks, in order.
+pub fn RangeSet.missing(s: RangeSet, run: Run) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let at = run.start
+    let i = s.seek(run.start)
+    while at < run.end && i < s.runs.len() && s.runs[i].start < run.end {
+        let old = s.runs[i]
+        if old.start > at { out.push(Run { start: at, end: old.start }) }
+        at = std.num.max(at, old.end)
+        i += 1
+    }
+    if at < run.end { out.push(Run { start: at, end: run.end }) }
+    out
+}
+
+/// Takes up to `max` numbers off the low end.
+pub fn RangeSet.take_front(mut s: RangeSet, max: u64) -> Option<Run> {
+    if s.runs.is_empty() || max == 0 { return .None }
+    let first = s.runs[0]
+    if first.end - first.start > max {
+        s.runs[0].start = first.start + max
+        return .Some(Run { start: first.start, end: first.start + max })
+    }
+    s.runs.drop_front(1)
+    .Some(first)
+}
+
+/// Forgets the lowest runs until at most `max` remain.
+fn RangeSet.keep_newest(mut s: RangeSet, max: u64) {
+    if s.runs.len() > max { s.runs.drop_front(s.runs.len() - max) }
+}

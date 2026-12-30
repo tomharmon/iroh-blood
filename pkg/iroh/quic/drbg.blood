@@ -1,0 +1,44 @@
+namespace iroh.quic
+
+/// A connection's own source of unpredictable numbers: ChaCha20 keyed once from the system.
+///
+/// Owning one keeps the protocol engine free of side effects, so a test that fixes the seed
+/// replays a connection exactly.
+pub struct Drbg {
+    priv key: [u8; 32]
+    priv block: u64
+    priv spare: Vec<u8>
+}
+
+pub fn Drbg.new(seed: [u8; 32]) -> Drbg { Drbg { key: seed, block: 0, spare: [] } }
+
+pub fn Drbg.bytes(mut d: Drbg, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    while out.len() < n {
+        if d.spare.is_empty() {
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..8 { nonce[i] = ((d.block >> (i * 8)) & 0xff).to_u8() }
+            d.block += 1
+            let stream: [u8; 64] = [0; 64]
+            std.crypto.chacha20_block(d.key, 0, nonce, mut stream)
+            // The first half replaces the key, so a later leak cannot reveal earlier output.
+            for i in 0..32 { d.key[i] = stream[i] }
+            for i in 32..64 { d.spare.push(stream[i]) }
+        }
+        out.push(d.spare.pop() ?? 0)
+    }
+    out
+}
+
+pub fn Drbg.block32(mut d: Drbg) -> [u8; 32] { fixed32(d.bytes(32)) }
+
+pub fn Drbg.u64(mut d: Drbg) -> u64 { std.bytes.load_u64_le(d.bytes(8), 0) }
+
+fn Drbg.cid(mut d: Drbg) -> Cid { Cid.new(d.bytes(LOCAL_CID_LEN)) }
+
+fn Drbg.tls_entropy(mut d: Drbg) -> TlsEntropy {
+    let nonce: [u8; 12] = [0; 12]
+    let raw = d.bytes(12)
+    for i in 0..12 { nonce[i] = raw[i] }
+    TlsEntropy { hello: d.block32(), key_share: d.block32(), ticket_nonce: nonce, ticket_age_add: (d.u64() & 0xffff_ffff).to_u32() }
+}

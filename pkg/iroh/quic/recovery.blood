@@ -1,0 +1,312 @@
+namespace iroh.quic
+
+// How fast a path may send: round-trip estimation, congestion control, pacing and MTU discovery.
+// Every time in this package is a count of microseconds on a monotonic clock.
+
+pub const MILLIS: u64 = 1000
+pub const SECONDS: u64 = 1_000_000
+
+/// The coarsest timer precision the protocol assumes.
+priv const GRANULARITY: u64 = 1000
+
+/// The smallest datagram every QUIC path must carry.
+pub const MIN_MTU: u64 = 1200
+
+/// Round-trip time as RFC 9002 section 5 estimates it.
+@derive(Copy)
+pub struct Rtt {
+    pub latest: u64
+    pub min: u64
+    priv smoothed: u64
+    priv variance: u64
+    /// Whether anything was measured, as opposed to assumed.
+    pub measured: bool
+}
+
+pub fn Rtt.assume(initial: u64) -> Rtt {
+    Rtt { latest: initial, min: initial, smoothed: initial, variance: initial / 2, measured: false }
+}
+
+pub fn Rtt.get(r: Rtt) -> u64 { r.smoothed }
+
+/// A cautious guess for a new path to the same place.
+fn Rtt.conservative(r: Rtt) -> u64 { std.num.max(r.smoothed, r.latest) }
+
+/// How long to wait for an acknowledgement before suspecting loss.
+pub fn Rtt.pto_base(r: Rtt) -> u64 { r.smoothed + std.num.max(4 * r.variance, GRANULARITY) }
+
+fn Rtt.sample(mut r: Rtt, sample: u64, ack_delay: u64) {
+    r.latest = sample
+    if !r.measured {
+        r = Rtt { latest: sample, min: sample, smoothed: sample, variance: sample / 2, measured: true }
+        return
+    }
+    r.min = std.num.min(r.min, sample)
+    // Trust the peer's delay only as far as it leaves a believable round trip.
+    let adjusted = if sample >= r.min + ack_delay { sample - ack_delay } else { sample }
+    let off = if r.smoothed > adjusted { r.smoothed - adjusted } else { adjusted - r.smoothed }
+    r.variance = (3 * r.variance + off) / 4
+    r.smoothed = (7 * r.smoothed + adjusted) / 8
+}
+
+/// Which congestion controller a connection uses.
+@derive(Copy, Eq, Show)
+pub enum CongestionAlgorithm {
+    /// RFC 9438, the default.
+    Cubic
+    /// RFC 9002 section 7.
+    NewReno
+}
+
+/// The part of the state a loss changes, kept so a loss that proves false can be undone.
+@derive(Copy)
+priv struct Window {
+    size: u64
+    slow_start_below: u64
+    /// Packets sent before this no longer count against the window.
+    recovery_from: Option<u64>
+    /// Bytes earned towards the next increase.
+    credit: u64
+    w_max: f64
+    k: f64
+}
+
+pub struct Congestion {
+    priv algorithm: CongestionAlgorithm
+    priv mtu: u64
+    priv now: Window
+    priv before_loss: Option<Window>
+}
+
+priv const INITIAL_WINDOW: u64 = 12_000
+priv const CUBIC_BETA: f64 = 0.7
+priv const CUBIC_C: f64 = 0.4
+
+pub fn Congestion.new(algorithm: CongestionAlgorithm, mtu: u64) -> Congestion {
+    let window = Window {
+        size: INITIAL_WINDOW, slow_start_below: std.u64.MAX, recovery_from: .None, credit: 0, w_max: 0.0, k: 0.0
+    }
+    Congestion { algorithm, mtu, now: window, before_loss: .None }
+}
+
+pub fn Congestion.window(c: Congestion) -> u64 { c.now.size }
+
+priv fn Congestion.predates_recovery(c: Congestion, sent: u64) -> bool {
+    if c.now.recovery_from is .Some(at) { sent <= at } else { false }
+}
+
+/// Credits an acknowledged packet. A sender that ran out of data learns nothing about the path.
+fn Congestion.on_ack(mut c: Congestion, now: u64, sent: u64, bytes: u64, app_limited: bool, rtt: Rtt) {
+    if app_limited || c.predates_recovery(sent) { return }
+    if c.now.size < c.now.slow_start_below {
+        c.now.size += bytes
+        return
+    }
+    match c.algorithm {
+        .NewReno => {
+            c.now.credit += bytes
+            if c.now.credit >= c.now.size {
+                c.now.credit -= c.now.size
+                c.now.size += c.mtu
+            }
+        }
+        .Cubic => c.grow_cubic(now, rtt)
+    }
+}
+
+priv fn Congestion.grow_cubic(mut c: Congestion, now: u64, rtt: Rtt) {
+    if c.now.recovery_from is .None {
+        c.now.recovery_from = .Some(now)
+        c.now.w_max = c.now.size.to_f64()
+        c.now.k = 0.0
+    }
+    let since = now - (c.now.recovery_from ?? now)
+    let mtu = c.mtu.to_f64()
+    let peak = c.now.w_max / mtu
+    let t = since.to_f64() / 1.0e6
+    let round = std.num.max(rtt.get(), 1).to_f64() / 1.0e6
+    let ahead = t + round - c.now.k
+    let cubic = (CUBIC_C * ahead * ahead * ahead + peak) * mtu
+    let reno = (peak * CUBIC_BETA + 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA) * t / round) * mtu
+    let size = c.now.size.to_f64()
+    if cubic < reno {
+        // Never slower than Reno would be here.
+        if reno > size { c.now.credit += (reno - size).to_u64() }
+    } else if cubic > size {
+        // Capped, since a cubic grows without limit over a long quiet stretch.
+        c.now.credit += std.num.min((cubic - size) / size * mtu, 1.0e12).to_u64()
+    }
+    if c.now.credit >= c.mtu {
+        c.now.size += c.mtu
+        c.now.credit -= c.mtu
+    }
+}
+
+/// Reacts to loss, once per round trip however many packets were lost.
+fn Congestion.on_loss(mut c: Congestion, now: u64, sent: u64, persistent: bool) {
+    if c.predates_recovery(sent) { return }
+    c.before_loss = .Some(c.now)
+    let floor = 2 * c.mtu
+    let size = c.now.size.to_f64()
+    let keep = if c.algorithm == .Cubic { CUBIC_BETA } else { 0.5 }
+    // Falling short of the last peak means someone else wants room: aim lower next time.
+    c.now.w_max = if size < c.now.w_max { size * (1.0 + CUBIC_BETA) / 2.0 } else { size }
+    c.now.k = std.f64.cbrt(c.now.w_max / c.mtu.to_f64() * (1.0 - CUBIC_BETA) / CUBIC_C)
+    c.now.slow_start_below = std.num.max((size * keep).to_u64(), floor)
+    c.now.size = c.now.slow_start_below
+    c.now.credit = (c.now.credit.to_f64() * keep).to_u64()
+    c.now.recovery_from = .Some(now)
+    if persistent {
+        c.now.recovery_from = .None
+        c.now.w_max = c.now.size.to_f64()
+        c.now.slow_start_below = std.num.max((c.now.size.to_f64() * keep).to_u64(), floor)
+        c.now.credit = 0
+        c.now.size = floor
+    }
+}
+
+/// The packets behind the last loss turned up after all.
+fn Congestion.undo_loss(mut c: Congestion) {
+    if c.before_loss is .Some(old) {
+        if c.now.size < old.size { c.now = old }
+    }
+    c.before_loss = .None
+}
+
+fn Congestion.set_mtu(mut c: Congestion, mtu: u64) {
+    c.mtu = mtu
+    c.now.size = std.num.max(c.now.size, 2 * mtu)
+}
+
+/// Spreads a window of packets over the round trip instead of sending them in one burst.
+@derive(Copy)
+struct Pacer {
+    tokens: u64
+    refilled: u64
+}
+
+priv fn burst_size(rtt: Rtt, window: u64, mtu: u64) -> u64 {
+    // About two milliseconds' worth, within 10 to 256 packets.
+    let burst = window * 2000 / std.num.max(rtt.get(), 1)
+    std.num.clamp(burst, 10 * mtu, 256 * mtu)
+}
+
+/// When the next packet may go: `.None` for now, else the moment to try again.
+fn Pacer.delay(mut p: Pacer, now: u64, rtt: Rtt, window: u64, mtu: u64) -> Option<u64> {
+    let cap = burst_size(rtt, window, mtu)
+    let elapsed = std.num.min(now - std.num.min(p.refilled, now), 10 * SECONDS)
+    // A quarter faster than the window needs, so pacing itself never limits throughput.
+    let round = std.num.max(rtt.get(), 1)
+    let earned = std.num.min(window, 1u64 << 32) * 5 / 4 * elapsed / round
+    if earned > 0 {
+        p.tokens = std.num.min(p.tokens + earned, cap)
+        p.refilled = now
+    }
+    if p.tokens >= mtu || window > 1u64 << 32 { return .None }
+    let wait = (std.num.max(cap / 2, mtu) - p.tokens) * round / std.num.max(window * 5 / 4, 1)
+    .Some(now + std.num.max(wait, 1))
+}
+
+fn Pacer.spend(mut p: Pacer, bytes: u64) { p.tokens -= std.num.min(p.tokens, bytes) }
+
+/// What a connection does about larger packets.
+@derive(Copy)
+pub struct MtuOptions {
+    pub upper: u64 = 1452
+    /// How long to rest between searches.
+    pub interval: u64 = 600_000_000
+    /// How long to rest after large packets stopped getting through.
+    pub cooldown: u64 = 60_000_000
+    /// The search stops once it can gain no more than this.
+    pub step: u64 = 20
+}
+
+/// Finds the largest datagram a path carries, by probing (RFC 8899).
+struct MtuSearch {
+    current: u64
+    options: MtuOptions
+    peer_max: u64
+    lower: u64
+    upper: u64
+    probe: Option<u64>
+    probe_number: Option<u64>
+    lost: u64
+    /// When the next search may start.
+    resume: u64
+    searching: bool
+    /// Runs of lost packets that a shrunken path would explain, since a full-size packet last
+    /// got through.
+    suspicious: u64
+    last_lost: Option<u64>
+}
+
+fn MtuSearch.new(options: MtuOptions, peer_max: u64) -> MtuSearch {
+    MtuSearch {
+        current: MIN_MTU, options, peer_max, lower: MIN_MTU, upper: MIN_MTU, probe: .None, probe_number: .None
+        lost: 0, resume: 0, searching: false, suspicious: 0, last_lost: .None
+    }
+}
+
+/// The size to probe now, if any.
+fn MtuSearch.next_probe(mut m: MtuSearch, now: u64) -> Option<u64> {
+    if m.probe_number.is_some() { return .None }
+    if !m.searching {
+        if now < m.resume { return .None }
+        m.searching = true
+        m.lower = m.current
+        m.upper = std.num.max(std.num.min(m.options.upper, m.peer_max), m.current)
+        m.lost = 0
+        // The upper bound is most often right, so ask about it first.
+        m.probe = .Some(m.upper)
+    } else if m.lost >= 3 {
+        m.upper = (m.probe ?? m.upper) - 1
+        m.lost = 0
+        m.probe = .Some((m.lower + m.upper + 1) / 2)
+    } else if m.lost == 0 {
+        m.probe = .Some((m.lower + m.upper + 1) / 2)
+        if m.upper - m.lower >= m.options.step && m.probe == .Some(m.lower) { m.probe = .Some(m.upper) }
+    }
+    let size = m.probe ?? m.lower
+    if size <= m.lower || (size - m.lower < m.options.step && size != m.upper) || m.upper - m.lower < 1 {
+        m.searching = false
+        m.resume = now + m.options.interval
+        m.probe = .None
+        return .None
+    }
+    .Some(size)
+}
+
+/// Whether the path's MTU grew.
+fn MtuSearch.on_acked(mut m: MtuSearch, number: u64, size: u64) -> bool {
+    if m.probe_number == .Some(number) {
+        m.probe_number = .None
+        m.lost = 0
+        m.lower = m.probe ?? m.lower
+        m.current = m.lower
+        m.suspicious = 0
+        return true
+    }
+    if size >= m.current { m.suspicious = 0 }
+    false
+}
+
+/// Whether enough large packets vanished that the path must have shrunk.
+fn MtuSearch.on_lost(mut m: MtuSearch, now: u64, number: u64, size: u64) -> bool {
+    if m.probe_number == .Some(number) {
+        m.probe_number = .None
+        m.lost += 1
+        return false
+    }
+    let same_burst = if m.last_lost is .Some(last) { number == last + 1 } else { false }
+    m.last_lost = .Some(number)
+    if size <= MIN_MTU || same_burst { return false }
+    m.suspicious += 1
+    if m.suspicious <= 3 { return false }
+    m.suspicious = 0
+    m.current = MIN_MTU
+    m.searching = false
+    m.probe = .None
+    m.probe_number = .None
+    m.resume = now + m.options.cooldown
+    true
+}

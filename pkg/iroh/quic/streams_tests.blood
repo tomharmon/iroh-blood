@@ -1,0 +1,191 @@
+namespace iroh.quic
+
+priv struct StreamPair { a: Streams, b: Streams, rng: std.rand.Rng, loss: u64 }
+
+priv fn limits_params(l: StreamLimits) -> TransportParams {
+    TransportParams {
+        max_data: std.num.min(l.receive_window, VARINT_MAX), stream_data_bidi_local: l.stream_window
+        stream_data_bidi_remote: l.stream_window, stream_data_uni: l.stream_window, streams_bidi: l.max_bidi, streams_uni: l.max_uni
+    }
+}
+
+priv fn stream_pair(limits: StreamLimits, seed: u64, loss: u64) -> StreamPair {
+    let a = Streams.new(.Client, limits)
+    let b = Streams.new(.Server, limits)
+    a.set_peer_params(limits_params(limits))
+    b.set_peer_params(limits_params(limits))
+    let _ = a.take_events()
+    let _ = b.take_events()
+    StreamPair { a: move a, b: move b, rng: std.rand.seeded(seed), loss }
+}
+
+/// Carries one packet's worth of frames, or loses it `loss` percent of the time.
+priv fn carry(mut from: Streams, mut to: Streams, mut rng: std.rand.Rng, loss: u64) -> bool fails { TransportError } {
+    let out = std.bytes.Bytes.new()
+    let sent: Vec<SentFrame> = []
+    from.fill(mut out, 300, mut sent)
+    if out.is_empty() { return false }
+    assert(out.len() <= 300)
+    let lost = rng.below(100) < loss
+    if !lost {
+        for f in read_frames(out, .OneRtt)? {
+            match f {
+                .Stream { id, offset, fin, data } => to.on_stream(id, offset, data, fin)?
+                .MaxData(v) => to.on_max_data(v)
+                .MaxStreamData { id, max } => to.on_max_stream_data(id, max)?
+                .MaxStreams { dir, max } => to.on_max_streams(dir, max)?
+                .ResetStream { id, code, final_size } => to.on_reset(id, code, final_size)?
+                .StopSending { id, code } => to.on_stop(id, code)?
+                _ => {}
+            }
+        }
+    }
+    for f in sent {
+        match f {
+            .Stream { id, start, end, fin } => {
+                if lost { from.on_lost(id, start, end, fin) } else { from.on_acked(id, start, end, fin) }
+            }
+            .Reset(id) if !lost => from.on_reset_acked(id)
+            _ => { if lost { from.resend_control(f) } }
+        }
+    }
+    true
+}
+
+priv fn StreamPair.settle(mut p: StreamPair) fails { TransportError } {
+    loop {
+        let ab = carry(mut p.a, mut p.b, mut p.rng, p.loss)?
+        let ba = carry(mut p.b, mut p.a, mut p.rng, p.loss)?
+        if !ab && !ba { break }
+    }
+}
+
+priv fn pattern(n: u64) -> Vec<u8> { Vec.from_fn(n) { i => ((i * 7 + i / 251) % 256).to_u8() } }
+
+test "a stream delivers every byte in order through small windows and loss" (seed: u64) {
+    let p = stream_pair(StreamLimits { stream_window: 1000, receive_window: 1500, send_window: 700 }, seed, 20)
+    let .Some(id) = p.a.open(.Bi) else { return assert(false) }
+    let data = pattern(20_000)
+    let written: u64 = 0
+    let got: Vec<u8> = []
+    let finished = false
+    while !finished {
+        while written < data.len() {
+            let n = p.a.write(id, data.view_of()[written..data.len()]) catch { WriteError.Blocked => break, e => fail e }
+            written += n
+            if written == data.len() { p.a.finish(id)? }
+        }
+        p.settle()?
+        loop {
+            match p.b.read(id, 333) {
+                .Data(d) => got.push_bytes(d)
+                .Finished => {
+                    finished = true
+                    break
+                }
+                _ => break
+            }
+        }
+        p.settle()?
+    }
+    assert(got == data)
+    assert(p.b.accept(.Bi) == .Some(id))
+    assert(p.b.accept(.Bi) == .None)
+    assert(p.a.take_events().contains(.Finished(id)))
+    assert(!p.a.is_sending(id))
+}
+
+test "stream limits hold, and closing a stream frees its slot" {
+    let p = stream_pair(StreamLimits { max_uni: 2 }, 1, 0)
+    let .Some(first) = p.a.open(.Uni) else { return assert(false) }
+    let .Some(_) = p.a.open(.Uni) else { return assert(false) }
+    assert(p.a.open(.Uni) == .None)
+    p.a.finish(first)?
+    p.settle()?
+    assert(p.b.read(first, 10) is .Finished)
+    p.settle()?
+    assert(p.a.take_events().contains(.Available(.Uni)))
+    assert(p.a.open(.Uni).is_some())
+}
+
+test "a reset reaches the reader, and a stop reaches the writer" {
+    let p = stream_pair(StreamLimits {}, 1, 0)
+    let .Some(one) = p.a.open(.Bi) else { return assert(false) }
+    let .Some(two) = p.a.open(.Bi) else { return assert(false) }
+    let _ = p.a.write(one, b"abc")?
+    let _ = p.a.write(two, b"abc")?
+    p.settle()?
+    p.a.reset(one, 7)?
+    assert(p.b.stop(two, 9))
+    p.settle()?
+    assert(p.b.read(one, 10) is .Reset(7))
+    assert(p.a.take_events().contains(.Stopped { id: two, code: 9 }))
+    let outcome = try { p.a.write(two, b"more")? }
+    assert(outcome.is_err())
+}
+
+test "higher priority streams go first" {
+    let p = stream_pair(StreamLimits {}, 1, 0)
+    let .Some(low) = p.a.open(.Uni) else { return assert(false) }
+    let .Some(high) = p.a.open(.Uni) else { return assert(false) }
+    assert(p.a.set_priority(high, 5))
+    let _ = p.a.write(low, pattern(1000))?
+    let _ = p.a.write(high, pattern(1000))?
+    let order: Vec<u64> = []
+    loop {
+        let out = std.bytes.Bytes.new()
+        let sent: Vec<SentFrame> = []
+        p.a.fill(mut out, 300, mut sent)
+        if sent.is_empty() { break }
+        for f in sent { if f is .Stream { id, start, end, fin } { order.push(id) } }
+    }
+    order.dedup()
+    assert(order == [high, low])
+}
+
+test "peers that break the rules are caught" {
+    let small = StreamLimits { max_bidi: 1, stream_window: 10 }
+    let check = Streams.new(.Server, small)
+    assert((try { check.on_stream(4, 0, [], false)? }).is_err())
+    assert((try { check.on_stream(0, 5, b"123456".to_vec(), false)? }).is_err())
+    assert((try { check.on_stream(1, 0, [], false)? }).is_err())
+    assert((try { check.on_stream(0, 0, b"1234".to_vec(), true)? }).is_ok())
+    assert((try { check.on_stream(0, 0, b"12345".to_vec(), false)? }).is_err())
+    assert((try { check.on_max_stream_data(2, 1)? }).is_err())
+}
+
+test "chunks can be read before the gaps fill" {
+    let s = Streams.new(.Server, StreamLimits {})
+    s.on_stream(0, 5, b"later".to_vec(), true)?
+    assert(s.read(0, 100) is .Blocked)
+    let .Some(got) = s.read_unordered(0, 100) else { return assert(false) }
+    assert(got.0 == 5 && got.1 == b"later".to_vec())
+    s.on_stream(0, 0, b"first".to_vec(), false)?
+    let .Some(rest) = s.read_unordered(0, 100) else { return assert(false) }
+    assert(rest.0 == 0 && rest.1 == b"first".to_vec())
+    assert(s.read(0, 100) is .Finished)
+}
+
+test "range sets agree with a plain list" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let set = RangeSet.new()
+    let model: Vec<bool> = Vec.filled(64, false)
+    for _ in 0..200 {
+        let start = rng.below(64)
+        let run = Run { start, end: start + rng.below(65 - start) }
+        let fresh: u64 = 0
+        for i in run.start..run.end { if !model[i] { fresh += 1 } }
+        let gaps: u64 = 0
+        for g in set.missing(run) { gaps += g.end - g.start }
+        assert(gaps == fresh)
+        if rng.below(3) == 0 {
+            set.remove(run)
+            for i in run.start..run.end { model[i] = false }
+        } else {
+            assert(set.insert(run) == fresh)
+            for i in run.start..run.end { model[i] = true }
+        }
+        for i in 0..64 { assert(set.contains(i) == model[i]) }
+        for i in 1..set.pieces() { assert(set.at(i - 1).end < set.at(i).start) }
+    }
+}

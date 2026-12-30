@@ -1,0 +1,115 @@
+namespace iroh.quic
+
+test "round trips are smoothed as RFC 9002 describes" {
+    let r = Rtt.assume(333 * MILLIS)
+    assert(r.pto_base() == 999 * MILLIS)
+    r.sample(100 * MILLIS, 0)
+    assert(r.get() == 100 * MILLIS && r.pto_base() == 300 * MILLIS)
+    // The peer sat on this one for 20 ms, so the path itself was no slower.
+    r.sample(120 * MILLIS, 20 * MILLIS)
+    assert(r.get() == 100 * MILLIS && r.min == 100 * MILLIS)
+    // A claimed delay that would push the sample below the minimum is not believed.
+    r.sample(110 * MILLIS, 50 * MILLIS)
+    assert(r.get() > 100 * MILLIS)
+}
+
+priv fn grown(algorithm: CongestionAlgorithm, rounds: u64) -> u64 {
+    let c = Congestion.new(algorithm, MIN_MTU)
+    let rtt = Rtt.assume(50 * MILLIS)
+    c.on_loss(1000, 1000, false)
+    let start = c.window()
+    let now: u64 = 1000
+    for _ in 0..rounds {
+        now += 50 * MILLIS
+        let left = c.window()
+        while left >= MIN_MTU {
+            c.on_ack(now, now - 10, MIN_MTU, false, rtt)
+            left -= MIN_MTU
+        }
+    }
+    c.window() - start
+}
+
+test "windows double in slow start, shrink on loss, and recover" {
+    let rtt = Rtt.assume(50 * MILLIS)
+    let c = Congestion.new(.Cubic, MIN_MTU)
+    let start = c.window()
+    for _ in 0..start / MIN_MTU { c.on_ack(10, 5, MIN_MTU, false, rtt) }
+    assert(c.window() == 2 * start)
+    c.on_ack(10, 5, MIN_MTU, true, rtt)
+    assert(c.window() == 2 * start)
+    c.on_loss(100, 50, false)
+    let reduced = c.window()
+    assert(reduced == 2 * start * 7 / 10)
+    // More losses from the same flight are the same event.
+    c.on_loss(110, 60, false)
+    assert(c.window() == reduced)
+    c.undo_loss()
+    assert(c.window() == 2 * start)
+    c.on_loss(200, 150, true)
+    assert(c.window() == 2 * MIN_MTU)
+}
+
+test "both controllers grow after a loss, Cubic faster in the long run" {
+    // Reno earns about one packet per round trip.
+    let reno = grown(.NewReno, 200) / MIN_MTU
+    assert(reno >= 150 && reno <= 200)
+    assert(grown(.Cubic, 10) > 0)
+    assert(grown(.Cubic, 200) > grown(.NewReno, 200))
+}
+
+test "the pacer spreads a window over the round trip" {
+    let rtt = Rtt.assume(100 * MILLIS)
+    let window: u64 = 100 * MIN_MTU
+    let p = Pacer { tokens: 10 * MIN_MTU, refilled: 0 }
+    let now: u64 = 0
+    let sent: u64 = 0
+    while now < 1000 * MILLIS {
+        if p.delay(now, rtt, window, MIN_MTU) is .Some(at) {
+            assert(at > now)
+            now = at
+        } else {
+            p.spend(MIN_MTU)
+            sent += MIN_MTU
+        }
+    }
+    // Ten round trips, a quarter faster than one window each, plus the first burst.
+    assert(sent >= 11 * window && sent <= 13 * window)
+}
+
+test "MTU discovery finds the largest size a path carries" {
+    for carries in [1200u64, 1280, 1333, 1400, 1452] {
+        let m = MtuSearch.new(MtuOptions {}, 65527)
+        let number: u64 = 0
+        while m.next_probe(5) is .Some(size) {
+            m.probe_number = .Some(number)
+            if size <= carries { assert(m.on_acked(number, size)) } else { let _ = m.on_lost(5, number, size) }
+            number += 1
+            assert(number < 60)
+        }
+        assert(m.current <= carries && carries - m.current < 20)
+        assert(m.next_probe(6) is .None)
+        assert(m.next_probe(5 + MtuOptions {}.interval) is .Some(_) || m.current == 1452)
+    }
+}
+
+test "a path that shrinks falls back to the size every path carries" {
+    let m = MtuSearch.new(MtuOptions {}, 65527)
+    let .Some(size) = m.next_probe(0) else { return assert(false) }
+    m.probe_number = .Some(0)
+    assert(m.on_acked(0, size) && m.current == 1452)
+    let fell = false
+    for i in 1..6 { if m.on_lost(9, i * 10, 1452) { fell = true } }
+    assert(fell && m.current == MIN_MTU)
+    assert(m.next_probe(10) is .None)
+}
+
+test "generated numbers repeat with the seed and differ without it" {
+    let a = Drbg.new([1; 32])
+    let b = Drbg.new([1; 32])
+    let c = Drbg.new([2; 32])
+    let first = a.bytes(100)
+    assert(first == b.bytes(100))
+    assert(first != c.bytes(100))
+    assert(first != a.bytes(100))
+}
