@@ -1,0 +1,273 @@
+namespace examples.transfer
+
+// Measures how fast data gets from one endpoint to another. It speaks the same protocol as the example of
+// this name that comes with iroh for Rust, so either can be on the other side.
+//
+//     blood run --release examples.transfer.main -- provide
+//     blood run --release examples.transfer.main -- fetch ADDRESS --mode download --seconds 10
+//
+// Set `IROH_SECRET` to 64 hex digits to keep the same endpoint ID from one run to the next.
+
+priv const ALPN: str = "n0/iroh/transfer/example/1"
+/// The code that says all is well.
+priv const DONE: u64 = 1
+priv const CHUNK: u64 = 262_144
+
+/// Moves data between two endpoints, and tells how fast that went.
+@derive(cli.Command)
+enum Command {
+    /// Wait for others, and do as they ask.
+    Provide(Provide)
+    /// Connect to a provider, and transfer data.
+    Fetch(Fetch)
+}
+
+@derive(cli.Command, Copy)
+struct Provide {}
+
+@derive(cli.Command)
+struct Fetch {
+    @cli.Command(positional: true, help: "The provider's endpoint ID, and any addresses and relay URLs of its")
+    to: Vec<str>
+    @cli.Command(help: "download, upload, bidi or ping", default: "download")
+    mode: str
+    @cli.Command(help: "How many bytes to transfer")
+    size: Option<u64>
+    @cli.Command(help: "How long to transfer for, if no size is given", default: "10")
+    seconds: u64
+}
+
+/// How much to send.
+@derive(Copy)
+enum Length {
+    Bytes(u64)
+    Micros(u64)
+}
+
+/// What the client asks for on each stream. On the wire this is its length in 4 bytes, then a number for
+/// each choice, and the amount. Numbers have 7 bits to a byte, the lowest first.
+@derive(Copy)
+enum Request {
+    Download(Length)
+    Upload
+}
+
+fn Request.encode(r: Request) -> Vec<u8> {
+    let body: Vec<u8> = []
+    match r {
+        .Upload => body.push(1)
+        .Download(how) => {
+            body.push(0)
+            let n: u64 = 0
+            match how {
+                .Bytes(b) => {
+                    body.push(0)
+                    n = b
+                }
+                .Micros(t) => {
+                    body.push(1)
+                    n = t
+                }
+            }
+            while n > 127 {
+                body.push((n & 127 | 128).to_u8())
+                n = n >> 7
+            }
+            body.push(n.to_u8())
+        }
+    }
+    let out: Vec<u8> = [0, 0, 0, body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
+}
+
+/// `.None` for anything that is no request.
+fn Request.decode(body: [u8]) -> Option<Request> {
+    if body.len == 1 && body[0] == 1 { return .Some(.Upload) }
+    if body.len < 3 || body.len > 12 || body[0] != 0 || body[1] > 1 { return .None }
+    let n: u64 = 0
+    for i in 2..body.len {
+        let bits = (body[i] & 127).to_u64()
+        // The tenth byte has room for one bit only.
+        if i == 11 && bits > 1 { return .None }
+        n = n | (bits << ((i - 2) * 7))
+    }
+    .Some(.Download(if body[1] == 0 { .Bytes(n) } else { .Micros(n) }))
+}
+
+fn read_request(r: iroh.RecvStream) -> Option<Request> needs { iroh.Iroh, std.sys.Poll } {
+    let .Ok(head) = try r.read_exact(4) else { return .None }
+    let size = std.bytes.load_u32_be(head, 0).to_u64()
+    if size > 32 { return .None }
+    let .Ok(body) = try r.read_exact(size) else { return .None }
+    Request.decode(body)
+}
+
+/// Sends as much as asked for, and waits for the other side to confirm that it has it all.
+fn send(s: iroh.SendStream, r: iroh.RecvStream, how: Length) -> u64
+    needs { iroh.Iroh, std.sys.Poll } fails { iroh.WriteError, iroh.ReadError }
+{
+    let data: Vec<u8> = Vec.filled(CHUNK, 0xab)
+    let began = iroh.net.now_ns()
+    let total: u64 = 0
+    loop {
+        let n = match how {
+            .Bytes(all) => std.num.min(CHUNK, all - total)
+            .Micros(t) => if iroh.net.now_ns() - began < t * 1_000 { CHUNK } else { 0 }
+        }
+        if n == 0 { break }
+        s.write(data[0..n])?
+        total += n
+    }
+    s.finish()?
+    let _ = r.read_to_end(0)?
+    total
+}
+
+/// Reads all there is, then confirms by ending our side of the stream.
+fn drain(s: iroh.SendStream, r: iroh.RecvStream) -> u64 needs { iroh.Iroh, std.sys.Poll } fails { iroh.WriteError, iroh.ReadError } {
+    let total: u64 = 0
+    while r.read(1_048_576)? is .Some(d) { total += d.len() }
+    s.finish()?
+    total
+}
+
+fn say_speed(what: str, bytes: u64, began: u64) needs { std.sys.Stdio } {
+    let us = std.num.max((iroh.net.now_ns() - began) / 1_000, 1)
+    // Bytes per microsecond are megabytes per second.
+    examples.say("$what $bytes bytes in ${us / 1_000} ms, ${bytes / us} MB/s")
+}
+
+/// Tells whenever the connection takes another path, until it ends.
+fn watch_paths(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+    let seen: u64 = 0
+    loop {
+        let events = c.path_events(mut seen) ?? []
+        if events.is_empty() { return }
+        for x in events {
+            match x {
+                .Selected(addr) => examples.say("now by $addr")
+                .Closed { path, addr, stats } => examples.say("path $path to $addr is closed: ${stats.sent_bytes} bytes sent, ${stats.received_bytes} received, ${stats.lost_packets} packets lost, round trip ${stats.rtt} us")
+                _ => {}
+            }
+        }
+    }
+}
+
+fn serve(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
+    let who = if c.remote_id() is .Some(id) { id.short() } else { return }
+    examples.say("[$who] connected")
+    scope {
+        let watching = fork { watch_paths(c) }
+        defer watching.join_ok()
+        let why = c.serve_bi { s, r =>
+            let began = iroh.net.now_ns()
+            match read_request(r) {
+                .None => s.reset(0)
+                .Some(.Download(how)) => { let n: Option<u64> = try send(s, r, how); if n is .Some(x) { say_speed("[$who] sent", x, began) } }
+                .Some(.Upload) => { let n: Option<u64> = try drain(s, r); if n is .Some(x) { say_speed("[$who] received", x, began) } }
+            }
+        }
+        examples.say("[$who] $why")
+    }
+}
+
+fn download(c: iroh.Connection, how: Length) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    let began = iroh.net.now_ns()
+    let (s, r) = c.open_bi()?
+    s.write(Request.Download(how).encode())?
+    say_speed("received", drain(s, r)?, began)
+}
+
+fn upload(c: iroh.Connection, how: Length) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    let began = iroh.net.now_ns()
+    let (s, r) = c.open_bi()?
+    s.write(Request.Upload.encode())?
+    say_speed("sent", send(s, r, how)?, began)
+}
+
+fn provide_data()
+    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { iroh.BindError }
+{
+    let e = open(examples.setup(ALPN))?
+    scope {
+        let serving = fork { e.serve { c => serve(c) } }
+        defer serving.join_ok()
+        defer e.close() ?? ()
+        examples.say("providing at ${examples.show_addr(examples.reachable(e))}")
+        examples.wait_for_enter()
+    }
+}
+
+/// With the key from the environment, if there is one.
+fn open(o: iroh.Options) -> iroh.Endpoint needs { iroh.Iroh, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { iroh.BindError } {
+    let hex = std.sys.Env.var("IROH_SECRET") ?? ""
+    if hex.is_empty() { return iroh.Endpoint.bind(o)? }
+    let key = iroh.base.SecretKey.parse(hex) catch { why => {
+        examples.say("IROH_SECRET is no key: $why")
+        return iroh.Endpoint.bind(o)?
+    } }
+    defer key.wipe()
+    iroh.Endpoint.bind_as(key, o)?
+}
+
+fn fetch(f: Fetch) -> u8
+    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError }
+{
+    let .Some(to) = examples.parse_addr(f.to) else {
+        examples.say("that is no address of an endpoint")
+        return 2
+    }
+    let how: Length = if f.size is .Some(n) { .Bytes(n) } else { .Micros(f.seconds * 1_000_000) }
+    let e = open(examples.setup(""))?
+    let began = iroh.net.now_ns()
+    let c = e.connect(to, std.bytes.of_str(ALPN))?
+    examples.say("connected after ${(iroh.net.now_ns() - began) / 1_000_000} ms")
+    scope {
+        let watching = fork { watch_paths(c) }
+        defer watching.join_ok()
+        defer c.close(DONE, b"done")
+        match f.mode {
+            "upload" => upload(c, how)?
+            "bidi" => scope {
+                let up = fork {
+                    let done: Option<()> = try upload(c, how)
+                    if done.is_none() { examples.say("the upload failed") }
+                }
+                defer up.join_ok()
+                download(c, how)?
+            }
+            "ping" => std.sys.Clock.sleep(std.time.seconds(f.seconds.to_i64()))
+            _ => download(c, how)?
+        }
+    }
+    e.close() ?? ()
+    0
+}
+
+pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let command = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
+        let code: u8 = 0
+        iroh.run() {
+            match command {
+                .Provide(_) => provide_data()?
+                .Fetch(f) => { code = fetch(f)? }
+            }
+        }
+        code
+    }
+}
+
+test "requests go over the wire and back" {
+    for how in [Request.Download(.Bytes(0)), .Download(.Bytes(300)), .Download(.Micros(std.u64.MAX)), .Upload] {
+        let wire = how.encode()
+        assert wire[3].to_u64() == wire.len() - 4
+        let .Some(back) = Request.decode(wire[4..wire.len()]) else { return assert(false) }
+        assert back.encode() == wire
+    }
+    // What postcard makes of `Request::Download(Length::Size(300))`.
+    assert Request.Download(.Bytes(300)).encode() == [0, 0, 0, 4, 0, 0, 0xac, 0x02]
+    assert Request.decode([2]).is_none() && Request.decode([0, 2, 1]).is_none()
+}

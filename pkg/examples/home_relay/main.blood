@@ -1,0 +1,44 @@
+namespace examples.home_relay
+
+// Follows how the endpoint gets on with the relay by which others can find it.
+//
+//     blood run examples.home_relay.main -- [RELAY_URL]...
+
+fn watch(e: iroh.Endpoint) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+    let known: Option<iroh.RelayView> = .None
+    while (e.home_relay_change(known) ?? .None) is .Some(now) {
+        match now.status {
+            .Connecting => examples.say("${now.url}: connecting")
+            // From now on `Endpoint.wait_online` returns at once.
+            .Connected => examples.say("${now.url}: connected")
+            // The endpoint keeps trying. If the relay does not want us, though, trying the same again will
+            // not help, and an application should tell its user.
+            .Down(why) => examples.say("${now.url}: $why")
+        }
+        known = .Some(now)
+    }
+}
+
+pub fn main() -> u8 fails { iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let relays: Vec<iroh.relay.RelayConfig> = []
+        for word in std.os.args() {
+            let .Ok(url) = try iroh.base.RelayUrl.parse(word) else {
+                examples.say("$word is no relay URL")
+                return 2
+            }
+            relays.push(iroh.relay.RelayConfig.new(url))
+        }
+        let mode: iroh.RelayMode = if relays.is_empty() { .Default } else { .Only(iroh.relay.RelayMap.of(relays)) }
+        iroh.run() {
+            let e = iroh.Endpoint.bind(iroh.Options { relays: mode, ..iroh.direct_options() })?
+            scope {
+                let watching = fork { watch(e) }
+                defer watching.join_ok()
+                defer e.close() ?? ()
+                examples.wait_for_enter()
+            }
+        }
+        0
+    }
+}

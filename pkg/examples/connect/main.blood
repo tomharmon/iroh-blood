@@ -1,0 +1,43 @@
+namespace examples.connect
+
+// Connects to `examples.listen.main`.
+//
+//     blood run examples.connect.main -- [--datagrams] ENDPOINT_ID [IP:PORT | RELAY_URL]...
+//
+// The ID is enough as long as both sides use the default settings, which publish and look up addresses.
+
+pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError, iroh.DatagramError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let words = std.os.args()
+        let by_datagrams = words.contains("--datagrams")
+        words.retain { w => w != "--datagrams" }
+        let .Some(to) = examples.parse_addr(words) else {
+            examples.say("usage: connect [--datagrams] ENDPOINT_ID [IP:PORT | RELAY_URL]...")
+            return 2
+        }
+        iroh.run() {
+            let e = iroh.Endpoint.bind(examples.setup(""))?
+            let c = e.connect(to, std.bytes.of_str(if by_datagrams { examples.listen.ALPN_DATAGRAMS } else { examples.listen.ALPN }))?
+            let hello = "${e.id()} is saying hello!"
+            if by_datagrams {
+                // This one could get lost, so give up on the answer after a while.
+                c.send_datagram(std.bytes.of_str(hello))?
+                scope {
+                    let patience = fork {
+                        std.sys.Clock.sleep(std.time.seconds(3))
+                        c.close(1, b"no answer")
+                    }
+                    defer patience.cancel()
+                    let got = c.read_datagram()?
+                    examples.say("received: ${std.text.from_utf8(got) ?? "(not text)"}")
+                }
+            } else {
+                examples.say("received: ${examples.ask(c, hello)?}")
+            }
+            for p in c.paths() { examples.say("path ${p.id}: ${p.addr}, round trip ${p.stats.rtt} us${if p.is_selected { ", in use" } else { "" }}") }
+            c.close(0, b"bye!")
+            e.close() ?? ()
+        }
+        0
+    }
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "examples"
+    version: "0.1.0"
+    entry: "examples.echo.main"
+    caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Scheduler, .Env]
+    deps: [
+        Dep { name: "iroh", caps: [.Fs, .Net] }
+        Dep { name: "iroh.base" }
+        Dep { name: "iroh.quic" }
+        Dep { name: "iroh.net", caps: [.Fs, .Net] }
+        Dep { name: "iroh.dns", caps: [.Fs, .Net] }
+        Dep { name: "iroh.relay", caps: [.Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

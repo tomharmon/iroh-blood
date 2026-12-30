@@ -1,0 +1,47 @@
+namespace examples.listen
+
+// Waits for connections, for `examples.connect.main` to try from another terminal or another machine.
+//
+//     blood run examples.listen.main
+
+pub const ALPN: str = "n0/iroh/examples/magic/0"
+/// The same, but by datagrams, which may get lost.
+pub const ALPN_DATAGRAMS: str = "n0/iroh/examples/magic-unreliable/0"
+
+fn greet(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
+    let .Some(id) = c.remote_id() else { return }
+    examples.say("new connection from $id")
+    if c.alpn() == std.bytes.of_str(ALPN_DATAGRAMS) {
+        while (try c.read_datagram()) is .Ok(d) {
+            examples.say("received a datagram: ${std.text.from_utf8(d) ?? "(not text)"}")
+            c.send_datagram(b"hi! you connected to me") ?? ()
+        }
+    } else {
+        let _ = c.serve_bi { send, recv =>
+            // The side that opens a stream must send first, or the other never learns of it.
+            let line = recv.read_to_end(100) ?? []
+            examples.say("received: ${std.text.from_utf8(line) ?? "(not text)"}")
+            send.write(b"hi! you connected to me") ?? ()
+            send.finish() ?? ()
+        }
+    }
+    examples.say("$id is gone")
+}
+
+pub fn main() fails { iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        iroh.run() {
+            let o = examples.setup(ALPN)
+            o.alpns.push(std.bytes.of_str(ALPN_DATAGRAMS))
+            let e = iroh.Endpoint.bind(o)?
+            scope {
+                let serving = fork { e.serve { c => greet(c) } }
+                defer serving.join_ok()
+                defer e.close() ?? ()
+                let addr = examples.show_addr(examples.reachable(e))
+                examples.say("In another terminal, run\n\n    blood run examples.connect.main -- $addr\n\nor, to talk by datagrams,\n\n    blood run examples.connect.main -- --datagrams $addr\n")
+                examples.wait_for_enter()
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+namespace examples.screening
+
+// Turns away every other connection, as early as that can be done: before the handshake.
+//
+//     blood run examples.screening.main
+
+priv const ALPN: str = "iroh-example/screening-connection/0"
+
+fn screen(i: iroh.Incoming, attempts: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio }
+{
+    let earlier: u64 = 0
+    attempts.with { n => earlier = n.fetch_add(1, .Relaxed) }
+    if earlier % 2 == 1 {
+        examples.say("server: turning this one away")
+        i.refuse()
+        return
+    }
+    if (try i.accept()) is .Ok(c) { examples.echo(c) }
+}
+
+pub fn main() fails { iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let attempts = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move attempts)
+        iroh.run() {
+            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
+            let client = iroh.Endpoint.bind(examples.setup(""))?
+            scope {
+                let serving = fork { server.serve_incoming { i => screen(i, attempts) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let to = examples.reachable(server)
+                for n in 0..3 {
+                    match try client.connect(to, std.bytes.of_str(ALPN)) {
+                        .Ok(c) => {
+                            examples.say("client: attempt $n got back ${examples.ask(c, "hello") ?? "nothing"}")
+                            c.close(0, b"bye!")
+                        }
+                        .Err(why) => examples.say("client: attempt $n: $why")
+                    }
+                }
+                client.close() ?? ()
+            }
+        }
+    }
+}

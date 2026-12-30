@@ -1,0 +1,76 @@
+namespace examples
+
+// What the examples share.
+
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// The settings that suit most applications, unless `IROH_EXAMPLES_LOCAL` is set: then nothing leaves this
+/// machine's own network, and endpoints find each other only by the addresses you pass on.
+pub fn setup(alpn: str) -> iroh.Options needs { std.sys.Env } {
+    let o = if is_local() { iroh.direct_options() } else { iroh.options() }
+    if !alpn.is_empty() { o.alpns = [std.bytes.of_str(alpn)] }
+    o
+}
+
+pub fn is_local() -> bool needs { std.sys.Env } { std.sys.Env.var("IROH_EXAMPLES_LOCAL").is_some() }
+
+/// Waits until others can reach an endpoint, and answers how.
+pub fn reachable(e: iroh.Endpoint) -> iroh.base.EndpointAddr needs { iroh.Iroh, std.sys.Env, std.sys.Poll } {
+    if !is_local() { let _ = e.wait_online() ?? false }
+    let addr = e.addr()
+    while addr.is_empty() {
+        let .Some(next) = e.addr_change(addr) ?? .None else { break }
+        addr = next
+    }
+    addr
+}
+
+/// An address given on the command line: an endpoint's ID, and any number of `ip:port` and relay URLs at
+/// which it may be.
+pub fn parse_addr(words: [str]) -> Option<iroh.base.EndpointAddr> {
+    if words.len() == 0 { return .None }
+    let .Ok(id) = try iroh.base.EndpointId.parse(words[0]) else { return .None }
+    let out = iroh.base.EndpointAddr.new(id)
+    for w in words[1..words.len()] {
+        if w.starts_with("http") {
+            let .Ok(url) = try iroh.base.RelayUrl.parse(w) else { return .None }
+            out = out.with(.Relay(url))
+        } else {
+            let .Ok(ip) = try iroh.base.IpPort.parse(w) else { return .None }
+            out = out.with(.Ip(ip))
+        }
+    }
+    .Some(out)
+}
+
+/// The same the other way around, for pasting into another terminal.
+pub fn show_addr(a: iroh.base.EndpointAddr) -> str {
+    let out = "${a.id}"
+    for ip in a.ips() { out.push(" $ip") }
+    for url in a.relays() { out.push(" $url") }
+    out
+}
+
+/// Waits for the Enter key, or the end of the input.
+pub fn wait_for_enter() needs { std.sys.Stdio } {
+    say("Press Enter to stop.")
+    let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
+}
+
+/// Sends back what comes in on each stream, until the connection ends.
+pub fn echo(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll } {
+    let _ = c.serve_bi { send, recv =>
+        while (recv.read(65_536) ?? .None) is .Some(data) { send.write(data) ?? () }
+        send.finish() ?? ()
+    }
+}
+
+/// Sends a line on a stream of its own, and answers what comes back.
+pub fn ask(c: iroh.Connection, line: str) -> str
+    needs { iroh.Iroh, std.sys.Poll } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError }
+{
+    let (send, recv) = c.open_bi()?
+    send.write(std.bytes.of_str(line))?
+    send.finish()?
+    std.text.from_utf8(recv.read_to_end(10_000)?) ?? "(not text)"
+}

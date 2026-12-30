@@ -1,0 +1,36 @@
+namespace examples.hybrid_only
+
+// Insists on the key exchange that is meant to withstand quantum computers. Endpoints prefer it anyway, but
+// make do with the classical one for the sake of those who do not know it.
+//
+//     blood run examples.hybrid_only.main
+
+priv const ALPN: str = "iroh-example/hybrid-key-exchange-only/0"
+
+pub fn main() fails { iroh.BindError, iroh.ConnectError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        iroh.run() {
+            let o = examples.setup(ALPN)
+            o.quic.key_exchange = .HybridOnly
+            let server = iroh.Endpoint.bind(o)?
+            // This one has the usual settings.
+            let client = iroh.Endpoint.bind(examples.setup(""))?
+            let dated = examples.setup("")
+            dated.quic.key_exchange = .Classic
+            let old_client = iroh.Endpoint.bind(dated)?
+            scope {
+                let serving = fork { server.serve { c => {
+                    if c.key_group() is .Some(g) { examples.say("server: connected by $g") }
+                    let .Ok(_) = try c.wait_closed() else { return }
+                } } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let to = examples.reachable(server)
+                let c = client.connect(to, std.bytes.of_str(ALPN))?
+                if c.key_group() is .Some(g) { examples.say("client: connected by $g") }
+                c.close(0, b"done")
+                if (try old_client.connect(to, std.bytes.of_str(ALPN))) is .Err(why) { examples.say("old client: $why") }
+            }
+        }
+    }
+}

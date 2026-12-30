@@ -1,0 +1,31 @@
+namespace examples.incoming_filter
+
+// Has everyone who connects directly prove first that their address is their own. That costs them a round
+// trip, and keeps others from flooding us from made-up addresses.
+//
+//     blood run examples.incoming_filter.main
+
+priv const ALPN: str = "iroh-example/incoming-filter/0"
+
+fn judge(v: iroh.Visitor) -> iroh.Verdict needs { std.sys.Stdio } {
+    let verdict: iroh.Verdict = if v.from.is_ip() && !v.is_validated { .Retry } else { .Accept }
+    examples.say("${v.from}: $verdict")
+    verdict
+}
+
+pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        iroh.run() {
+            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
+            let client = iroh.Endpoint.bind(examples.setup(""))?
+            scope {
+                let serving = fork { server.serve_some({ v => judge(v) }, { c => examples.echo(c) }) }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(examples.reachable(server), std.bytes.of_str(ALPN))?
+                examples.say("got back: ${examples.ask(c, "let me in")?}")
+                client.close() ?? ()
+            }
+        }
+    }
+}

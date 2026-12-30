@@ -16,10 +16,14 @@ pub enum KeyExchange {
 }
 
 /// A key exchange that TLS has a number for.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum KeyGroup {
     X25519
     X25519MlKem768
+}
+
+impl Show for KeyGroup {
+    fn show(g: KeyGroup, mut out: str) { out.push(if g == .X25519 { "X25519" } else { "X25519MLKEM768" }) }
 }
 
 fn KeyGroup.code(g: KeyGroup) -> u16 {

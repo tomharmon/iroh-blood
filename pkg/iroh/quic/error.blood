@@ -1,7 +1,7 @@
 namespace iroh.quic
 
 /// Why QUIC itself closes a connection (RFC 9000 section 20.1, plus the multipath draft).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum TransportCode {
     NoError
     Internal
@@ -23,6 +23,32 @@ pub enum TransportCode {
     /// A TLS alert.
     Crypto(u8)
     Other(u64)
+}
+
+impl Show for TransportCode {
+    fn show(c: TransportCode, mut out: str) {
+        match c {
+            .NoError => out.push("no error")
+            .Internal => out.push("internal error")
+            .ConnectionRefused => out.push("connection refused")
+            .FlowControl => out.push("flow control violated")
+            .StreamLimit => out.push("too many streams")
+            .StreamState => out.push("frame does not fit the state of its stream")
+            .FinalSize => out.push("final size changed")
+            .FrameEncoding => out.push("malformed frame")
+            .TransportParameter => out.push("bad transport parameter")
+            .ConnectionIdLimit => out.push("too many connection IDs")
+            .ProtocolViolation => out.push("protocol violation")
+            .InvalidToken => out.push("invalid token")
+            .Application => out.push("closed by the application")
+            .CryptoBufferExceeded => out.push("too many handshake bytes")
+            .KeyUpdate => out.push("bad key update")
+            .AeadLimitReached => out.push("keys worn out")
+            .NoViablePath => out.push("no viable path")
+            .Crypto(alert) => out.push("TLS alert $alert")
+            .Other(n) => out.push("code $n")
+        }
+    }
 }
 
 pub fn TransportCode.to_u64(c: TransportCode) -> u64 {

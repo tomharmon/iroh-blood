@@ -1,0 +1,48 @@
+namespace examples.echo
+
+// The smallest whole program: one endpoint that sends back what it is sent, and one that tries it out.
+//
+//     blood run examples.echo.main
+
+/// Names the protocol. Both sides must know the same one, or they do not get connected.
+priv const ALPN: str = "iroh-example/echo/0"
+
+/// Runs for every connection, in a task of its own.
+fn echo(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+    if c.remote_id() is .Some(id) { examples.say("accepted a connection from $id") }
+    let .Ok((send, recv)) = try c.accept_bi() else { return }
+    let size: u64 = 0
+    while (recv.read(65_536) ?? .None) is .Some(data) {
+        size += data.len()
+        send.write(data) ?? ()
+    }
+    // Tells the other side that there is no more to come.
+    send.finish() ?? ()
+    examples.say("sent back $size bytes")
+    // They close the connection once they have it all.
+    let .Ok(_) = try c.wait_closed() else { return }
+}
+
+pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        iroh.run() {
+            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
+            scope {
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+
+                let client = iroh.Endpoint.bind(examples.setup(""))?
+                let c = client.connect(examples.reachable(server), std.bytes.of_str(ALPN))?
+                let (send, recv) = c.open_bi()?
+                send.write(b"Hello, world!")?
+                send.finish()?
+                let reply = recv.read_to_end(1000)?
+                examples.say("got back: ${std.text.from_utf8(reply) ?? "something else"}")
+                c.close(0, b"bye!")
+                // Closing an endpoint waits for the last words of its connections to go out.
+                client.close() ?? ()
+            }
+        }
+    }
+}

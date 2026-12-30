@@ -1,0 +1,61 @@
+namespace examples.custom_transport
+
+// Connects two endpoints by a medium that iroh knows nothing about, here two queues in memory. For real, this
+// could be Bluetooth or a serial line.
+//
+//     blood run examples.custom_transport.main -- [--keep-ip]
+
+priv const ALPN: str = "iroh-example/echo/0"
+
+/// Takes what one endpoint wants to send, and hands it to the other as coming from `name`. Ends with the
+/// endpoint.
+fn carry(from: iroh.Transport, to: iroh.Transport, name: str) needs { iroh.Iroh, std.sys.Poll } {
+    loop {
+        let some = from.outgoing(64) ?? []
+        if some.is_empty() { return }
+        // Each datagram comes with the address it goes to. There is only one here, so no need to look.
+        to.deliver(some.map({ d => (std.bytes.of_str(name), d.1.clone()) }))
+    }
+}
+
+fn settings(keep_ip: bool) -> iroh.Options {
+    // Without sockets, our transport is all there is. With them, prefer it nevertheless.
+    let prefer: Map<u64, iroh.Bias> = Map.new()
+    prefer.insert(iroh.TRANSPORT_TEST, iroh.Bias { head_start: 1_000_000 })
+    iroh.Options {
+        binds: if keep_ip { iroh.any_port() } else { [] }
+        transports: [iroh.TRANSPORT_TEST]
+        path_policy: iroh.PathPolicy { custom: move prefer }
+        alpns: [std.bytes.of_str(ALPN)]
+        ..iroh.direct_options()
+    }
+}
+
+pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let keep_ip = std.os.args().contains("--keep-ip")
+        iroh.run() {
+            let server = iroh.Endpoint.bind(settings(keep_ip))?
+            let client = iroh.Endpoint.bind(settings(keep_ip))?
+            let .Some(here) = client.transport(iroh.TRANSPORT_TEST) else { return }
+            let .Some(there) = server.transport(iroh.TRANSPORT_TEST) else { return }
+            // Goes into the server's address, by which the client learns how to reach it.
+            there.set_addrs([std.bytes.of_str("server")])
+            scope {
+                let forth = fork { carry(here, there, "client") }
+                defer forth.join_ok()
+                let back = fork { carry(there, here, "server") }
+                defer back.join_ok()
+                let serving = fork { server.serve { c => examples.echo(c) } }
+                defer serving.join_ok()
+                defer client.close() ?? ()
+                defer server.close() ?? ()
+                let c = client.connect(server.addr(), std.bytes.of_str(ALPN))?
+                examples.say("got back: ${examples.ask(c, "Hello over the wire")?}")
+                std.sys.Clock.sleep(std.time.millis(500))
+                for p in c.paths() { examples.say("path ${p.id}: ${p.addr}${if p.is_selected { ", in use" } else { "" }}") }
+                c.close(0, b"bye!")
+            }
+        }
+    }
+}

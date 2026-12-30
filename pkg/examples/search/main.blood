@@ -1,0 +1,73 @@
+namespace examples.search
+
+// A little protocol of our own: asks another endpoint how many of its texts contain a word.
+//
+//     blood run examples.search.main -- listen hello-world foo-bar hello-moon
+//     blood run examples.search.main -- query ADDRESS hello
+//
+// ADDRESS is what `listen` prints. The answer above is 2.
+//
+// The client opens a stream for each query, writes it, and finishes. The server answers with the number of
+// matches, as 8 bytes, highest first.
+
+priv const ALPN: str = "iroh-example/text-search/0"
+priv const MAX_QUERY: u64 = 64
+
+/// Answers queries until the client goes.
+fn answer(c: iroh.Connection, texts: Vec<str>) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll } {
+    let _ = c.serve_bi { send, recv =>
+        // Asks for a reset if they say more than they should.
+        match try recv.read_to_end(MAX_QUERY) {
+            .Err(_) => send.reset(1)
+            .Ok(bytes) => {
+                let word = std.text.from_utf8(bytes) ?? ""
+                let matches: u64 = 0
+                for t in texts { if t.contains(word) { matches += 1 } }
+                let out = std.bytes.Bytes.new()
+                out.push_u64_be(matches)
+                send.write(out) ?? ()
+                send.finish() ?? ()
+            }
+        }
+    }
+}
+
+fn query(c: iroh.Connection, word: str) -> u64 needs { iroh.Iroh, std.sys.Poll } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    let (send, recv) = c.open_bi()?
+    send.write(std.bytes.of_str(word))?
+    send.finish()?
+    std.bytes.load_u64_be(recv.read_exact(8)?, 0)
+}
+
+pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "listen" {
+            let texts = args[1..args.len()].to_vec()
+            iroh.run() {
+                let e = iroh.Endpoint.bind(examples.setup(ALPN))?
+                scope {
+                    let serving = fork { e.serve { c => answer(c, texts) } }
+                    defer serving.join_ok()
+                    defer e.close() ?? ()
+                    examples.say("listening at ${examples.show_addr(examples.reachable(e))}")
+                    examples.wait_for_enter()
+                }
+            }
+            return 0
+        }
+        let to: Option<iroh.base.EndpointAddr> = if args.len() > 2 && args[0] == "query" { examples.parse_addr(args[1..args.len() - 1]) } else { .None }
+        let .Some(addr) = to else {
+            examples.say("usage: search listen TEXT... | search query ADDRESS WORD")
+            return 2
+        }
+        iroh.run() {
+            let e = iroh.Endpoint.bind(examples.setup(""))?
+            let c = e.connect(addr, std.bytes.of_str(ALPN))?
+            examples.say("found ${query(c, args[args.len() - 1])?} matches")
+            c.close(0, b"bye!")
+            e.close() ?? ()
+        }
+        0
+    }
+}

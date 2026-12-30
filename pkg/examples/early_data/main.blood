@@ -1,0 +1,58 @@
+namespace examples.early_data
+
+// Saves a round trip whenever we have met the other side before: the first request travels along with the
+// handshake ("0-RTT").
+//
+//     blood run examples.early_data.main
+//
+// Someone who records such a request can send it again, and the server cannot tell. So only send early what
+// does no harm when it happens twice, like the lookups here.
+
+priv const ALPN: str = "iroh-example/early-data/0"
+priv const ROUNDS: u64 = 5
+
+/// Answers as soon as something arrives, without waiting to learn who is asking.
+fn answer(i: iroh.Incoming) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll } {
+    let .Ok(accepting) = try i.start(.None) else { return }
+    examples.echo(accepting.early())
+}
+
+fn round(client: iroh.Endpoint, server: iroh.base.EndpointAddr, number: u64)
+    needs { iroh.Iroh, iroh.Hooks, std.sys.Poll, std.sys.Stdio }
+    fails { iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError }
+{
+    let began = iroh.net.now_ns()
+    let dialing = client.dial(server, iroh.ConnectOptions { alpns: [std.bytes.of_str(ALPN)] })?
+    let question = "question $number"
+    let was_early = false
+    let reply = ""
+    if dialing.early() is .Some(c) {
+        // The first try goes out right away. If the server no longer knows us, it has to be made again.
+        let first: Option<str> = try examples.ask(c, question)
+        was_early = c.wait_handshake()?
+        if was_early { reply = first ?? "" }
+    }
+    let c = dialing.wait()?
+    if !was_early { reply = examples.ask(c, question)? }
+    assert reply == question
+    let us = (iroh.net.now_ns() - began) / 1_000
+    examples.say("round $number: $us us${if was_early { ", with early data" } else { "" }}")
+    c.close(0, [])
+}
+
+pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        iroh.run() {
+            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
+            let client = iroh.Endpoint.bind(examples.setup(""))?
+            scope {
+                let serving = fork { server.serve_incoming { i => answer(i) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let to = examples.reachable(server)
+                for i in 0..ROUNDS { round(client, to, i)? }
+                client.close() ?? ()
+            }
+        }
+    }
+}
