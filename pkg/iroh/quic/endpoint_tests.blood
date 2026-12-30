@@ -111,6 +111,29 @@ test "an accepted client connects and both sides forget it after closing" {
     assert p.client.next_timeout().is_none() && p.server.next_timeout().is_none()
 }
 
+test "what arrived before the end can be read after it" {
+    let p = pair(.Accept)
+    let id = p.dial()
+    p.run(SECONDS)
+    assert p.client.with(id) { mut c =>
+        if c.streams.open(.Uni) is .Some(s) {
+            let _ = try { c.streams.write(s, b"last words")? }
+            let _ = try { c.streams.finish(s)? }
+        }
+    }
+    p.run(SECONDS)
+    let now = p.now
+    assert p.client.with(id) { mut c => c.close(now, 0, []) }
+    p.run(20 * SECONDS)
+    must(p.logged("server gone"), std.text.join(p.log, ", "))
+    let .Some(theirs) = p.server_conn else { assert false }
+    let got: Vec<u8> = []
+    assert p.server.with(theirs) { mut c =>
+        if c.streams.accept(.Uni) is .Some(s) { if c.streams.read(s, 100) is .Data(d) { got = d.clone() } }
+    }
+    assert got == b"last words".to_vec()
+}
+
 test "a refused client hears so" {
     let p = pair(.Refuse)
     let _ = p.dial()

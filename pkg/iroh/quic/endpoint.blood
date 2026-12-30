@@ -30,7 +30,8 @@ pub struct Incoming {
 pub enum EndpointEvent {
     Incoming(u64)
     Connection { id: ConnId, event: Event }
-    /// The connection is gone, and its `ConnId` means nothing any more.
+    /// The connection is over, goodbyes included. For a while it can still be looked at, and what
+    /// arrived in time be read.
     Gone(ConnId)
 }
 
@@ -54,6 +55,9 @@ priv const MAX_WAIT: u64 = 30_000_000
 priv const REMEMBERED_SERVERS: u64 = 256
 priv const TICKETS_PER_SERVER: u64 = 8
 
+/// Connections that are over but can still be read from.
+priv const ATTIC: u64 = 128
+
 priv struct Keepsakes {
     tickets: Vec<Ticket>
     token: Vec<u8>
@@ -67,6 +71,7 @@ pub struct Endpoint {
     priv vault: TicketVault
     priv mint: TokenMint
     priv connections: Map<u64, Connection>
+    priv attic: std.OrderedMap<u64, Connection>
     priv next_id: u64
     priv routes: Map<Cid, u64>
     /// Clients address their first packets to an ID they made up.
@@ -94,7 +99,7 @@ pub fn Endpoint.new(o: EndpointOptions) -> Endpoint {
     let mint = token_mint(rng.block32())
     Endpoint {
         config: o.config.clone(), alpns: o.alpns.clone(), rng: move rng, reset_key, vault: move vault, mint: move mint
-        connections: Map.new(), next_id: 0, routes: Map.new(), starts: Map.new(), start_of: Map.new(), resets: Map.new()
+        connections: Map.new(), attic: std.OrderedMap.new(), next_id: 0, routes: Map.new(), starts: Map.new(), start_of: Map.new(), resets: Map.new()
         waiting: Map.new(), waiting_at: Map.new(), ready: std.VecDeque.new(), is_ready: Set.new()
         timers: std.BTreeMap.new(), timer_of: Map.new(), replies: std.VecDeque.new(), last_reset: 0
         keepsakes: std.OrderedMap.new(), events: []
@@ -113,13 +118,20 @@ pub fn Endpoint.is_empty(e: Endpoint) -> bool { e.connections.is_empty() }
 
 pub fn Endpoint.ids(e: Endpoint) -> Vec<ConnId> { e.connections.keys_view().to_vec().map { raw => ConnId { raw } } }
 
-/// Looks at a connection, or `.None` once it is gone.
-pub fn Endpoint.get(e: Endpoint, id: ConnId) -> Option<view Connection> { e.connections.get_view(id.raw) }
+/// Looks at a connection, or `.None` if it is long gone.
+pub fn Endpoint.get(e: Endpoint, id: ConnId) -> Option<view Connection> {
+    if e.connections.contains(id.raw) { e.connections.get_view(id.raw) } else { e.attic.get_view(id.raw) }
+}
 
-/// Lets `act` work on a connection. False if it is gone. What comes of it, events included, shows
+/// Lets `act` work on a connection. False if it is long gone. What comes of it, events included, shows
 /// once `next_transmit` has been drained.
 pub fn Endpoint.with(mut e: Endpoint, id: ConnId, act: |mut Connection| -> ()) -> bool {
-    let .Some(i) = e.connections.index_of_opt(id.raw) else { return false }
+    let .Some(i) = e.connections.index_of_opt(id.raw) else {
+        let .Some(old) = e.attic.remove(id.raw) else { return false }
+        act(mut old)
+        e.attic.insert(id.raw, move old)
+        return true
+    }
     e.connections.with_value_mut(i) { mut c => act(mut c) }
     e.wake(id.raw)
     true
@@ -446,7 +458,11 @@ priv fn Endpoint.collect(mut e: Endpoint, now: u64, id: u64) {
     }
     if gone {
         if e.timer_of.remove(id) is .Some(at) { let _ = e.timers.remove((at, id)) }
-        let _ = e.connections.remove(id)
+        if e.connections.remove(id) is .Some(over) { e.attic.insert(id, move over) }
+        while e.attic.len() > ATTIC {
+            let oldest = e.attic.key_at(0) catch { NotFound => break }
+            let _ = e.attic.remove(oldest)
+        }
         if e.start_of.remove(id) is .Some(cid) { let _ = e.starts.remove(cid) }
         e.events.push(.Gone(ConnId { raw: id }))
         return
