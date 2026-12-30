@@ -1,0 +1,153 @@
+namespace iroh.net
+
+// As much of HTTP/1.1 as iroh needs: one request on a connection of its own, and message heads.
+
+@derive(Copy, Eq, Show)
+pub struct BadHttp {}
+
+/// The largest message head taken.
+priv const MAX_HEAD: u64 = 16_384
+
+/// The start line and header fields of a message.
+@derive(Eq)
+pub struct HttpHead {
+    /// Such as `GET /ping HTTP/1.1` or `HTTP/1.1 200 OK`.
+    pub line: str
+    /// Bytes up to and including the empty line.
+    pub len: u64
+    /// Names in lower case.
+    priv fields: Vec<(str, str)>
+}
+
+/// Reads the head at the start of `bytes`, or answers `.None` while it is incomplete.
+pub fn HttpHead.read(bytes: [u8]) -> Option<HttpHead> fails { BadHttp } {
+    let end: u64 = 0
+    while end + 4 <= bytes.len() && bytes[end..end + 4] != b"\r\n\r\n" { end += 1 }
+    if end + 4 > bytes.len() {
+        if bytes.len() > MAX_HEAD { fail BadHttp {} }
+        return .None
+    }
+    let text = std.text.from_utf8_slice(bytes[0..end]) catch { std.Malformed { .. } => fail BadHttp {} }
+    let lines = text.split("\r\n")
+    let fields: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch { NotFound => fail BadHttp {} }
+        let key: str = lines[i][0..colon].clone()
+        let value: str = lines[i][colon + 1..lines[i].len()].trim()
+        fields.push((std.text.ascii_lower_str(key), value))
+    }
+    .Some(HttpHead { line: lines[0].clone(), len: end + 4, fields })
+}
+
+/// The value of the first field called `name`, which is given in lower case.
+pub fn HttpHead.field(h: HttpHead, name: str) -> Option<str> {
+    for f in h.fields { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+/// Whether the comma-separated field `name` lists `item`, in whatever case.
+pub fn HttpHead.lists(h: HttpHead, name: str, item: str) -> bool {
+    let value = h.field(name) ?? ""
+    value.split(",").any { part => std.text.eq_ignore_ascii_case(part.trim(), item) }
+}
+
+/// The status code of a reply; 0 if this is not one.
+pub fn HttpHead.status(h: HttpHead) -> u16 {
+    let words = h.line.split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.") { return 0 }
+    let code = std.num.parse_u64(words[1]) ?? 0
+    if code < 1000 { code.to_u16() } else { 0 }
+}
+
+/// What a server answered.
+@derive(Eq)
+pub struct HttpReply {
+    pub head: HttpHead
+    pub body: Vec<u8>
+}
+
+/// The body within `bytes`, which follow the head; `.None` while it is incomplete. `ended` says
+/// that no more will come.
+priv fn read_body(head: HttpHead, bytes: [u8], ended: bool) -> Option<Vec<u8>> fails { BadHttp } {
+    let status = head.status()
+    if status == 204 || status == 304 { return .Some([]) }
+    if head.lists("transfer-encoding", "chunked") {
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        loop {
+            let eol = at
+            while eol + 2 <= bytes.len() && bytes[eol..eol + 2] != b"\r\n" { eol += 1 }
+            if eol + 2 > bytes.len() { return .None }
+            let text = std.text.from_utf8_slice(bytes[at..eol]) catch { std.Malformed { .. } => fail BadHttp {} }
+            let size = parse_hex(text.split(";")[0].trim())?
+            if size == 0 { return .Some(out) }
+            if bytes.len() < eol + 2 + size + 2 { return .None }
+            out.push_bytes(bytes[eol + 2..eol + 2 + size])
+            at = eol + 2 + size + 2
+        }
+    }
+    if head.field("content-length") is .Some(text) {
+        let len = std.num.parse_u64(text) catch { _ => fail BadHttp {} }
+        return if bytes.len() < len { .None } else { .Some(bytes[0..len].to_vec()) }
+    }
+    if ended { .Some(bytes.to_vec()) } else { .None }
+}
+
+priv fn parse_hex(text: str) -> u64 fails { BadHttp } {
+    if text.is_empty() || text.len() > 7 { fail BadHttp {} }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        let digit: u64 = if c >= 0x30 && c <= 0x39 { c - 0x30 } else {
+            let lower = c | 0x20
+            if lower < 0x61 || lower > 0x66 { fail BadHttp {} }
+            lower - 0x61 + 10
+        }
+        n = n * 16 + digit
+    }
+    n
+}
+
+/// Sends `request`, which should ask for the connection to be closed, and reads the reply, at most
+/// `limit` bytes of it. Closes the stream.
+pub fn exchange(move s: Stream, request: [u8], limit: u64, deadline: u64) -> HttpReply needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError } {
+    let stream = s.send_all(request, deadline)?
+    let got = std.bytes.Bytes.new()
+    loop {
+        // The end of the stream may be what ends the body, so it is not a failure yet.
+        let (next, flow) = stream.receive(mut got)
+        stream = move next
+        if flow is .Failed(e) {
+            stream.close()
+            fail e.clone()
+        }
+        let ended = flow == .Ended
+        match try read_reply(got, ended) {
+            .Ok(.Some(reply)) => {
+                stream.close()
+                return reply
+            }
+            .Ok(.None) => if ended || got.len() > limit {
+                stream.close()
+                fail if ended { StreamError.Ended } else { StreamError.BadReply }
+            }
+            .Err(_) => {
+                stream.close()
+                fail .BadReply
+            }
+        }
+        if flow == .Blocked {
+            if (try stream.wait(deadline)) is .Err(e) {
+                stream.close()
+                fail e
+            }
+        }
+    }
+}
+
+priv fn read_reply(got: std.bytes.Bytes, ended: bool) -> Option<HttpReply> fails { BadHttp } {
+    let bytes = got.view_of()
+    let .Some(head) = HttpHead.read(bytes)? else { return .None }
+    let .Some(body) = read_body(head, bytes[head.len..bytes.len()], ended)? else { return .None }
+    .Some(HttpReply { head, body })
+}

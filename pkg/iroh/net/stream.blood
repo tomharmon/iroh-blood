@@ -21,6 +21,8 @@ pub enum StreamError {
     Io(std.sys.IoError)
     /// The TLS handshake or a TLS record was refused; says why.
     Tls(str)
+    /// The peer answered with something other than HTTP, or too much of it.
+    BadReply
 }
 
 impl Show for StreamError {
@@ -32,6 +34,7 @@ impl Show for StreamError {
             .NoAddress => out.push("no address to connect to")
             .Io(io) => out.push("I/O error ${io.path}")
             .Tls(why) => out.push("TLS: $why")
+            .BadReply => out.push("malformed or oversized reply")
         }
     }
 }
@@ -408,6 +411,20 @@ priv fn finish_handshake(move start: tls.io.Handshake, deadline: u64) -> Stream 
                     fail e
                 }
             }
+        }
+    }
+}
+
+/// Starts TLS on a stream that has so far been in the clear, and on which the peer is silent.
+pub fn Stream.secure(move s: Stream, client: tls.Client, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { StreamError }
+{
+    let Stream { pipe, .. } = move s
+    match move pipe {
+        .Plain(w) => handshake(client, w.into_fd(), deadline)?
+        .Secure(t) => {
+            t.close()
+            fail .Tls("already encrypted")
         }
     }
 }

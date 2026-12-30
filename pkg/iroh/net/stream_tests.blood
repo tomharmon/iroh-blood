@@ -86,3 +86,31 @@ test "datagrams go from one pair of sockets to another" {
         assert got.view_of() == b"one" && b.receive(mut got).is_none()
     }
 }
+
+test "message heads are read once complete" {
+    let text = b"GET /relay HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\n\r\nrest"
+    for end in 0..text.len() - 4 { assert HttpHead.read(text[0..end])?.is_none() }
+    let .Some(head) = HttpHead.read(text)? else {
+        assert false
+        return
+    }
+    assert head.line == "GET /relay HTTP/1.1" && head.len == text.len() - 4 && head.status() == 0
+    assert head.field("host") == .Some("a") && head.lists("connection", "upgrade") && !head.lists("host", "b")
+    assert (try HttpHead.read(b"nonsense\r\nmore\r\n\r\n")) == .Err(BadHttp {})
+}
+
+priv fn body(raw: str, ended: bool) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw)
+    let read = try read_reply(bytes, ended)
+    if move read is .Ok(.Some(r)) { (try std.text.from_utf8_slice(r.body)).ok() } else { .None }
+}
+
+test "bodies end by length, by chunks or with the stream" {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    assert body("${ok}Content-Length: 3\r\n\r\nabcd", false) == .Some("abc")
+    assert body("${ok}Content-Length: 5\r\n\r\nabcd", false).is_none()
+    assert body("${ok}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\n\r\n", false) == .Some("abc0123456789")
+    assert body("$ok\r\nabcd", false).is_none() && body("$ok\r\nabcd", true) == .Some("abcd")
+    assert body("HTTP/1.1 204 No Content\r\n\r\n", false) == .Some("")
+}
