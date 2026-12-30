@@ -1,0 +1,192 @@
+namespace iroh.quic
+
+// Two endpoints and a wire, with the server's treatment of newcomers varying.
+
+@derive(Copy)
+priv enum Welcome { Accept, Refuse, RetryFirst, Ignore }
+
+priv struct Pair {
+    now: u64
+    client: Endpoint
+    server: Endpoint
+    welcome: Welcome
+    wire: Vec<Parcel>
+    /// Events of both sides, told as words.
+    log: Vec<str>
+    offered: Vec<Vec<u8>>
+    was_validated: bool
+    server_conn: Option<ConnId>
+}
+
+priv struct Parcel {
+    to_server: bool
+    bytes: Vec<u8>
+}
+
+priv fn side(seed: u8) -> Endpoint {
+    Endpoint.new(EndpointOptions { config: QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed; 32] })
+}
+
+priv fn pair(welcome: Welcome) -> Pair {
+    Pair {
+        now: SECONDS, client: side(1), server: side(2), welcome, wire: [], log: [], offered: [], was_validated: false
+        server_conn: .None
+    }
+}
+
+priv fn Pair.note(mut p: Pair, who: str, event: Event) {
+    match event {
+        .Connected => p.log.push("$who connected")
+        .Closed(why) => p.log.push("$who $why")
+        _ => {}
+    }
+}
+
+/// Passes datagrams and time until nothing moves for `span`.
+priv fn Pair.run(mut p: Pair, span: u64) {
+    let client_key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let server_key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    let end = p.now + span
+    while p.now < end {
+        while p.client.next_transmit(p.now) is .Some(t) { p.wire.push(Parcel { to_server: true, bytes: t.bytes.clone() }) }
+        while p.server.next_transmit(p.now) is .Some(t) { p.wire.push(Parcel { to_server: false, bytes: t.bytes.clone() }) }
+        for e in move p.client.take_events() {
+            match e {
+                .Connection { event, .. } => p.note("client", event)
+                .Gone(_) => p.log.push("client gone")
+                .Incoming(_) => p.log.push("client visited")
+            }
+        }
+        for e in move p.server.take_events() {
+            match e {
+                .Connection { event, .. } => p.note("server", event)
+                .Gone(_) => p.log.push("server gone")
+                .Incoming(id) => p.decide(id, server_key)
+            }
+        }
+        if p.wire.is_empty() { p.now += 5 * MILLIS } else { p.now += MILLIS }
+        for w in std.mem.take(mut p.wire) {
+            if w.to_server { p.server.receive(p.now, ip(1, 100), w.bytes, server_key) } else { p.client.receive(p.now, ip(2, 200), w.bytes, client_key) }
+        }
+        p.client.on_timeout(p.now)
+        p.server.on_timeout(p.now)
+    }
+    client_key.wipe()
+    server_key.wipe()
+}
+
+priv fn Pair.decide(mut p: Pair, id: u64, key: iroh.base.SecretKey) {
+    if p.server.incoming(id) is .Some(i) {
+        p.was_validated = i.validated
+        p.offered = i.alpns.clone() ?? []
+    }
+    match p.welcome {
+        .Accept => { p.server_conn = p.server.accept(p.now, id, .None, key) }
+        .Refuse => p.server.refuse(id)
+        .Ignore => p.server.ignore(id)
+        .RetryFirst => if !p.server.retry(p.now, id) { p.server_conn = p.server.accept(p.now, id, .None, key) }
+    }
+}
+
+priv fn Pair.dial(mut p: Pair) -> ConnId {
+    p.client.connect(p.now, ip(2, 200), identity(SERVER_SECRET), [b"test".to_vec()], .None)
+}
+
+priv fn Pair.logged(p: Pair, what: str) -> bool { p.log.contains(what) }
+
+test "an accepted client connects and both sides forget it after closing" {
+    let p = pair(.Accept)
+    let id = p.dial()
+    p.run(SECONDS)
+    must(p.logged("client connected") && p.logged("server connected"), std.text.join(p.log, ", "))
+    must(p.offered == [b"test".to_vec()], "the offered protocols are known beforehand")
+    assert !p.was_validated
+    let now = p.now
+    assert p.client.with(id) { mut c => c.close(now, 7, b"bye") }
+    p.run(20 * SECONDS)
+    must(p.logged("server closed by peer with code 7: bye"), std.text.join(p.log, ", "))
+    must(p.client.is_empty() && p.server.is_empty(), "connections remain")
+    must(p.client.routes.is_empty() && p.server.routes.is_empty() && p.server.starts.is_empty(), "routes remain")
+    must(p.client.resets.is_empty() && p.server.resets.is_empty(), "reset tokens remain")
+    assert p.client.next_timeout().is_none() && p.server.next_timeout().is_none()
+}
+
+test "a refused client hears so" {
+    let p = pair(.Refuse)
+    let _ = p.dial()
+    p.run(20 * SECONDS)
+    must(p.logged("client aborted by peer: TransportCode.ConnectionRefused"), std.text.join(p.log, ", "))
+    assert p.client.is_empty() && p.server.is_empty()
+}
+
+test "a retry proves the client's address" {
+    let p = pair(.RetryFirst)
+    let _ = p.dial()
+    p.run(SECONDS)
+    must(p.logged("client connected") && p.logged("server connected"), std.text.join(p.log, ", "))
+    assert p.was_validated
+}
+
+test "an ignored client gives up" {
+    let p = pair(.Ignore)
+    let _ = p.dial()
+    p.run(60 * SECONDS)
+    assert p.logged("client timed out")
+}
+
+test "a later connection resumes and needs no address check" {
+    let p = pair(.Accept)
+    let _ = p.dial()
+    p.run(SECONDS)
+    let second = p.dial()
+    if p.client.get(second) is .Some(c) { must(c.has_early_data(), "a remembered ticket allows early data") } else { assert false }
+    p.run(SECONDS)
+    assert p.was_validated
+    if p.client.get(second) is .Some(c) { must(c.early_data_accepted() == .Some(true), "early data was refused") } else { assert false }
+}
+
+test "a restarted server resets what it no longer knows" {
+    let p = pair(.Accept)
+    let id = p.dial()
+    p.run(SECONDS)
+    // The same seed yields the same reset key, as a server that keeps its key would have.
+    p.server = side(2)
+    assert p.client.with(id) { mut c => c.ping(.None) }
+    p.run(2 * SECONDS)
+    must(p.logged("client reset by peer"), std.text.join(p.log, ", "))
+}
+
+test "a client that speaks only another version is told ours" {
+    let server = side(2)
+    let hello = Vec.filled(1200, 0u8)
+    let head: [u8; 24] = [0xc0, 0x0a, 0x0a, 0x0a, 0x0a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0]
+    for i in 0..24 { hello[i] = head[i] }
+    let key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    server.receive(SECONDS, ip(1, 100), hello, key)
+    let short = hello[0..600].to_vec()
+    server.receive(SECONDS, ip(1, 100), short, key)
+    key.wipe()
+    let assert .Some(t) = server.next_transmit(SECONDS)
+    must(t.bytes[1..5].to_vec() == [0u8, 0, 0, 0], "version zero marks the answer")
+    must(t.bytes[6..14].to_vec() == [9u8, 9, 9, 9, 9, 9, 9, 9], "the client's ID comes first")
+    must(server.next_transmit(SECONDS).is_none(), "small datagrams deserve no answer")
+}
+
+test "address tokens hold for one address, one use and a while" {
+    let m = token_mint([9; 32])
+    let here = ip(1, 100)
+    let rng = Drbg.new([1; 32])
+    let cid = rng.cid()
+    let answer = m.issue(SECONDS, here, .Some(cid), [1; 12]) ?? []
+    assert m.judge(2 * SECONDS, here, answer) == .Retried(cid)
+    assert m.judge(2 * SECONDS, ip(1, 101), answer) == .Broken
+    assert m.judge(20 * SECONDS, here, answer) == .Broken
+    let later = m.issue(SECONDS, here, .None, [2; 12]) ?? []
+    assert m.judge(2 * SECONDS, ip(3, 100), later) == .Worthless
+    assert m.judge(2 * SECONDS, ip(1, 999), later) == .Known
+    assert m.judge(2 * SECONDS, here, later) == .Worthless
+    let old = m.issue(SECONDS, here, .None, [3; 12]) ?? []
+    assert m.judge(SECONDS + TOKEN_LIFETIME + 1, here, old) == .Worthless
+    old[20] ^= 1
+    assert m.judge(2 * SECONDS, here, old) == .Worthless
+}

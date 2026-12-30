@@ -599,6 +599,17 @@ priv struct Offer {
     early: bool
 }
 
+/// The protocols a ClientHello message offers, without judging the rest of it.
+priv fn alpns_of_hello(message: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
+    let r = std.bytes.Reader.new(message[4..message.len()])
+    let _ = take_bytes(mut r, 34)?
+    let _ = take_vec8(mut r)?
+    let _ = take_vec16(mut r)?
+    let _ = take_vec8(mut r)?
+    let extensions = take_extensions(mut r)?
+    parse_alpns(find_extension(extensions, EXT_ALPN) ?? [0, 0])?
+}
+
 priv fn on_client_hello(
     mut t: Tls, message: Vec<u8>, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
 ) fails { TlsError } {

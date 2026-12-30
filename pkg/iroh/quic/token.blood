@@ -1,0 +1,101 @@
+namespace iroh.quic
+
+// Address tokens: proof, sealed by us and carried by the client, that it receives at an address.
+
+/// How long a client may take to answer a Retry.
+priv const RETRY_LIFETIME: u64 = 15_000_000
+
+/// How long a token from an earlier connection counts: two weeks.
+priv const TOKEN_LIFETIME: u64 = 1_209_600_000_000
+
+/// Spent tokens remembered. When full the oldest is forgotten, and tokens as old as it no longer
+/// count, so that none can be used twice.
+priv const SPENT_TOKENS: u64 = 4096
+
+/// What a client's token says about it.
+@derive(Copy, Eq)
+enum TokenVerdict {
+    /// Nothing: absent, foreign, expired or used before.
+    Worthless
+    /// The client answered our Retry; its first packet had gone to this ID.
+    Retried(Cid)
+    /// It was at this address in an earlier connection.
+    Known
+    /// It claims to answer a Retry but does not, so the attempt cannot succeed.
+    Broken
+}
+
+struct TokenMint {
+    key: [u8; 32]
+    spent: Set<Vec<u8>>
+    order: std.VecDeque<SpentToken>
+    /// Tokens issued at or before this time no longer count.
+    floor: u64
+}
+
+struct SpentToken {
+    mark: Vec<u8>
+    issued: u64
+}
+
+priv fn token_mint(key: [u8; 32]) -> TokenMint {
+    TokenMint { key, spent: Set.new(), order: std.VecDeque.new(), floor: 0 }
+}
+
+/// The address a token vouches for. NATs change ports freely, so only a Retry insists on the port.
+priv fn push_route(mut out: std.bytes.Bytes, r: Route, with_port: bool) {
+    match r {
+        .Ip(addr) => {
+            out.push_byte(if addr.is_v6() { 6 } else { 4 })
+            push_ip_port(mut out, if with_port { addr } else { addr.with_port(0) })
+        }
+        .Handle(n) => {
+            out.push_byte(0)
+            out.push_u64_be(n)
+        }
+    }
+}
+
+/// Seals a token: for a Retry if `retried` names the ID the client first aimed at, else for a
+/// later connection.
+fn TokenMint.issue(m: TokenMint, now: u64, to: Route, retried: Option<Cid>, nonce: [u8; 12]) -> Option<Vec<u8>> {
+    let plain = std.bytes.Bytes.new()
+    plain.push_byte(if retried.is_some() { 1 } else { 2 })
+    plain.push_u64_be(now)
+    push_route(mut plain, to, retried.is_some())
+    if retried is .Some(cid) { push_cid(mut plain, cid) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    let sealed = try std.crypto.chacha20_poly1305_seal(m.key, nonce, b"iroh address token", plain, mut out)
+    if sealed.is_ok() { .Some(out.into_vec()) } else { .None }
+}
+
+fn TokenMint.judge(mut m: TokenMint, now: u64, from: Route, token: [u8]) -> TokenVerdict {
+    if token.len() < 12 + TAG_LEN + 9 { return .Worthless }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = token[i] }
+    let plain = std.bytes.Bytes.new()
+    let opened = try std.crypto.chacha20_poly1305_open(m.key, nonce, b"iroh address token", token[12..token.len()], mut plain)
+    if opened.is_err() { return .Worthless }
+    let r = std.bytes.Reader.new(plain)
+    let retry = r.u8() == .Some(1)
+    let issued = r.u64_be() ?? 0
+    let age = now - std.num.min(issued, now)
+    let expected = std.bytes.Bytes.new()
+    push_route(mut expected, from, retry)
+    let .Some(seen) = r.take(expected.len()) else { return if retry { .Broken } else { .Worthless } }
+    let same = seen == expected.view_of()
+    if retry {
+        if !same || age > RETRY_LIFETIME { return .Broken }
+        return if read_cid(mut r) is .Some(cid) { .Retried(cid) } else { .Broken }
+    }
+    if !same || age > TOKEN_LIFETIME || issued <= m.floor || !m.spent.insert(nonce.to_vec()) { return .Worthless }
+    m.order.push_back(SpentToken { mark: nonce.to_vec(), issued })
+    if m.order.len() > SPENT_TOKENS {
+        if m.order.pop_front() is .Some(old) {
+            let _ = m.spent.remove(old.mark)
+            m.floor = std.num.max(m.floor, old.issued)
+        }
+    }
+    .Known
+}

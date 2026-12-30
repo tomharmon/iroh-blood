@@ -1,0 +1,468 @@
+namespace iroh.quic
+
+// All of an endpoint's connections behind one door. Like `Connection` it performs no I/O: it sorts
+// incoming datagrams, keeps the connections' timers, and says what to send next.
+
+pub struct EndpointOptions {
+    pub config: QuicConfig
+    /// Protocols accepted from clients, best first. Empty refuses every client.
+    pub alpns: Vec<Vec<u8>>
+    /// Fresh randomness; every key and connection of the endpoint grows from it.
+    pub seed: [u8; 32]
+}
+
+/// Names a connection of an endpoint. Never reused.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ConnId { pub raw: u64 }
+
+/// A client's attempt to connect that awaits a decision: `accept`, `refuse`, `retry` or `ignore`.
+pub struct Incoming {
+    pub id: u64
+    pub from: Route
+    /// The client proved it receives at `from`.
+    pub validated: bool
+    /// Protocols the client offers, or `.None` while its first message is incomplete. The client
+    /// has not proven anything yet, so take this as a hint.
+    pub alpns: Option<Vec<Vec<u8>>>
+}
+
+/// Something that happened at an endpoint.
+pub enum EndpointEvent {
+    Incoming(u64)
+    Connection { id: ConnId, event: Event }
+    /// The connection is gone, and its `ConnId` means nothing any more.
+    Gone(ConnId)
+}
+
+priv struct Waiting {
+    from: Route
+    dcid: Cid
+    scid: Cid
+    before_retry: Option<Cid>
+    validated: bool
+    datagrams: Vec<Vec<u8>>
+    since: u64
+}
+
+/// Attempts that may await a decision, and datagrams kept for each.
+priv const MAX_WAITING: u64 = 4096
+priv const MAX_KEPT: u64 = 16
+/// An attempt nobody decided on is forgotten; the client has long given up.
+priv const MAX_WAIT: u64 = 30_000_000
+
+/// Servers whose tickets are remembered, and how many each.
+priv const REMEMBERED_SERVERS: u64 = 256
+priv const TICKETS_PER_SERVER: u64 = 8
+
+priv struct Keepsakes {
+    tickets: Vec<Ticket>
+    token: Vec<u8>
+}
+
+pub struct Endpoint {
+    priv config: QuicConfig
+    priv alpns: Vec<Vec<u8>>
+    priv rng: Drbg
+    priv reset_key: [u8; 32]
+    priv vault: TicketVault
+    priv mint: TokenMint
+    priv connections: Map<u64, Connection>
+    priv next_id: u64
+    priv routes: Map<Cid, u64>
+    /// Clients address their first packets to an ID they made up.
+    priv starts: Map<Cid, u64>
+    priv start_of: Map<u64, Cid>
+    priv resets: Map<ResetToken, u64>
+    priv waiting: Map<u64, Waiting>
+    priv waiting_at: Map<Cid, u64>
+    /// Connections with possibly something to send, in turn.
+    priv ready: std.VecDeque<u64>
+    priv is_ready: Set<u64>
+    priv timers: std.BTreeMap<(u64, u64), bool>
+    priv timer_of: Map<u64, u64>
+    /// Answers that belong to no connection.
+    priv replies: std.VecDeque<Transmit>
+    priv last_reset: u64
+    priv keepsakes: std.OrderedMap<iroh.base.EndpointId, Keepsakes>
+    priv events: Vec<EndpointEvent>
+}
+
+pub fn Endpoint.new(o: EndpointOptions) -> Endpoint {
+    let rng = Drbg.new(o.seed)
+    let reset_key = rng.block32()
+    let vault = TicketVault.new(rng.block32())
+    let mint = token_mint(rng.block32())
+    Endpoint {
+        config: o.config.clone(), alpns: o.alpns.clone(), rng: move rng, reset_key, vault: move vault, mint: move mint
+        connections: Map.new(), next_id: 0, routes: Map.new(), starts: Map.new(), start_of: Map.new(), resets: Map.new()
+        waiting: Map.new(), waiting_at: Map.new(), ready: std.VecDeque.new(), is_ready: Set.new()
+        timers: std.BTreeMap.new(), timer_of: Map.new(), replies: std.VecDeque.new(), last_reset: 0
+        keepsakes: std.OrderedMap.new(), events: []
+    }
+}
+
+/// Changes which protocols future clients may speak.
+pub fn Endpoint.set_alpns(mut e: Endpoint, alpns: Vec<Vec<u8>>) { e.alpns = alpns.clone() }
+
+pub fn Endpoint.config(e: Endpoint) -> QuicConfig { e.config.clone() }
+
+/// How many connections there are, including those still saying goodbye.
+pub fn Endpoint.len(e: Endpoint) -> u64 { e.connections.len() }
+
+pub fn Endpoint.is_empty(e: Endpoint) -> bool { e.connections.is_empty() }
+
+pub fn Endpoint.ids(e: Endpoint) -> Vec<ConnId> { e.connections.keys_view().to_vec().map { raw => ConnId { raw } } }
+
+/// Looks at a connection, or `.None` once it is gone.
+pub fn Endpoint.get(e: Endpoint, id: ConnId) -> Option<view Connection> { e.connections.get_view(id.raw) }
+
+/// Lets `act` work on a connection. False if it is gone. What comes of it, events included, shows
+/// once `next_transmit` has been drained.
+pub fn Endpoint.with(mut e: Endpoint, id: ConnId, act: |mut Connection| -> ()) -> bool {
+    let .Some(i) = e.connections.index_of_opt(id.raw) else { return false }
+    e.connections.with_value_mut(i) { mut c => act(mut c) }
+    e.wake(id.raw)
+    true
+}
+
+pub fn Endpoint.take_events(mut e: Endpoint) -> Vec<EndpointEvent> { std.mem.take(mut e.events) }
+
+/// What a connection attempt says about itself.
+pub fn Endpoint.incoming(e: Endpoint, id: u64) -> Option<Incoming> {
+    let .Some(w) = e.waiting.get_view(id) else { return .None }
+    .Some(Incoming { id, from: w.from, validated: w.validated, alpns: offered_protocols(w) })
+}
+
+/// Reads the client's protocols out of its first packets.
+priv fn offered_protocols(w: Waiting) -> Option<Vec<Vec<u8>>> {
+    let hello = Assembler.new()
+    let read = try {
+        let keys = initial_keys(.Server, w.dcid)?
+        for d in w.datagrams {
+            let head = read_head(d, 0) catch { BadHeader.Malformed | BadHeader.UnsupportedVersion { .. } => continue }
+            if head.kind != .Initial { continue }
+            if open_long(d, head, keys.read, 0) is .Some(p) {
+                for f in read_frames(p.payload, .Initial)? {
+                    if f is .Crypto { offset, data } { if offset < CRYPTO_BUFFER { hello.insert(offset, data) } }
+                }
+            }
+        }
+    }
+    if read.is_err() { return .None }
+    let message = hello.read(CRYPTO_BUFFER)
+    if message.len() < 4 || message.len() < 4 + std.bytes.load_u24_be(message, 1).to_u64() { return .None }
+    let alpns = try { alpns_of_hello(message)? }
+    if move alpns is .Ok(list) { .Some(move list) } else { .None }
+}
+
+// Clients.
+
+/// Starts connecting to `server` at `to`, resuming an earlier session if one is remembered.
+pub fn Endpoint.connect(mut e: Endpoint, now: u64, to: Route, server: iroh.base.EndpointId, alpns: Vec<Vec<u8>>, config: Option<QuicConfig>)
+    -> ConnId
+{
+    let ticket: Option<Ticket> = .None
+    let token: Vec<u8> = []
+    if e.keepsakes.remove(server) is .Some(kept) {
+        token = kept.token.clone()
+        // Each ticket serves once, so that onlookers cannot link the connections it starts.
+        while ticket.is_none() && !kept.tickets.is_empty() {
+            let newest = kept.tickets.try_remove(kept.tickets.len() - 1)
+            if newest is .Some(t) { if t.is_fresh(now / MILLIS) && alpns.contains(t.protocol()) { ticket = .Some(t.clone()) } }
+        }
+        if !kept.tickets.is_empty() { e.keepsakes.insert(server, Keepsakes { tickets: kept.tickets.clone(), token: [] }) }
+    }
+    let c = Connection.client(now, Dial {
+        config: config ?? e.config.clone(), to, server, alpns: alpns.clone(), ticket: move ticket, token: move token
+        reset_key: e.reset_key, seed: e.rng.block32()
+    })
+    e.adopt(move c)
+}
+
+priv fn Endpoint.adopt(mut e: Endpoint, move c: Connection) -> ConnId {
+    let id = e.next_id
+    e.next_id += 1
+    e.connections.insert(id, move c)
+    e.wake(id)
+    ConnId { raw: id }
+}
+
+/// Keeps what helps the next connection to the same server.
+priv fn Endpoint.keep(mut e: Endpoint, server: iroh.base.EndpointId, ticket: Option<Ticket>, token: Option<Vec<u8>>) {
+    let kept = e.keepsakes.remove(server) ?? Keepsakes { tickets: [], token: [] }
+    if ticket is .Some(t) {
+        if kept.tickets.len() >= TICKETS_PER_SERVER { let _ = kept.tickets.try_remove(0) }
+        kept.tickets.push(t.clone())
+    }
+    if token is .Some(t) { kept.token = t.clone() }
+    e.keepsakes.insert(server, move kept)
+    while e.keepsakes.len() > REMEMBERED_SERVERS {
+        let oldest = e.keepsakes.key_at(0) catch { NotFound => break }
+        let _ = e.keepsakes.remove(oldest)
+    }
+}
+
+// Servers.
+
+/// Takes a waiting client in, with `config` in place of the endpoint's own if given.
+pub fn Endpoint.accept(mut e: Endpoint, now: u64, id: u64, config: Option<QuicConfig>, key: iroh.base.SecretKey) -> Option<ConnId> {
+    let .Some(w) = e.forget_waiting(id) else { return .None }
+    let c = Connection.server(now, Answer {
+        config: config ?? e.config.clone(), from: w.from, alpns: e.alpns.clone(), dcid: w.dcid, peer_cid: w.scid
+        before_retry: w.before_retry, reset_key: e.reset_key, seed: e.rng.block32()
+    })
+    if w.validated { c.trust_address() }
+    for d in w.datagrams { c.receive(now, w.from, d, key, mut e.vault) }
+    let conn = e.adopt(move c)
+    e.starts.insert(w.dcid, conn.raw)
+    e.start_of.insert(conn.raw, w.dcid)
+    .Some(conn)
+}
+
+priv fn Endpoint.forget_waiting(mut e: Endpoint, id: u64) -> Option<Waiting> {
+    let gone = e.waiting.remove(id)
+    if gone is .Some(w) { let _ = e.waiting_at.remove(w.dcid) }
+    gone
+}
+
+/// Turns a client away, telling it so.
+pub fn Endpoint.refuse(mut e: Endpoint, id: u64) {
+    if e.forget_waiting(id) is .Some(w) { e.reject(w.from, w.dcid, w.scid, .ConnectionRefused) }
+}
+
+/// Drops a client without a word.
+pub fn Endpoint.ignore(mut e: Endpoint, id: u64) { let _ = e.forget_waiting(id) }
+
+/// Makes a client prove its address before we spend anything on it. False if it already has.
+pub fn Endpoint.retry(mut e: Endpoint, now: u64, id: u64) -> bool {
+    if e.waiting.get_view(id) is .Some(w) { if w.validated { return false } } else { return false }
+    let .Some(w) = e.forget_waiting(id) else { return false }
+    let cid = e.rng.cid()
+    let .Some(token) = e.mint.issue(now, w.from, .Some(w.dcid), nonce12(mut e.rng)) else { return false }
+    let made = try retry_packet(w.dcid, w.scid, cid, token)
+    if move made is .Ok(bytes) { e.replies.push_back(Transmit { to: w.from, bytes: move bytes }) }
+    true
+}
+
+priv fn nonce12(mut rng: Drbg) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let raw = rng.bytes(12)
+    for i in 0..12 { out[i] = raw[i] }
+    out
+}
+
+/// Closes a connection that never began.
+priv fn Endpoint.reject(mut e: Endpoint, to: Route, dcid: Cid, scid: Cid, code: TransportCode) {
+    let body = std.bytes.Bytes.new()
+    Frame.Close { code: code.to_u64(), frame: 0, reason: [] }.encode(mut body)
+    let head = OutHead { level: .Initial, dcid: scid, scid: e.rng.cid(), token: [], number: 0, acked: .None, key_phase: false, path: 0 }
+    let out = std.bytes.Bytes.new()
+    let made = try { initial_keys(.Server, dcid)? }
+    if made is .Ok(keys) {
+        let sealed = try seal_packet(head, body, 0, keys.write, mut out)
+        if sealed.is_ok() { e.replies.push_back(Transmit { to, bytes: out.into_vec() }) }
+    }
+}
+
+// Datagrams and time.
+
+/// Takes in a datagram that arrived from `from`.
+pub fn Endpoint.receive(mut e: Endpoint, now: u64, from: Route, datagram: [u8], key: iroh.base.SecretKey) {
+    let head = read_head(datagram, 0) catch {
+        BadHeader.Malformed => return
+        BadHeader.UnsupportedVersion { dcid, scid, version } => {
+            if datagram.len() >= FULL_SIZE { e.replies.push_back(Transmit { to: from, bytes: version_negotiation(scid, dcid) }) }
+            return
+        }
+    }
+    let known = e.routes.lookup(head.dcid)
+    if known.is_none() && head.kind != .OneRtt { known = e.starts.lookup(head.dcid) }
+    if known.is_none() && head.kind == .OneRtt { known = e.reset_target(datagram) }
+    if known is .Some(id) {
+        if e.connections.index_of_opt(id) is .Some(i) {
+            // Borrowed apart from the connections, which must not reach into each other.
+            let vault = std.mem.replace(mut e.vault, TicketVault.new([0; 32]))
+            e.connections.with_value_mut(i) { mut c => c.receive(now, from, datagram, key, mut vault) }
+            e.vault = move vault
+            e.wake(id)
+        }
+        return
+    }
+    match head.kind {
+        .Initial => e.on_newcomer(now, from, datagram, head)
+        .OneRtt => e.send_reset(now, from, datagram, head.dcid)
+        .ZeroRtt => if e.waiting_at.lookup(head.dcid) is .Some(id) { e.keep_datagram(id, datagram) }
+        _ => {}
+    }
+}
+
+/// The connection that a datagram's last bytes say the peer has lost.
+priv fn Endpoint.reset_target(e: Endpoint, datagram: [u8]) -> Option<u64> {
+    if datagram.len() < 21 { return .None }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = datagram[datagram.len() - 16 + i] }
+    e.resets.lookup(ResetToken { raw })
+}
+
+/// Tells the sender that we know nothing of its connection, so that it need not time out.
+priv fn Endpoint.send_reset(mut e: Endpoint, now: u64, from: Route, datagram: [u8], dcid: Cid) {
+    // Seldom enough that it is no use for flooding anyone.
+    if e.last_reset + 20 * MILLIS > now && e.last_reset > 0 { return }
+    let token = ResetToken.for_cid(e.reset_key, dcid)
+    let made = stateless_reset(e.rng.bytes(44), token, datagram.len())
+    if move made is .Some(bytes) {
+        e.last_reset = now
+        e.replies.push_back(Transmit { to: from, bytes: move bytes })
+    }
+}
+
+priv fn Endpoint.keep_datagram(mut e: Endpoint, id: u64, datagram: [u8]) {
+    let _ = e.waiting.modify(id) { mut w => if w.datagrams.len() < MAX_KEPT { w.datagrams.push(datagram.to_vec()) } }
+}
+
+priv fn Endpoint.on_newcomer(mut e: Endpoint, now: u64, from: Route, datagram: [u8], head: PacketHead) {
+    if e.alpns.is_empty() || datagram.len() < FULL_SIZE || head.dcid.len() < 8 { return }
+    if e.waiting_at.lookup(head.dcid) is .Some(id) {
+        e.keep_datagram(id, datagram)
+        return
+    }
+    if e.waiting.len() >= MAX_WAITING { return }
+    // Only a packet that decrypts comes from someone who meant to speak QUIC to us.
+    let made = try { initial_keys(.Server, head.dcid)? }
+    let genuine = if made is .Ok(keys) { open_long(datagram, head, keys.read, 0).is_some() } else { false }
+    if !genuine { return }
+    let before_retry: Option<Cid> = .None
+    let validated = false
+    if !head.token.is_empty() {
+        match e.mint.judge(now, from, head.token) {
+            .Worthless => {}
+            .Known => { validated = true }
+            .Retried(cid) => {
+                validated = true
+                before_retry = .Some(cid)
+            }
+            .Broken => {
+                e.reject(from, head.dcid, head.scid, .InvalidToken)
+                return
+            }
+        }
+    }
+    let id = e.next_id
+    e.next_id += 1
+    e.waiting.insert(id, Waiting {
+        from, dcid: head.dcid, scid: head.scid, before_retry, validated, datagrams: [datagram.to_vec()], since: now
+    })
+    e.waiting_at.insert(head.dcid, id)
+    e.events.push(.Incoming(id))
+}
+
+/// Notes that a connection may have something to say.
+priv fn Endpoint.wake(mut e: Endpoint, id: u64) {
+    if e.is_ready.insert(id) { e.ready.push_back(id) }
+}
+
+/// The next datagram to send, or `.None` until something else happens.
+pub fn Endpoint.next_transmit(mut e: Endpoint, now: u64) -> Option<Transmit> {
+    if e.replies.pop_front() is .Some(t) { return .Some(Transmit { to: t.to, bytes: t.bytes.clone() }) }
+    while e.ready.pop_front() is .Some(id) {
+        let out: Option<Transmit> = .None
+        if e.connections.index_of_opt(id) is .Some(i) { e.connections.with_value_mut(i) { mut c => out = c.next_transmit(now) } }
+        e.collect(now, id)
+        if out.is_some() {
+            // To the back of the line, so that one busy connection cannot starve the others.
+            e.ready.push_back(id)
+            return out
+        }
+        let _ = e.is_ready.remove(id)
+        e.set_timer(id)
+    }
+    .None
+}
+
+/// Sets the timer of a connection that has nothing more to send.
+priv fn Endpoint.set_timer(mut e: Endpoint, id: u64) {
+    if e.timer_of.remove(id) is .Some(at) { let _ = e.timers.remove((at, id)) }
+    if e.connections.get_view(id) is .Some(c) {
+        if c.next_timeout() is .Some(at) {
+            e.timers.insert((at, id), true)
+            e.timer_of.insert(id, at)
+        }
+    }
+}
+
+/// Collects what a connection has to report.
+priv fn Endpoint.collect(mut e: Endpoint, now: u64, id: u64) {
+    let .Some(i) = e.connections.index_of_opt(id) else { return }
+    let events: Vec<Event> = []
+    let notes: Vec<RouteNote> = []
+    let peer: Option<iroh.base.EndpointId> = .None
+    let is_server = false
+    let from: Option<Route> = .None
+    e.connections.with_value_mut(i) { mut c =>
+        events = c.take_events()
+        notes = c.take_notes()
+        peer = c.peer()
+        is_server = c.side() == .Server
+        if c.path(0) is .Some(p) { from = .Some(p.remote) }
+    }
+    let again = false
+    for event in move events {
+        match event {
+            .Connected => {
+                if e.start_of.remove(id) is .Some(cid) { let _ = e.starts.remove(cid) }
+                if is_server {
+                    if from is .Some(to) {
+                        if e.mint.issue(now, to, .None, nonce12(mut e.rng)) is .Some(token) {
+                            e.connections.with_value_mut(i) { mut c => c.offer_token(token) }
+                            again = true
+                        }
+                    }
+                }
+            }
+            .Resumable(t) => if peer is .Some(p) { e.keep(p, .Some(t.clone()), .None) }
+            .AddressToken(t) => if peer is .Some(p) { e.keep(p, .None, .Some(t.clone())) }
+            _ => {}
+        }
+        e.events.push(.Connection { id: ConnId { raw: id }, event: move event })
+    }
+    let gone = false
+    for n in notes {
+        match n {
+            .AddCid(cid) => e.routes.insert(cid, id)
+            .DropCid(cid) => { let _ = e.routes.remove(cid) }
+            .AddReset(t) => e.resets.insert(t, id)
+            .DropReset(t) => { let _ = e.resets.remove(t) }
+            .Drained => { gone = true }
+        }
+    }
+    if gone {
+        if e.timer_of.remove(id) is .Some(at) { let _ = e.timers.remove((at, id)) }
+        let _ = e.connections.remove(id)
+        if e.start_of.remove(id) is .Some(cid) { let _ = e.starts.remove(cid) }
+        e.events.push(.Gone(ConnId { raw: id }))
+        return
+    }
+    if again { e.wake(id) }
+}
+
+/// When `on_timeout` must next run. Meaningful once `next_transmit` has returned `.None`.
+pub fn Endpoint.next_timeout(e: Endpoint) -> Option<u64> {
+    if e.timers.first_key_value_cloned() is .Some(first) { .Some(first.0.0) } else { .None }
+}
+
+/// Does everything that was due by `now`.
+pub fn Endpoint.on_timeout(mut e: Endpoint, now: u64) {
+    while e.timers.first_key_value_cloned() is .Some(first) {
+        let (at, id) = first.0
+        if at > now { break }
+        let _ = e.timers.remove((at, id))
+        let _ = e.timer_of.remove(id)
+        if e.connections.index_of_opt(id) is .Some(i) {
+            e.connections.with_value_mut(i) { mut c => c.on_timeout(now) }
+            e.wake(id)
+        }
+    }
+    let stale: Vec<u64> = []
+    e.waiting.for_each { id, w => if w.since + MAX_WAIT < now { stale.push(id) } }
+    for id in stale { let _ = e.forget_waiting(id) }
+}

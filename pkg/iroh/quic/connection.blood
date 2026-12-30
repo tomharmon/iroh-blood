@@ -300,6 +300,12 @@ pub fn Connection.server(now: u64, a: Answer) -> Connection {
     c
 }
 
+/// The client proved its address before the connection began, so nothing limits our answer.
+fn Connection.trust_address(mut c: Connection) { c.paths[0].reach.validated = true }
+
+/// Gives the client proof of its address for its next connection.
+fn Connection.offer_token(mut c: Connection, token: Vec<u8>) { c.control.push(.NewToken(token.clone())) }
+
 /// Registers one of our connection IDs, returning its sequence number.
 priv fn Connection.adopt_cid(mut c: Connection, path: u32, cid: Cid) -> u64 {
     let seq: u64 = 0
