@@ -1,0 +1,44 @@
+namespace iroh
+
+// Endpoints whose only connection is a transport of the application's.
+
+/// Carries datagrams from one endpoint to another, until the first is closed.
+fn carry(from: Transport, to: Transport, name: str) needs { Iroh, std.sys.Poll } {
+    loop {
+        let some = from.outgoing(16) ?? []
+        if some.is_empty() { return }
+        to.deliver(some.map({ d => (std.bytes.of_str(name), d.1.clone()) }))
+    }
+}
+
+test "endpoints talk over a transport of our own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(Options { alpns: [b"echo".to_vec()], binds: [], transports: [TRANSPORT_TEST], ..direct_options() })?
+            let client = Endpoint.bind(Options { binds: [], transports: [TRANSPORT_TEST], ..direct_options() })?
+            assert client.transport(7).is_none()
+            let .Some(a) = client.transport(TRANSPORT_TEST) else { fail Unmet.NotOnline }
+            let .Some(b) = server.transport(TRANSPORT_TEST) else { fail Unmet.NotOnline }
+            b.set_addrs([std.bytes.of_str("server")])
+            scope {
+                let there = fork { carry(a, b, "client") }
+                defer there.join_ok()
+                let back = fork { carry(b, a, "server") }
+                defer back.join_ok()
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer client.close() ?? ()
+                defer server.close() ?? ()
+                let addr = server.addr()
+                assert addr.addrs.len() == 1
+                let c = client.connect(addr, b"echo")?
+                let (send, recv) = c.open_bi()?
+                send.write(Vec.filled(300_000, 3u8))?
+                send.finish()?
+                assert recv.read_to_end(400_000)?.len() == 300_000
+                assert c.paths()[0].addr.is_custom()
+                assert client.metrics().sent_custom > 0 && client.metrics().sent_v4 == 0
+            }
+        }
+    }
+}

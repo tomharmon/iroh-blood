@@ -157,6 +157,8 @@ struct Node {
     /// Datagrams for the network, and for each custom transport.
     udp: std.VecDeque<(iroh.base.IpPort, Vec<u8>)>
     custom: Map<u64, std.VecDeque<(iroh.base.CustomAddr, Vec<u8>)>>
+    /// Our own addresses on custom transports.
+    custom_addrs: Map<u64, Vec<iroh.base.CustomAddr>>
     /// Clients awaiting a decision, first come first.
     visitors: std.VecDeque<u64>
     alarms: std.BTreeMap<(u64, iroh.base.EndpointId), bool>
@@ -190,7 +192,7 @@ fn Node.new(o: NodeOptions) -> Node {
         id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed })
         places: Places.new(), remotes: Map.new(), links: Map.new(), soundings: Map.new(), direct: [], home: .None, lines: Map.new()
         policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
-        udp: std.VecDeque.new(), custom: move custom, visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
+        udp: std.VecDeque.new(), custom: move custom, custom_addrs: Map.new(), visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
         network: 0, is_closing: false, metrics: Metrics {}
     }
 }
@@ -204,6 +206,7 @@ fn Node.addr(n: Node) -> iroh.base.EndpointAddr {
     let out = iroh.base.EndpointAddr.new(n.id)
     if n.home is .Some(url) { out = out.with(.Relay(url.clone())) }
     for d in n.direct { out = out.with(.Ip(d.addr)) }
+    for all in n.custom_addrs.values_view() { for a in all { out = out.with(.Custom(a.clone())) } }
     out
 }
 
