@@ -6,18 +6,24 @@ pub struct Rejection {
     pub reason: Vec<u8> = []
 }
 
-/// A say in which connections there are, for all endpoints of the process. Provide a layer of your
-/// own in place of `Hooks.Open` to watch or restrict them.
+/// Why no address was found.
+@derive(Eq, Show)
+pub struct Unfindable { pub why: str }
+
+/// Where an application can take part in what the endpoints of the process do. Provide a layer of your
+/// own in place of `Hooks.Open` with whichever of these you need.
 pub shareable service Hooks default Hooks.Open {
     /// Asked before we connect to someone. Answering false makes that fail.
-    fn before_connect(e: Endpoint, to: iroh.base.EndpointAddr, alpns: Vec<Vec<u8>>) -> bool;
+    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool { true }
     /// Asked once a connection is up and both sides have proven who they are, whoever started it.
     /// Answer why to close it at once, before the application gets to see it.
-    fn after_handshake(c: Connection) -> Option<Rejection>;
+    fn after_handshake(_c: Connection) -> Option<Rejection> { .None }
+    /// Finds addresses of an endpoint, for endpoints with `Lookup.Hooks`. Take what time you need, and
+    /// call `found` as often as you have something.
+    fn find(_e: Endpoint, _id: iroh.base.EndpointId, _found: |iroh.dns.EndpointInfo| -> ()) fails { Unfindable } {}
+    /// Makes our addresses known, for endpoints with `Lookup.Hooks`. Called whenever they change.
+    fn publish(_e: Endpoint, _info: iroh.dns.EndpointInfo) {}
 }
 
-/// Lets everything pass.
-pub layer Hooks.Open(): Hooks {
-    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool { true }
-    fn after_handshake(_c: Connection) -> Option<Rejection> { .None }
-}
+/// Lets everything pass, and finds nothing.
+pub layer Hooks.Open(): Hooks {}

@@ -9,7 +9,7 @@ namespace iroh
 @inline
 pub fn run<R>(body: || -> R fails E) -> R
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     } fails E
 {
     scope {
@@ -32,7 +32,7 @@ priv fn wind_down() needs { Iroh } {
 /// Starts a task for each job, until everything is over.
 priv fn supervise()
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let perch = Perch.at(0, .Endpoint)
@@ -60,7 +60,7 @@ priv fn supervise()
 
 priv fn work()
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let next: Option<Job> = .None
@@ -70,6 +70,8 @@ priv fn work()
         .Drive(endpoint) => drive(endpoint)
         .Relay { endpoint, url } => keep_relay(endpoint, url)
         .Survey(endpoint) => survey(endpoint)
+        .Lookup { endpoint, id } => look_up(endpoint, id)
+        .Publish { endpoint, which } => publish(endpoint, which)
         _ => {}
     }
 }

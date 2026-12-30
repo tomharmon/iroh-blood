@@ -442,6 +442,9 @@ fn Connection.start_draining(mut c: Connection, now: u64, move reason: CloseReas
     }
 }
 
+/// Whether the peer knows that it is over, and we have told all we had to.
+fn Connection.has_parted(c: Connection) -> bool { c.phase == .Drained || (c.phase == .Draining && !c.close_due) }
+
 /// Forgets the connection without telling the peer.
 fn Connection.die(mut c: Connection, move reason: CloseReason) {
     if c.phase == .Drained { return }

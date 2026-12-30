@@ -116,6 +116,10 @@ pub fn Endpoint.len(e: Endpoint) -> u64 { e.connections.len() }
 
 pub fn Endpoint.is_empty(e: Endpoint) -> bool { e.connections.is_empty() }
 
+/// Whether all that is left are connections that both sides know to be over. They linger for the sake
+/// of late packets, but have nothing more to say.
+pub fn Endpoint.has_parted(e: Endpoint) -> bool { !e.connections.values_view().any({ c => !c.has_parted() }) }
+
 pub fn Endpoint.ids(e: Endpoint) -> Vec<ConnId> { e.connections.keys_view().to_vec().map { raw => ConnId { raw } } }
 
 /// Looks at a connection, or `.None` if it is long gone.

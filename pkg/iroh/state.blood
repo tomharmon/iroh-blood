@@ -33,8 +33,8 @@ enum Job {
     Lookup { endpoint: u64, id: iroh.base.EndpointId }
     /// Find out about the network whenever that is due.
     Survey(u64)
-    /// Keep our addresses published.
-    Publish(u64)
+    /// Keep our addresses published by one of the endpoint's lookups.
+    Publish { endpoint: u64, which: u64 }
     /// Keep a port of the router forwarded.
     Portmap(u64)
 }
@@ -57,6 +57,8 @@ struct Seat {
     /// The application says that the network has changed, or something else calls for a new report.
     is_shaken: bool
     is_survey_due: bool
+    /// What the application told us about others.
+    known: Map<iroh.base.EndpointId, iroh.dns.EndpointInfo>
     /// What came in for the report under way, and how many tasks are still at it.
     findings: Vec<Finding>
     asking: u64
@@ -65,7 +67,7 @@ struct Seat {
 fn new_seat(options: Options, relays: iroh.relay.RelayMap, bound: Vec<iroh.base.IpPort>) -> Seat {
     Seat {
         options: options.clone(), relays: relays.clone(), bound: bound.clone(), closing_at: .None, wants_new_sockets: false
-        external: options.external_addrs.clone(), portmapped: .None, report: .None, is_shaken: false, is_survey_due: false, findings: [], asking: 0
+        external: options.external_addrs.clone(), portmapped: .None, report: .None, is_shaken: false, is_survey_due: false, known: Map.new(), findings: [], asking: 0
     }
 }
 
@@ -127,6 +129,13 @@ fn State.job(mut s: State, move job: Job) {
 
 fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base.SecretKey, move sockets: Sockets) -> u64 {
     let id = s.fresh()
+    let publishing = seat.options.lookups.map { l =>
+        match l {
+            .Pkarr(o) => o.publishes
+            .Hooks => true
+            .Dns(_) => false
+        }
+    }
     s.nodes.insert(id, move node)
     s.seats.insert(id, move seat)
     s.keys.push_linear(move key)
@@ -135,6 +144,7 @@ fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base
     s.socket_owners.push(id)
     s.job(.Drive(id))
     s.job(.Survey(id))
+    for i in 0..publishing.len() { if publishing[i] { s.job(.Publish { endpoint: id, which: i }) } }
     id
 }
 

@@ -1,0 +1,121 @@
+namespace iroh
+
+// Lookups against servers on this machine.
+
+/// Enough of a pkarr relay: keeps what is put, and gives it back.
+fn serve_packets(listener: std.os.Fd, store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+    loop {
+        let _ = std.sync.wait_any(mut slot, [src], .None) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => return }
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Err(_) => {}
+            .Ok(fd) => {
+                let stream = iroh.net.Stream.plain(move fd)?
+                let done = try answer(move stream, store)
+                if done is .Err(_) { let _ = dbg("a request went wrong") }
+            }
+        }
+    }
+}
+
+fn answer(move s: iroh.net.Stream, store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError }
+{
+    let deadline = iroh.net.after_ms(3_000)
+    let got = std.bytes.Bytes.new()
+    let stream = move s
+    let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+    let body: Vec<u8> = []
+    loop {
+        stream = stream.receive_some(mut got, deadline)?
+        let head = iroh.net.HttpHead.read(got) catch { iroh.net.BadHttp {} => .None }
+        let .Some(h) = head else { continue }
+        let words = h.line.split(" ")
+        let size = std.num.parse_u64(h.field("content-length") ?? "0") ?? 0
+        if got.len() < h.len + size { continue }
+        let sent = got.view_of()[h.len..h.len + size].to_vec()
+        store.with_mutex { mut m =>
+            if words[0] == "PUT" {
+                m.insert(words[1].clone(), sent)
+                reply = "HTTP/1.1 204 No Content\r\n\r\n"
+            } else if m.lookup(words[1]) is .Some(found) {
+                reply = "HTTP/1.1 200 OK\r\nContent-Length: ${found.len()}\r\n\r\n"
+                body = found.clone()
+            }
+        }
+        break
+    }
+    let all = std.bytes.of_str(reply)
+    for b in body { all.push(b) }
+    stream = stream.send_all(all, deadline)?
+    stream.close()
+}
+
+test "an endpoint is found by what it publishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let store = std.sync.Shared.new_mutex(Map.new<str, Vec<u8>>())
+        defer std.sync.Shared.release_mutex(move store)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/pkarr"
+        scope {
+            let token = std.tasks.scope_token()
+            let serving = fork { serve_packets(listener, store) ?? () }
+            defer serving.join_ok()
+            defer token.cancel()
+            run() {
+                let lookups: Vec<Lookup> = [.Pkarr(PkarrOptions { url: url.clone(), filter: .All })]
+                let server = Endpoint.bind(Options { lookups: lookups.clone(), user_data: .Some(iroh.dns.UserData.new("hi")?), ..loopback_options("echo") })?
+                let client = Endpoint.bind(Options { lookups, ..loopback_options("none") })?
+                scope {
+                    let accepting = fork { server.serve { c => echo(c) } }
+                    defer accepting.join_ok()
+                    defer server.close() ?? ()
+                    let found: Vec<Located> = []
+                    for _ in 0..100 {
+                        found = client.locate(server.id())
+                        if !found.is_empty() { break }
+                        let _ = doze(client.number, 20)
+                    }
+                    assert found.len() == 1 && found[0].source == "pkarr" && found[0].updated_at.is_some()
+                    assert found[0].info.addrs().to_vec() == [iroh.base.TransportAddr.Ip(server.bound_addrs()[0])].to_vec()
+                    assert std.text.show(found[0].info.user_data ?? iroh.dns.UserData.new("")?) == "hi"
+                    let c = client.connect(iroh.base.EndpointAddr.new(server.id()), b"echo")?
+                    assert c.remote_id() == .Some(server.id())
+                }
+            }
+        }
+    }
+}
+
+test "what the application remembers is enough to connect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            let by_name = iroh.base.EndpointAddr.new(server.id())
+            let blind = try client.connect(by_name, b"echo")
+            assert blind is .Err(.NoAddress(.NoLookup))
+            client.remember(iroh.dns.EndpointInfo.from_addr(local_addr(server)))
+            assert client.recall(server.id()).is_some()
+            scope {
+                let accepting = fork { server.serve { c => echo(c) } }
+                defer accepting.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(by_name, b"echo")?
+                assert c.remote_id() == .Some(server.id())
+            }
+            assert client.forget(server.id()) && !client.forget(server.id())
+            let stranger = iroh.base.SecretKey.from_bytes([9; 32])
+            let nobody = stranger.public()
+            stranger.wipe()
+            let lost = try client.connect(iroh.base.EndpointAddr.new(nobody), b"echo")
+            assert lost is .Err(.NoAddress(.NotFound(_)))
+        }
+    }
+}

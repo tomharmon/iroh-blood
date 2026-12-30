@@ -517,10 +517,13 @@ fn Node.found(mut n: Node, id: iroh.base.EndpointId, addrs: [iroh.base.Transport
 
 /// Notes that a lookup is over, with what went wrong on the way.
 fn Node.search_over(mut n: Node, now: u64, id: iroh.base.EndpointId, errors: Vec<str>) {
+    let failed = false
     let _ = n.remotes.modify(id) { mut r =>
         r.is_sought = false
         r.failure = .Some(.NotFound(errors.clone()))
+        failed = r.ways.is_empty()
     }
+    if failed { n.metrics.lookups_failed += 1 }
     n.forget_later(now, id)
     n.tell(.Remote(id))
 }
@@ -952,7 +955,7 @@ fn Node.network_changed(mut n: Node, now: u64, is_major: bool) {
 
 // The end.
 
-/// Closes every connection, and takes no new ones. The goodbyes are out once `is_idle`.
+/// Closes every connection, and takes no new ones. The goodbyes have arrived once `is_idle`.
 fn Node.close(mut n: Node, now: u64) {
     n.is_closing = true
     n.quic.set_alpns([])
@@ -961,4 +964,4 @@ fn Node.close(mut n: Node, now: u64) {
     n.tell(.Endpoint)
 }
 
-fn Node.is_idle(n: Node) -> bool { n.quic.is_empty() }
+fn Node.is_idle(n: Node) -> bool { n.quic.has_parted() }

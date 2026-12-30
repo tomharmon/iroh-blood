@@ -1,0 +1,48 @@
+namespace iroh
+
+// One-shot HTTP requests to relays and to servers that publish addresses.
+
+struct Site {
+    host: str
+    port: u16
+    is_tls: bool
+    /// As it goes into the `Host` field.
+    authority: str
+}
+
+fn site_of(url: iroh.base.RelayUrl) -> Site {
+    Site { host: url.host().to_owned(), port: url.port() ?? 0, is_tls: url.is_tls(), authority: url.authority() }
+}
+
+/// Takes apart the URL of a web server, into the site and the path without a slash at its end.
+fn site_and_path(url: str) -> Option<(Site, str)> {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    if u.host.is_empty() || (u.scheme != "http" && u.scheme != "https") { return .None }
+    let is_tls = u.scheme == "https"
+    let port: u16 = u.port ?? if is_tls { 443 } else { 80 }
+    let authority = if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+    let end = u.path.len()
+    while end > 0 && u.path.byte(end - 1) == '/' { end -= 1 }
+    .Some((Site { host: u.host.clone(), port, is_tls, authority }, "${u.path[0..end]}"))
+}
+
+/// Replies longer than this are none we have a use for.
+priv const MAX_REPLY: u64 = 262_144
+
+/// Asks a server for something. Answers the reply, and how many microseconds it took to come once we
+/// were connected.
+fn request(to: Site, method: str, path: str, fields: Vec<str>, body: [u8], how: iroh.dns.DialOptions, deadline: u64) -> (iroh.net.HttpReply, u64)
+    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { iroh.dns.DialError }
+{
+    let head = "$method $path HTTP/1.1\r\nHost: ${to.authority}\r\nConnection: close\r\n"
+    for f in fields { head.push("$f\r\n") }
+    if !body.is_empty() { head.push("Content-Length: ${body.len()}\r\n") }
+    head.push("\r\n")
+    let all = std.bytes.of_str(head)
+    for b in body { all.push(b) }
+    let stream = iroh.dns.dial(to.host, to.port, to.is_tls, how, deadline)?
+    let began = iroh.net.now_ns()
+    let reply = iroh.net.exchange(move stream, all, MAX_REPLY, deadline) catch { e => fail .Stream(e) }
+    (reply, (iroh.net.now_ns() - began) / 1_000)
+}

@@ -345,7 +345,7 @@ priv fn time_https(endpoint: u64, relay: iroh.relay.RelayConfig, dial: iroh.dns.
         let deadline = iroh.net.after_ms(PROBES_MS)
         for _ in 0..HTTPS_TRIES {
             if std.tasks.scope_cancelled() || iroh.net.now_ns() >= deadline { break }
-            if (try fetch(relay.url, relay.url.is_tls(), relay.url.port() ?? 0, relay.url.path_of("ping"), [], dial, deadline)) is .Ok(got) {
+            if (try request(site_of(relay.url), "GET", relay.url.path_of("ping"), [], [], dial, deadline)) is .Ok(got) {
                 if got.0.head.status() == 200 {
                     out = .Some(.Https { relay: relay.url.clone(), rtt: got.1 })
                     break
@@ -364,31 +364,14 @@ priv fn look_for_portal(endpoint: u64, relay: iroh.relay.RelayConfig, dial: iroh
     let out: Option<Finding> = .None
     if doze(endpoint, HEAD_START_MS) {
         // Portals let nothing through unchanged that is not encrypted, so ask in the clear.
-        let port: u16 = if relay.url.is_tls() { iroh.relay.HTTP_PORT } else { relay.url.port() ?? iroh.relay.HTTP_PORT }
+        let site = site_of(relay.url)
+        if site.is_tls { site = Site { port: iroh.relay.HTTP_PORT, is_tls: false, authority: site.host.clone(), ..site } }
         let challenge = "ts_${relay.url.host()}"
-        let extra = ["X-Iroh-Challenge: $challenge"].to_vec()
-        if (try fetch(relay.url, false, port, "/generate_204", extra, dial, iroh.net.after_ms(PORTAL_MS))) is .Ok(got) {
+        let fields = ["X-Iroh-Challenge: $challenge"].to_vec()
+        if (try request(site, "GET", "/generate_204", fields, [], dial, iroh.net.after_ms(PORTAL_MS))) is .Ok(got) {
             let is_ours = got.0.head.status() == 204 && got.0.head.field("x-iroh-response") == .Some("response $challenge")
             out = .Some(.Portal(!is_ours))
         }
     }
     hand_in(endpoint, out)
-}
-
-/// Gets something from a relay by plain HTTP requests. Answers the reply, and how long it took from the
-/// request on, in microseconds.
-priv fn fetch(
-    url: iroh.base.RelayUrl, is_tls: bool, port: u16, path: str, extra: Vec<str>, how: iroh.dns.DialOptions, deadline: u64
-) -> (iroh.net.HttpReply, u64)
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
-    fails { iroh.dns.DialError }
-{
-    let host = url.host().to_owned()
-    let request = "GET $path HTTP/1.1\r\nHost: ${if is_tls == url.is_tls() { url.authority() } else { host.clone() }}\r\nConnection: close\r\n"
-    for line in extra { request.push("$line\r\n") }
-    request.push("\r\n")
-    let stream = iroh.dns.dial(host, port, is_tls, how, deadline)?
-    let began = iroh.net.now_ns()
-    let reply = iroh.net.exchange(move stream, std.bytes.of_str(request), 262_144, deadline) catch { e => fail .Stream(e) }
-    (reply, (iroh.net.now_ns() - began) / 1_000)
 }

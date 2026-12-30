@@ -30,16 +30,15 @@ fn RelayMode.map(m: RelayMode) -> iroh.relay.RelayMap {
     }
 }
 
-/// Where to look for the addresses of endpoints, and to publish our own.
+/// Where to look for the addresses of endpoints, and to publish our own. What the application has told
+/// by `Endpoint.remember` counts in any case.
 pub enum Lookup {
-    /// What the application says, by way of `Endpoint.remember`.
-    Memory
     /// DNS records below this domain, `iroh.dns.ORIGIN_PRODUCTION` for one. Only looks.
     Dns(str)
     /// A pkarr relay at this URL, `PKARR_PRODUCTION` for one. Publishes and looks.
     Pkarr(PkarrOptions)
-    /// Whatever the `Finder` service does.
-    Finder
+    /// Your own ways, `Hooks.find` and `Hooks.publish`.
+    Hooks
 }
 
 pub const PKARR_PRODUCTION: str = "https://dns.iroh.link/pkarr"
@@ -94,6 +93,14 @@ pub fn options() -> Options {
     Options {
         relays: .Default
         lookups: [.Pkarr(PkarrOptions { url: PKARR_PRODUCTION }), .Dns(iroh.dns.ORIGIN_PRODUCTION)]
+    }
+}
+
+/// The same, but by way of the servers on which number 0 tries out new versions.
+pub fn staging_options() -> Options {
+    Options {
+        relays: .Staging
+        lookups: [.Pkarr(PkarrOptions { url: PKARR_STAGING }), .Dns(iroh.dns.ORIGIN_STAGING)]
     }
 }
 
