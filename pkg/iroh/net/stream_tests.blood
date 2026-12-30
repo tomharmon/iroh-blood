@@ -70,3 +70,19 @@ test "server names follow the kind of host" {
     assert server_name("192.0.2.1") == .Ip4 { addr: 0xc000_0201 }
     assert server_name("[::1]") == .Ip6 { hi: 0, lo: 1 }
 }
+
+test "datagrams go from one pair of sockets to another" {
+    provide { std.sys.Host } {
+        let a = UdpPair.any()
+        defer a.close()
+        let b = UdpPair.of(.Some(Udp.bind(std.sys.SocketAddr.localhost(0))?), .None)
+        defer b.close()
+        assert (try b.wait(after_ms(1))) == .Err(.TimedOut)
+        assert !b.send(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 9), b"no such family")
+        assert a.send(std.sys.SocketAddr.localhost(b.port_v4() ?? 0), b"one")
+        b.wait(after_ms(5000))?
+        let got = std.bytes.Bytes.new()
+        assert b.receive(mut got) == .Some(std.sys.SocketAddr.localhost(a.port_v4() ?? 0))
+        assert got.view_of() == b"one" && b.receive(mut got).is_none()
+    }
+}

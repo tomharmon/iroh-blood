@@ -1,0 +1,128 @@
+namespace iroh.net
+
+/// A bound, non-blocking UDP socket.
+pub struct Udp {
+    priv fd: std.os.Fd
+    priv port: u16
+}
+
+pub fn Udp.bind(addr: std.sys.SocketAddr) -> Udp needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(addr.family(), .Datagram)?
+    let ready = try {
+        // One socket per family keeps the two from fighting over a port.
+        if addr.is_v6() { std.sys.Net.set_v6_only(fd, true)? }
+        std.sys.Net.bind(fd, addr)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match ready {
+        .Ok(port) => Udp { fd, port }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+pub fn Udp.port(u: Udp) -> u16 { u.port }
+
+/// Sends a datagram, or answers false: networks lose datagrams anyway, so the sender must cope.
+pub fn Udp.send(u: Udp, to: std.sys.SocketAddr, datagram: [u8]) -> bool needs { std.sys.Net } {
+    (try std.sys.Net.send_to(u.fd, to, datagram)).is_ok()
+}
+
+/// Appends a datagram that has arrived to `into`, and answers its sender.
+pub fn Udp.receive(u: Udp, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    // An earlier send that nobody took can surface here as an error; look past a few of those.
+    for _ in 0..16 {
+        match try std.sys.Net.recv_from(u.fd, mut into, 65_535) {
+            .Ok(info) => return .Some(info.addr)
+            .Err(e) => if e.kind == .WouldBlock { return .None }
+        }
+    }
+    .None
+}
+
+/// Has `slot` watch for arriving datagrams.
+pub fn Udp.watch(u: Udp, mut slot: std.sync.IoSlot) -> std.sync.WaitSource needs { std.sys.Poll } fails { std.sys.IoError } {
+    slot.io(u.fd.borrow(), std.sys.Interest.of(.Readable))?
+}
+
+pub fn Udp.close(move u: Udp) needs { std.sys.Net } {
+    let Udp { fd, .. } = move u
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Up to one socket for each address family.
+pub struct UdpPair {
+    priv v4: Option<Udp>
+    priv v6: Option<Udp>
+}
+
+/// Binds a free port in each family that the system has.
+pub fn UdpPair.any() -> UdpPair needs { std.sys.Net } {
+    UdpPair {
+        v4: (try Udp.bind(std.sys.SocketAddr.unspecified(0))).ok()
+        v6: (try Udp.bind(std.sys.SocketAddr.unspecified_v6(0))).ok()
+    }
+}
+
+/// The sockets given, each of the family it is passed for.
+pub fn UdpPair.of(move v4: Option<Udp>, move v6: Option<Udp>) -> UdpPair { UdpPair { v4, v6 } }
+
+pub fn UdpPair.port_v4(p: UdpPair) -> Option<u16> { if p.v4 is .Some(u) { .Some(u.port) } else { .None } }
+
+pub fn UdpPair.port_v6(p: UdpPair) -> Option<u16> { if p.v6 is .Some(u) { .Some(u.port) } else { .None } }
+
+/// Sends a datagram from the socket of the right family, or answers false.
+pub fn UdpPair.send(p: UdpPair, to: std.sys.SocketAddr, datagram: [u8]) -> bool needs { std.sys.Net } {
+    if to.is_v4() {
+        if p.v4 is .Some(u) { return u.send(to, datagram) }
+    } else {
+        if p.v6 is .Some(u) { return u.send(to, datagram) }
+    }
+    false
+}
+
+/// Appends a datagram that has arrived on either socket to `into`, and answers its sender.
+pub fn UdpPair.receive(p: UdpPair, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    if p.v4 is .Some(u) { if u.receive(mut into) is .Some(from) { return .Some(from) } }
+    if p.v6 is .Some(u) { return u.receive(mut into) }
+    .None
+}
+
+/// Has `slot` watch both sockets for arriving datagrams.
+pub fn UdpPair.watch(p: UdpPair, mut slot: std.sync.IoSlot) -> Vec<std.sync.WaitSource> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let out: Vec<std.sync.WaitSource> = []
+    if p.v4 is .Some(u) { out.push(u.watch(mut slot)?) }
+    if p.v6 is .Some(u) { out.push(u.watch(mut slot)?) }
+    out
+}
+
+/// Waits until a datagram arrives on either socket. Fails at the deadline.
+pub fn UdpPair.wait(p: UdpPair, deadline: u64) needs { std.sys.Poll } fails { StreamError } {
+    let slot = std.sync.IoSlot.new()
+    let won = try {
+        let sources = p.watch(mut slot)?
+        let first = std.sync.wait_any(mut slot, sources, .Some(deadline))?
+        for s in sources { let _ = slot.remove(s)? }
+        first.is_some()
+    } catch {
+        std.sys.IoError { kind, path } => {
+            slot.close() ?? ()
+            fail .Io(std.sys.IoError { kind, path })
+        }
+        std.tasks.Cancelled {} => {
+            slot.close() ?? ()
+            fail .Cancelled
+        }
+    }
+    slot.close() ?? ()
+    if !won { fail .TimedOut }
+}
+
+pub fn UdpPair.close(move p: UdpPair) needs { std.sys.Net } {
+    let UdpPair { v4, v6 } = move p
+    if move v4 is .Some(u) { u.close() }
+    if move v6 is .Some(u) { u.close() }
+}
