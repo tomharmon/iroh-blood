@@ -120,7 +120,8 @@ pub fn Endpoint.ids(e: Endpoint) -> Vec<ConnId> { e.connections.keys_view().to_v
 
 /// Looks at a connection, or `.None` if it is long gone.
 pub fn Endpoint.get(e: Endpoint, id: ConnId) -> Option<view Connection> {
-    if e.connections.contains(id.raw) { e.connections.get_view(id.raw) } else { e.attic.get_view(id.raw) }
+    if e.connections.get_view(id.raw) is .Some(c) { return .Some(c) }
+    e.attic.get_view(id.raw)
 }
 
 /// Lets `act` work on a connection. False if it is long gone. What comes of it, events included, shows

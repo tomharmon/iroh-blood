@@ -1,0 +1,24 @@
+namespace iroh
+
+/// How we know that we can be reached at an address.
+@derive(Copy, Eq, Show)
+pub enum AddrSource {
+    /// An interface of this machine has it.
+    Local
+    /// A relay sees us at it.
+    Observed
+    /// The router forwards it to us, because we asked it to.
+    Portmapped
+    /// A guess: the address relays see us at, with the port we are bound to, in case someone set up
+    /// the router to forward that.
+    Forwarded
+    /// The application said so.
+    Configured
+}
+
+/// An address at which others may reach us without a relay.
+@derive(Copy, Eq, Show)
+pub struct DirectAddr {
+    pub addr: iroh.base.IpPort
+    pub source: AddrSource
+}

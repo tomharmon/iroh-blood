@@ -1,0 +1,907 @@
+namespace iroh
+
+// An endpoint without its sockets.
+//
+// A `Node` joins the QUIC engine to what iroh adds: many ways to reach one peer, relays among them,
+// and the search for the best. Like the engine it performs no I/O and reads no clock, so that tests
+// can run whole networks of them, NATs and relays included, in memory and in no time. All times are
+// microseconds.
+
+/// What concerns someone who may be waiting.
+@derive(Eq, Hash)
+enum Topic {
+    /// The endpoint's own state, its addresses and visitors.
+    Endpoint
+    Connection(u64)
+    Stream { connection: u64, id: u64 }
+    /// Everything about a connection, streams included.
+    Whole(u64)
+    Remote(iroh.base.EndpointId)
+    Relay(iroh.base.RelayUrl)
+    Custom(u64)
+}
+
+/// Work that needs more than a `Node` has.
+@derive(Eq)
+enum Errand {
+    /// Keep a connection to this relay.
+    Relay(iroh.base.RelayUrl)
+    /// Find addresses of this endpoint.
+    Lookup(iroh.base.EndpointId)
+    /// Tell the world our addresses.
+    Publish
+}
+
+/// Why there is no address to try.
+@derive(Eq)
+pub enum LookupFailure {
+    /// None was given, and there is nowhere to look for one.
+    NoLookup
+    /// Nobody knew of any. Holds what went wrong where.
+    NotFound(Vec<str>)
+}
+
+impl Show for LookupFailure {
+    fn show(f: LookupFailure, mut out: str) {
+        match f {
+            .NoLookup => out.push("no address given, and no address lookup configured")
+            .NotFound(errors) => {
+                out.push("no address found")
+                if !errors.is_empty() { out.push(" (${std.text.join(errors, "; ")})") }
+            }
+        }
+    }
+}
+
+priv struct Remote {
+    ways: Ways
+    selected: Option<iroh.base.TransportAddr>
+    /// Its connections, oldest first.
+    links: Vec<u64>
+    is_sought: bool
+    failure: Option<LookupFailure>
+    last_punch: Option<Punch>
+    /// When to try again to punch holes, to open the paths in `to_open`, to check whether there may be
+    /// something better, and to forget all this.
+    punch_at: Option<u64>
+    open_at: Option<u64>
+    check_at: Option<u64>
+    forget_at: Option<u64>
+    to_open: Vec<iroh.base.TransportAddr>
+}
+
+/// An attempt to get through NATs, with the addresses that were known at the time.
+priv struct Punch {
+    at: u64
+    ours: Vec<iroh.base.IpPort>
+    theirs: Vec<iroh.base.IpPort>
+}
+
+/// An established connection to another iroh endpoint.
+priv struct Link {
+    peer: iroh.base.EndpointId
+    is_client: bool
+    paths: std.OrderedMap<u32, iroh.base.TransportAddr>
+    /// Paths that are closed but still have numbers to report.
+    past: Map<u32, iroh.base.TransportAddr>
+    selected: Option<iroh.base.TransportAddr>
+    was_direct: bool
+    log: PathLog
+}
+
+/// Something that happened to the paths of a connection.
+pub enum PathEvent {
+    Opened { path: u32, addr: iroh.base.TransportAddr }
+    /// The other side changed its address.
+    Moved { path: u32, addr: iroh.base.TransportAddr }
+    Closed { path: u32, addr: iroh.base.TransportAddr, stats: iroh.quic.PathStats }
+    /// This address is now preferred.
+    Selected(iroh.base.TransportAddr)
+    /// This many events were forgotten before anyone looked.
+    Missed(u64)
+}
+
+priv struct PathLog {
+    first: u64
+    events: std.VecDeque<PathEvent>
+}
+
+/// What waits to go out over one relay.
+priv struct RelayLine {
+    letters: std.VecDeque<Letter>
+    /// Endpoints that we heard from through this relay.
+    seen: Set<iroh.base.EndpointId>
+    /// When something last went out.
+    used_at: u64
+}
+
+struct Letter {
+    to: iroh.base.EndpointId
+    bytes: Vec<u8>
+}
+
+struct NodeOptions {
+    id: iroh.base.EndpointId
+    quic: iroh.quic.QuicConfig
+    alpns: Vec<Vec<u8>>
+    seed: [u8; 32]
+    choose_path: fn(Option<iroh.base.TransportAddr>, [PathSample]) -> Option<iroh.base.TransportAddr>
+    has_lookup: bool = false
+    has_ip: bool = true
+    has_relays: bool = true
+    custom: Vec<u64> = []
+}
+
+struct Node {
+    id: iroh.base.EndpointId
+    quic: iroh.quic.Endpoint
+    places: Places
+    remotes: Map<iroh.base.EndpointId, Remote>
+    links: Map<u64, Link>
+    direct: Vec<DirectAddr>
+    home: Option<iroh.base.RelayUrl>
+    lines: Map<iroh.base.RelayUrl, RelayLine>
+    choose_path: fn(Option<iroh.base.TransportAddr>, [PathSample]) -> Option<iroh.base.TransportAddr>
+    has_lookup: bool
+    has_ip: bool
+    has_relays: bool
+    /// Datagrams for the network, and for each custom transport.
+    udp: std.VecDeque<(iroh.base.IpPort, Vec<u8>)>
+    custom: Map<u64, std.VecDeque<(iroh.base.CustomAddr, Vec<u8>)>>
+    /// Clients awaiting a decision, first come first.
+    visitors: std.VecDeque<u64>
+    alarms: std.BTreeMap<(u64, iroh.base.EndpointId), bool>
+    news: Vec<Topic>
+    errands: Vec<Errand>
+    is_closing: bool
+    metrics: Metrics
+}
+
+/// How long to wait between attempts at punching holes when nothing new is known.
+priv const PUNCH_INTERVAL: u64 = 5_000_000
+/// How often to look for something better while there is no good direct path, and what is good.
+priv const CHECK_INTERVAL: u64 = 60_000_000
+priv const GOOD_RTT: u64 = 10_000
+/// How long to remember an endpoint we have no connection with.
+priv const FORGET_AFTER: u64 = 60_000_000
+priv const OPEN_RETRY: u64 = 333_000
+/// Relays may take a while to reconnect, and their paths should survive it.
+priv const RELAY_PATH_IDLE: u64 = 30_000_000
+/// Datagrams that may wait for a relay or a custom transport.
+priv const MAX_QUEUED: u64 = 640
+priv const MAX_PATH_EVENTS: u64 = 64
+priv const MAX_PLACES: u64 = 4096
+
+fn Node.new(o: NodeOptions) -> Node {
+    let custom: Map<u64, std.VecDeque<(iroh.base.CustomAddr, Vec<u8>)>> = Map.new()
+    for t in o.custom { custom.insert(t, std.VecDeque.new()) }
+    Node {
+        id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed })
+        places: Places.new(), remotes: Map.new(), links: Map.new(), direct: [], home: .None, lines: Map.new()
+        choose_path: o.choose_path, has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
+        udp: std.VecDeque.new(), custom: move custom, visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
+        is_closing: false, metrics: Metrics {}
+    }
+}
+
+fn Node.tell(mut n: Node, topic: Topic) { if !n.news.contains(topic) { n.news.push(topic.clone()) } }
+
+fn Node.ask(mut n: Node, errand: Errand) { if !n.errands.contains(errand) { n.errands.push(errand.clone()) } }
+
+/// How this endpoint can be reached.
+fn Node.addr(n: Node) -> iroh.base.EndpointAddr {
+    let out = iroh.base.EndpointAddr.new(n.id)
+    if n.home is .Some(url) { out = out.with(.Relay(url.clone())) }
+    for d in n.direct { out = out.with(.Ip(d.addr)) }
+    out
+}
+
+// Datagrams in and out.
+
+fn Node.receive(mut n: Node, now: u64, from: Place, datagram: [u8], key: iroh.base.SecretKey) {
+    let size = datagram.len()
+    match from {
+        .Ip(ip) => {
+            if ip.is_v6() { n.metrics.received_v6 += 1 } else { n.metrics.received_v4 += 1 }
+            n.metrics.received_ip_bytes += size
+        }
+        .Relay { url, id } => {
+            n.metrics.received_relay += 1
+            n.metrics.received_relay_bytes += size
+            n.relay_met(url, id)
+        }
+        .Custom(_) => {
+            n.metrics.received_custom += 1
+            n.metrics.received_custom_bytes += size
+        }
+        .Anywhere(_) => return
+    }
+    if n.places.places.len() > MAX_PLACES { n.sweep_places() }
+    let route = n.places.route(from)
+    n.quic.receive(now, route, datagram, key)
+}
+
+/// Forgets the places that no connection uses, lest strangers fill our memory with them.
+priv fn Node.sweep_places(mut n: Node) {
+    let used: Set<u64> = Set.new()
+    for id in n.quic.ids() {
+        if n.quic.get(id) is .Some(c) { for p in c.paths() { if p.remote is .Handle(h) { let _ = used.insert(h) } } }
+    }
+    for i in 0..n.visitors.len() {
+        if n.visitors.get(i) is .Some(v) { if n.quic.incoming(v) is .Some(w) { if w.from is .Handle(h) { let _ = used.insert(h) } } }
+    }
+    n.places.sweep(used)
+}
+
+/// Runs the engine until it has nothing more to do or has sent about `budget` datagrams. Answers
+/// whether it stopped short. Afterwards the datagrams wait in `udp`, `custom` and the relays' lines,
+/// and `news` and `errands` say what else came of it.
+fn Node.pump(mut n: Node, now: u64, budget: u64) -> bool {
+    let left = budget
+    loop {
+        while n.quic.next_transmit(now) is .Some(t) {
+            n.dispatch(now, t.to, t.bytes)
+            left -= 1
+            if left == 0 {
+                let _ = n.settle(now)
+                return true
+            }
+        }
+        if !n.settle(now) { return false }
+    }
+}
+
+priv fn Node.dispatch(mut n: Node, now: u64, to: iroh.quic.Route, bytes: Vec<u8>) {
+    let .Some(place) = n.places.place(to) else { return }
+    if place is .Anywhere(id) {
+        for addr in n.guesses(id) { n.send(now, place_of(addr, id), bytes) }
+    } else {
+        n.send(now, place, bytes)
+    }
+}
+
+/// Where to send to an endpoint that has not answered yet: wherever it was reached before, else
+/// everywhere at once.
+priv fn Node.guesses(n: Node, id: iroh.base.EndpointId) -> Vec<iroh.base.TransportAddr> {
+    let .Some(r) = n.remotes.get_view(id) else { return [] }
+    if r.selected is .Some(addr) { return [addr.clone()] }
+    // An address of our own would only lead back to us.
+    r.ways.addrs().filter { a => if a is .Ip(ip) { !n.direct.any({ d => d.addr == ip }) } else { true } }
+}
+
+priv fn Node.send(mut n: Node, now: u64, to: Place, bytes: Vec<u8>) {
+    let size = bytes.len()
+    match to {
+        .Ip(ip) => {
+            if !n.has_ip { return }
+            if ip.is_v6() { n.metrics.sent_v6 += 1 } else { n.metrics.sent_v4 += 1 }
+            n.metrics.sent_ip_bytes += size
+            n.udp.push_back((ip, bytes.clone()))
+        }
+        .Custom(addr) => {
+            let is_full = false
+            let known = n.custom.modify(addr.transport) { mut q =>
+                is_full = q.len() >= MAX_QUEUED
+                if !is_full { q.push_back((addr.clone(), bytes.clone())) }
+            }
+            if !known { return }
+            if is_full { n.metrics.dropped_queue_full += 1 } else {
+                n.metrics.sent_custom += 1
+                n.metrics.sent_custom_bytes += size
+            }
+            n.tell(.Custom(addr.transport))
+        }
+        .Relay { url, id } => n.post(now, url, id, bytes)
+        .Anywhere(_) => {}
+    }
+}
+
+/// Queues a datagram for `to` at the relay `url`, or at another that `to` is known to use.
+priv fn Node.post(mut n: Node, now: u64, url: iroh.base.RelayUrl, to: iroh.base.EndpointId, bytes: Vec<u8>) {
+    if !n.has_relays { return }
+    let via = url.clone()
+    if !n.lines.contains(url) {
+        for other in n.lines.keys_view() {
+            if n.lines.get_view(other) is .Some(l) { if l.seen.contains(to) {
+                via = other.clone()
+                break
+            } }
+        }
+    }
+    n.open_line(now, via)
+    let is_full = false
+    let _ = n.lines.modify(via) { mut l =>
+        l.used_at = now
+        is_full = l.letters.len() >= MAX_QUEUED
+        if !is_full { l.letters.push_back(Letter { to, bytes: bytes.clone() }) }
+    }
+    if is_full { n.metrics.dropped_queue_full += 1 } else {
+        n.metrics.sent_relay += 1
+        n.metrics.sent_relay_bytes += bytes.len()
+    }
+    n.tell(.Relay(via.clone()))
+}
+
+/// Has a relay connected, if it is not yet.
+fn Node.open_line(mut n: Node, now: u64, url: iroh.base.RelayUrl) {
+    if n.lines.contains(url) { return }
+    n.lines.insert(url.clone(), RelayLine { letters: std.VecDeque.new(), seen: Set.new(), used_at: now })
+    n.ask(.Relay(url.clone()))
+}
+
+fn Node.close_line(mut n: Node, url: iroh.base.RelayUrl) { let _ = n.lines.remove(url) }
+
+/// Takes up to `max` letters that wait for the relay.
+fn Node.take_letters(mut n: Node, url: iroh.base.RelayUrl, max: u64) -> Vec<Letter> {
+    let out: Vec<Letter> = []
+    let _ = n.lines.modify(url) { mut l =>
+        while out.len() < max { if l.letters.pop_front() is .Some(x) { out.push(move x) } else { break } }
+    }
+    out
+}
+
+/// Takes up to `max` datagrams that wait for a custom transport.
+fn Node.take_custom(mut n: Node, transport: u64, max: u64) -> Vec<(iroh.base.CustomAddr, Vec<u8>)> {
+    let out: Vec<(iroh.base.CustomAddr, Vec<u8>)> = []
+    let _ = n.custom.modify(transport) { mut q =>
+        while out.len() < max { if q.pop_front() is .Some(x) { out.push(move x) } else { break } }
+    }
+    out
+}
+
+/// Notes that `id` can be reached through the relay.
+priv fn Node.relay_met(mut n: Node, url: iroh.base.RelayUrl, id: iroh.base.EndpointId) {
+    let _ = n.lines.modify(url) { mut l => { let _ = l.seen.insert(id) } }
+}
+
+/// Notes that `id` is no longer at the relay.
+fn Node.relay_lost(mut n: Node, url: iroh.base.RelayUrl, id: iroh.base.EndpointId) {
+    let _ = n.lines.modify(url) { mut l => { let _ = l.seen.remove(id) } }
+}
+
+/// When a relay was last sent anything, or `.None` if it is not connected.
+fn Node.line_used(n: Node, url: iroh.base.RelayUrl) -> Option<u64> {
+    if n.lines.get_view(url) is .Some(l) { .Some(l.used_at) } else { .None }
+}
+
+// Time.
+
+fn Node.next_timeout(n: Node) -> Option<u64> {
+    let ours: Option<u64> = if n.alarms.first_key_value_cloned() is .Some(first) { .Some(first.0.0) } else { .None }
+    earlier(n.quic.next_timeout(), ours)
+}
+
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+fn Node.on_timeout(mut n: Node, now: u64) {
+    n.quic.on_timeout(now)
+    while n.alarms.first_key_value_cloned() is .Some(first) {
+        if first.0.0 > now { break }
+        let _ = n.alarms.remove(first.0)
+        n.tend(now, first.0.1)
+    }
+}
+
+/// Does what has become due for a remote endpoint.
+priv fn Node.tend(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    let .Some(r) = n.remotes.get_view(id) else { return }
+    let punch = is_due(r.punch_at, now)
+    let check = is_due(r.check_at, now)
+    let forget = is_due(r.forget_at, now) && r.links.is_empty() && !r.is_sought
+    let open = if is_due(r.open_at, now) { r.to_open.clone() } else { [] }
+    let _ = n.remotes.modify(id) { mut r =>
+        if is_due(r.punch_at, now) { r.punch_at = .None }
+        if is_due(r.check_at, now) { r.check_at = .None }
+        if is_due(r.forget_at, now) { r.forget_at = .None }
+        if is_due(r.open_at, now) {
+            r.open_at = .None
+            r.to_open.clear()
+        }
+    }
+    if forget {
+        let _ = n.remotes.remove(id)
+        return
+    }
+    for addr in open { for link in n.links_of(id) { n.open_path(now, link, addr) } }
+    if check && !n.links_of(id).is_empty() {
+        n.check_later(now, id)
+        if !n.is_good_enough(id) { punch = true }
+    }
+    if punch { n.punch(now, id) }
+}
+
+priv fn Node.check_later(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    let at = now + CHECK_INTERVAL
+    let _ = n.remotes.modify(id) { mut r => r.check_at = .Some(at) }
+    n.alarm(at, id)
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+/// Looks after a remote endpoint at `at`. Its own fields say what for; an alarm too many does no harm.
+priv fn Node.alarm(mut n: Node, at: u64, id: iroh.base.EndpointId) { n.alarms.insert((at, id), true) }
+
+/// Whether every connection has a direct path that leaves nothing to be desired.
+priv fn Node.is_good_enough(n: Node, id: iroh.base.EndpointId) -> bool {
+    for link in n.links_of(id) {
+        if !n.samples(link).any({ s => s.addr.is_ip() && s.rtt <= GOOD_RTT }) { return false }
+    }
+    true
+}
+
+// Reaching out.
+
+priv fn Node.meet(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    if !n.remotes.contains(id) {
+        n.remotes.insert(id, Remote {
+            ways: Ways.new(), selected: .None, links: [], is_sought: false, failure: .None, last_punch: .None, punch_at: .None
+            open_at: .None, check_at: .None, forget_at: .None, to_open: []
+        })
+    }
+    n.forget_later(now, id)
+}
+
+priv fn Node.forget_later(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    let at = now + FORGET_AFTER
+    let _ = n.remotes.modify(id) { mut r => r.forget_at = .Some(at) }
+    n.alarm(at, id)
+}
+
+/// Prepares to connect to an endpoint: takes in its addresses, and has more looked up unless we
+/// already know what works. `standing` tells how that is going.
+fn Node.seek(mut n: Node, now: u64, addr: iroh.base.EndpointAddr) {
+    n.meet(now, addr.id)
+    let known = addr.addrs.to_vec_cloned()
+    let look = false
+    let has_lookup = n.has_lookup
+    let _ = n.remotes.modify(addr.id) { mut r =>
+        for a in known { r.ways.learn(a) }
+        if r.selected.is_none() && !r.is_sought {
+            if has_lookup {
+                look = true
+                r.is_sought = true
+                r.failure = .None
+            } else {
+                r.failure = .Some(.NoLookup)
+            }
+        }
+    }
+    if look { n.ask(.Lookup(addr.id)) }
+}
+
+/// Whether there is anywhere to send to: yes, not yet, or why not.
+enum Standing { Reachable, Sought, Lost(LookupFailure) }
+
+fn Node.standing(n: Node, id: iroh.base.EndpointId) -> Standing {
+    let .Some(r) = n.remotes.get_view(id) else { return .Lost(.NoLookup) }
+    if !r.ways.is_empty() { return .Reachable }
+    if r.is_sought { return .Sought }
+    .Lost(r.failure.clone() ?? .NoLookup)
+}
+
+/// Takes in addresses that a lookup found.
+fn Node.found(mut n: Node, id: iroh.base.EndpointId, addrs: [iroh.base.TransportAddr]) {
+    let _ = n.remotes.modify(id) { mut r => for a in addrs { r.ways.learn(a) } }
+    n.tell(.Remote(id))
+}
+
+/// Notes that a lookup is over, with what went wrong on the way.
+fn Node.search_over(mut n: Node, now: u64, id: iroh.base.EndpointId, errors: Vec<str>) {
+    let _ = n.remotes.modify(id) { mut r =>
+        r.is_sought = false
+        r.failure = .Some(.NotFound(errors.clone()))
+    }
+    n.forget_later(now, id)
+    n.tell(.Remote(id))
+}
+
+/// Starts connecting to an endpoint, wherever it is.
+fn Node.dial(mut n: Node, now: u64, id: iroh.base.EndpointId, alpns: Vec<Vec<u8>>, config: Option<iroh.quic.QuicConfig>)
+    -> iroh.quic.ConnId
+{
+    n.meet(now, id)
+    let to = n.places.route(.Anywhere(id))
+    n.quic.connect(now, to, .Endpoint(id), alpns, config.clone())
+}
+
+// What the engine reports.
+
+/// Handles what the engine has to report, and answers whether there was anything.
+priv fn Node.settle(mut n: Node, now: u64) -> bool {
+    let events = n.quic.take_events()
+    if events.is_empty() { return false }
+    for e in move events {
+        match e {
+            .Incoming(id) => {
+                if n.is_closing { n.quic.refuse(id) } else {
+                    n.visitors.push_back(id)
+                    n.tell(.Endpoint)
+                }
+            }
+            .Gone(id) => {
+                n.leave(now, id.raw)
+                n.tell(.Whole(id.raw))
+                n.tell(.Endpoint)
+            }
+            .Connection { id, event } => n.on_event(now, id, event)
+        }
+    }
+    true
+}
+
+priv fn Node.on_event(mut n: Node, now: u64, id: iroh.quic.ConnId, event: iroh.quic.Event) {
+    let raw = id.raw
+    match event {
+        .Connected => {
+            n.enter(now, id)
+            n.tell(.Whole(raw))
+        }
+        .Judge(_) => { let _ = n.quic.with(id) { mut c => c.close(now, 0, []) } }
+        .EarlyDataRefused => n.tell(.Whole(raw))
+        .Stream(e) => match e {
+            .Opened(_) | .Available(_) => n.tell(.Connection(raw))
+            .Readable(s) | .Writable(s) | .Finished(s) => n.tell(.Stream { connection: raw, id: s })
+            .Stopped { id: s, code: _ } => n.tell(.Stream { connection: raw, id: s })
+        }
+        .DatagramArrived | .DatagramRoom => n.tell(.Connection(raw))
+        .Resumable(_) | .AddressToken(_) | .PeerPathStatus { .. } | .ObservedAddr { .. } => {}
+        .PathOpened(path) => n.path_opened(now, raw, path)
+        .PathMoved(path) => n.path_moved(now, raw, path)
+        .PathAbandoned { path, .. } => n.path_abandoned(now, raw, path)
+        .PathClosed { path, stats } => n.path_closed(raw, path, stats)
+        .NatAddressAdded(_) | .NatAddressRemoved(_) => if n.peer_of(raw) is .Some(peer) { n.punch(now, peer) }
+        .Closed(_) => {
+            n.leave(now, raw)
+            n.tell(.Whole(raw))
+        }
+    }
+}
+
+/// Welcomes a connection whose handshake is done.
+priv fn Node.enter(mut n: Node, now: u64, id: iroh.quic.ConnId) {
+    if n.links.contains(id.raw) { return }
+    let .Some(c) = n.quic.get(id) else { return }
+    let .Some(peer) = c.peer() else { return }
+    let is_client = c.side() == .Client
+    let open = c.paths().filter { p => !p.abandoned }.map { p => p.id }
+    n.meet(now, peer)
+    n.links.insert(id.raw, Link {
+        peer, is_client, paths: std.OrderedMap.new(), past: Map.new(), selected: .None, was_direct: false
+        log: PathLog { first: 0, events: std.VecDeque.new() }
+    })
+    n.metrics.connections_opened += 1
+    let _ = n.remotes.modify(peer) { mut r => r.links.push(id.raw) }
+    n.check_later(now, peer)
+    n.offer_addresses(id)
+    for path in open { let _ = n.register(now, id.raw, path) }
+    if is_client && n.samples(id.raw).any({ s => !s.addr.is_relay() }) {
+        // The first answer may have beaten that of a relay, which is still good to have in reserve.
+        for way in n.ways_of(peer) { if way.is_relay() { n.open_path(now, id.raw, way) } }
+    }
+    n.punch(now, peer)
+    n.select(now, peer)
+}
+
+/// Forgets a connection that has ended.
+priv fn Node.leave(mut n: Node, now: u64, raw: u64) {
+    let .Some(link) = n.links.remove(raw) else { return }
+    n.metrics.connections_closed += 1
+    let addrs = link.paths.values()
+    let alone = false
+    let _ = n.remotes.modify(link.peer) { mut r =>
+        r.links.retain { l => l != raw }
+        alone = r.links.is_empty()
+        if alone { r.selected = .None }
+    }
+    for a in addrs {
+        n.count_path(a, false)
+        n.release_way(now, link.peer, a)
+    }
+    if alone { n.forget_later(now, link.peer) }
+    n.tell(.Remote(link.peer))
+}
+
+/// Marks an address as closed if no connection uses it any more.
+priv fn Node.release_way(mut n: Node, now: u64, peer: iroh.base.EndpointId, addr: iroh.base.TransportAddr) {
+    for link in n.links_of(peer) {
+        if n.links.get_view(link) is .Some(l) { if l.paths.values().contains(addr) { return } }
+    }
+    let _ = n.remotes.modify(peer) { mut r => r.ways.gave_up(now, addr) }
+}
+
+priv fn Node.count_path(mut n: Node, addr: iroh.base.TransportAddr, opened: bool) {
+    match addr {
+        .Ip(_) => if opened { n.metrics.direct_paths_opened += 1 } else { n.metrics.direct_paths_closed += 1 }
+        .Relay(_) => if opened { n.metrics.relay_paths_opened += 1 } else { n.metrics.relay_paths_closed += 1 }
+        .Custom(_) => if opened { n.metrics.custom_paths_opened += 1 } else { n.metrics.custom_paths_closed += 1 }
+    }
+}
+
+priv fn Node.links_of(n: Node, id: iroh.base.EndpointId) -> Vec<u64> {
+    if n.remotes.get_view(id) is .Some(r) { r.links.clone() } else { [] }
+}
+
+priv fn Node.ways_of(n: Node, id: iroh.base.EndpointId) -> Vec<iroh.base.TransportAddr> {
+    if n.remotes.get_view(id) is .Some(r) { r.ways.addrs() } else { [] }
+}
+
+// Paths.
+
+fn Node.peer_of(n: Node, raw: u64) -> Option<iroh.base.EndpointId> { if n.links.get_view(raw) is .Some(l) { .Some(l.peer) } else { .None } }
+
+/// Records an open path of a connection. False if there is nothing to record.
+priv fn Node.register(mut n: Node, now: u64, raw: u64, path: u32) -> bool {
+    let id = iroh.quic.ConnId { raw }
+    let .Some(c) = n.quic.get(id) else { return false }
+    let .Some(info) = c.path(path) else { return false }
+    let .Some(place) = n.places.place(info.remote) else { return false }
+    let .Some(addr) = place.addr() else { return false }
+    let is_new = false
+    let is_first_direct = false
+    let peer: Option<iroh.base.EndpointId> = .None
+    let _ = n.links.modify(raw) { mut l =>
+        peer = .Some(l.peer)
+        is_new = !l.paths.contains(path)
+        if is_new {
+            l.paths.insert(path, addr.clone())
+            l.log.add(.Opened { path, addr: addr.clone() })
+            is_first_direct = addr.is_ip() && !l.was_direct
+            if is_first_direct { l.was_direct = true }
+        }
+    }
+    let .Some(p) = peer else { return false }
+    if !is_new { return false }
+    n.count_path(addr, true)
+    if is_first_direct { n.metrics.connections_direct += 1 }
+    if addr.is_relay() {
+        let _ = n.quic.with(id) { mut c => { let _ = try c.set_path_idle_timeout(now, path, .Some(RELAY_PATH_IDLE)) } }
+    }
+    let _ = n.remotes.modify(p) { mut r => r.ways.opened(addr) }
+    n.tell(.Connection(raw))
+    n.tell(.Remote(p))
+    true
+}
+
+priv fn Node.path_opened(mut n: Node, now: u64, raw: u64, path: u32) {
+    if !n.register(now, raw, path) { return }
+    if n.peer_of(raw) is .Some(peer) { n.select(now, peer) }
+}
+
+priv fn Node.path_moved(mut n: Node, now: u64, raw: u64, path: u32) {
+    let .Some(c) = n.quic.get(iroh.quic.ConnId { raw }) else { return }
+    let .Some(info) = c.path(path) else { return }
+    let .Some(place) = n.places.place(info.remote) else { return }
+    let .Some(addr) = place.addr() else { return }
+    let .Some(l) = n.links.get_view(raw) else { return }
+    let peer = l.peer
+    let .Some(old) = l.paths.get_cloned(path) else { return }
+    if old == addr { return }
+    let _ = n.links.modify(raw) { mut l =>
+        l.paths.insert(path, addr.clone())
+        l.log.add(.Moved { path, addr: addr.clone() })
+    }
+    n.release_way(now, peer, old)
+    let _ = n.remotes.modify(peer) { mut r => r.ways.opened(addr) }
+    n.select(now, peer)
+    n.tell(.Connection(raw))
+    n.tell(.Remote(peer))
+}
+
+priv fn Node.path_abandoned(mut n: Node, now: u64, raw: u64, path: u32) {
+    let .Some(l) = n.links.get_view(raw) else { return }
+    let p = l.peer
+    let .Some(addr) = l.paths.get_cloned(path) else { return }
+    let _ = n.links.modify(raw) { mut l =>
+        let _ = l.paths.remove(path)
+        l.past.insert(path, addr.clone())
+    }
+    n.count_path(addr, false)
+    n.release_way(now, p, addr)
+    n.select(now, p)
+    n.tell(.Connection(raw))
+    n.tell(.Remote(p))
+}
+
+priv fn Node.path_closed(mut n: Node, raw: u64, path: u32, stats: iroh.quic.PathStats) {
+    let _ = n.links.modify(raw) { mut l =>
+        if l.past.remove(path) is .Some(addr) { l.log.add(.Closed { path, addr: addr.clone(), stats: stats.clone() }) }
+    }
+    n.tell(.Connection(raw))
+}
+
+priv fn PathLog.add(mut l: PathLog, move event: PathEvent) {
+    l.events.push_back(move event)
+    if l.events.len() > MAX_PATH_EVENTS {
+        let _ = l.events.pop_front()
+        l.first += 1
+    }
+}
+
+/// What happened to a connection's paths since the first `from` events, and how many there now are.
+fn Node.path_events(n: Node, id: iroh.quic.ConnId, from: u64) -> (Vec<PathEvent>, u64) {
+    let out: Vec<PathEvent> = []
+    let .Some(l) = n.links.get_view(id.raw) else { return (out, from) }
+    if from < l.log.first { out.push(.Missed(l.log.first - from)) }
+    let end = l.log.first + l.log.events.len()
+    let at = std.num.max(from, l.log.first)
+    while at < end {
+        if l.log.events.get(at - l.log.first) is .Some(e) { out.push(e.to_owned()) }
+        at += 1
+    }
+    (out, end)
+}
+
+/// The open paths of a connection with their round-trip times.
+priv fn Node.samples(n: Node, raw: u64) -> Vec<PathSample> {
+    let out: Vec<PathSample> = []
+    let .Some(l) = n.links.get_view(raw) else { return out }
+    let .Some(c) = n.quic.get(iroh.quic.ConnId { raw }) else { return out }
+    l.paths.for_each { path, addr =>
+        if c.path(path) is .Some(info) { if !info.abandoned { out.push(PathSample { addr: addr.clone(), rtt: info.stats.rtt }) } }
+    }
+    out
+}
+
+/// Decides how best to reach an endpoint, and has all of its connections do so.
+priv fn Node.select(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    let all: Vec<PathSample> = []
+    for link in n.links_of(id) { for s in n.samples(link) { all.push(s.clone()) } }
+    let current: Option<iroh.base.TransportAddr> = if n.remotes.get_view(id) is .Some(r) { r.selected.clone() } else { .None }
+    let choose = n.choose_path
+    let choice = choose(current, all)
+    let best: iroh.base.TransportAddr = if choice is .Some(a) { a.clone() } else if current is .Some(a) { a.clone() } else { return }
+    let _ = n.remotes.modify(id) { mut r => r.selected = .Some(best.clone()) }
+    for link in n.links_of(id) { n.prefer(now, link, best) }
+}
+
+/// Has a connection use `best`, and keep relays but no other direct paths in reserve.
+priv fn Node.prefer(mut n: Node, now: u64, raw: u64, best: iroh.base.TransportAddr) {
+    n.open_path(now, raw, best)
+    let .Some(l) = n.links.get_view(raw) else { return }
+    let is_client = l.is_client
+    let paths = l.paths.entries()
+    // Until the best path is open here, the others have to do.
+    let has_best = paths.any({ p => p.1 == best })
+    let _ = n.quic.with(iroh.quic.ConnId { raw }) { mut c =>
+        for p in paths {
+            // Only the client closes paths, lest both sides close a different one and none remain.
+            if is_client && has_best && p.1.is_ip() && p.1 != best {
+                let _ = try c.close_path(p.0, iroh.quic.PATH_ABANDONED_BY_APP)
+            } else {
+                let _ = try c.set_backup(p.0, p.1 != best)
+            }
+        }
+    }
+    let changed = false
+    let _ = n.links.modify(raw) { mut l =>
+        changed = l.selected != .Some(best.clone())
+        if changed {
+            l.selected = .Some(best.clone())
+            l.log.add(.Selected(best.clone()))
+        }
+    }
+    if changed { n.tell(.Connection(raw)) }
+}
+
+/// Has a connection open a path to `addr` if it has none. Only clients can.
+priv fn Node.open_path(mut n: Node, now: u64, raw: u64, addr: iroh.base.TransportAddr) {
+    let .Some(l) = n.links.get_view(raw) else { return }
+    if !l.is_client || l.paths.values().contains(addr) { return }
+    let peer = l.peer
+    let is_best = if n.remotes.get_view(peer) is .Some(r) { r.selected == .Some(addr.clone()) } else { false }
+    let route = n.places.route(place_of(addr, peer))
+    let failed: Option<iroh.quic.PathError> = .None
+    let _ = n.quic.with(iroh.quic.ConnId { raw }) { mut c =>
+        let opened = try c.ensure_path(now, route, !is_best)
+        if opened is .Err(e) { failed = .Some(e) }
+    }
+    if failed == .Some(.NoCids) || failed == .Some(.TooManyPaths) {
+        let at = now + OPEN_RETRY
+        let _ = n.remotes.modify(peer) { mut r =>
+            if !r.to_open.contains(addr) { r.to_open.push(addr.clone()) }
+            r.open_at = .Some(at)
+        }
+        n.alarm(at, peer)
+    }
+}
+
+// Our addresses, and getting through NATs.
+
+/// Tells a connection which addresses of ours the other side may try.
+priv fn Node.offer_addresses(mut n: Node, id: iroh.quic.ConnId) {
+    let ours = n.direct.map { d => d.addr }
+    let _ = n.quic.with(id) { mut c =>
+        let offered = c.local_nat_addresses()
+        // Room for the new comes from the old.
+        for a in offered { if !ours.contains(a) { let _ = try c.remove_nat_address(a) } }
+        for a in ours { if !offered.contains(a) { let _ = try c.add_nat_address(a) } }
+    }
+}
+
+/// Takes note of the addresses we can be reached at.
+fn Node.set_direct(mut n: Node, now: u64, addrs: Vec<DirectAddr>) {
+    if n.direct == addrs { return }
+    n.direct = addrs.clone()
+    n.metrics.direct_addr_updates += 1
+    n.address_changed()
+    for raw in n.links.keys_view().to_vec() { n.offer_addresses(iroh.quic.ConnId { raw }) }
+    for id in n.remotes.keys_view().to_vec() { n.punch(now, id) }
+}
+
+/// Chooses the relay where others will find us.
+fn Node.set_home(mut n: Node, now: u64, home: Option<iroh.base.RelayUrl>) {
+    if n.home == home { return }
+    n.home = home.clone()
+    n.metrics.home_relay_changes += 1
+    if home is .Some(url) { n.open_line(now, url) }
+    n.address_changed()
+}
+
+fn Node.address_changed(mut n: Node) {
+    n.ask(.Publish)
+    n.tell(.Endpoint)
+}
+
+/// Tries to get direct paths to an endpoint through whatever NATs are in the way.
+priv fn Node.punch(mut n: Node, now: u64, id: iroh.base.EndpointId) {
+    // One connection does it for all, and only clients can.
+    let chosen: Option<u64> = .None
+    for link in n.links_of(id) {
+        if n.links.get_view(link) is .Some(l) { if l.is_client && chosen.is_none() { chosen = .Some(link) } }
+    }
+    let .Some(raw) = chosen else { return }
+    let conn = iroh.quic.ConnId { raw }
+    let .Some(c) = n.quic.get(conn) else { return }
+    let theirs = c.remote_nat_addresses()
+    let ours = n.direct.map { d => d.addr }
+    // Either lack ends with an event that brings us here again.
+    if theirs.is_empty() || ours.is_empty() { return }
+    let wait_until: Option<u64> = .None
+    if n.remotes.get_view(id) is .Some(r) { if r.last_punch is .Some(last) {
+        let news = theirs.any({ a => !last.theirs.contains(a) }) || ours.any({ a => !last.ours.contains(a) })
+        if !news && last.at + PUNCH_INTERVAL > now { wait_until = .Some(last.at + PUNCH_INTERVAL) }
+    } }
+    if wait_until is .Some(at) {
+        let _ = n.remotes.modify(id) { mut r => r.punch_at = .Some(at) }
+        n.alarm(at, id)
+        return
+    }
+    n.metrics.holepunch_attempts += 1
+    let started = false
+    let _ = n.quic.with(conn) { mut c => started = (try c.start_nat_round(now)).is_ok() }
+    if !started { return }
+    let _ = n.remotes.modify(id) { mut r => r.last_punch = .Some(Punch { at: now, ours: ours.clone(), theirs: theirs.clone() }) }
+}
+
+/// Reacts to the device having moved to another network. If `is_major`, our addresses may be gone.
+fn Node.network_changed(mut n: Node, now: u64, is_major: bool) {
+    let custom: Set<u64> = Set.new()
+    n.places.places.for_each { number, place => if place is .Custom(_) { let _ = custom.insert(number) } }
+    for id in n.quic.ids() {
+        let _ = n.quic.with(id) { mut c =>
+            if is_major {
+                c.network_changed(now) { route => if route is .Handle(h) { !custom.contains(h) } else { true } }
+            } else {
+                for p in c.paths() { if !p.abandoned { c.ping(.Some(p.id)) } }
+            }
+        }
+    }
+    if is_major { for id in n.remotes.keys_view().to_vec() { n.punch(now, id) } }
+}
+
+// The end.
+
+/// Closes every connection, and takes no new ones. The goodbyes are out once `is_idle`.
+fn Node.close(mut n: Node, now: u64) {
+    n.is_closing = true
+    n.quic.set_alpns([])
+    while n.visitors.pop_front() is .Some(id) { n.quic.refuse(id) }
+    for id in n.quic.ids() { let _ = n.quic.with(id) { mut c => c.close(now, 0, []) } }
+    n.tell(.Endpoint)
+}
+
+fn Node.is_idle(n: Node) -> bool { n.quic.is_empty() }

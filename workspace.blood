@@ -1,1 +1,1 @@
-Workspace { members: ["pkg/iroh/base", "pkg/iroh/quic", "pkg/iroh/net", "pkg/iroh/dns", "pkg/iroh/relay"] }
+Workspace { members: ["pkg/iroh/base", "pkg/iroh/quic", "pkg/iroh/net", "pkg/iroh/dns", "pkg/iroh/relay", "pkg/iroh"] }

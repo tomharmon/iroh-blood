@@ -1,0 +1,400 @@
+namespace iroh
+
+// A small internet in memory: hosts, some behind NATs, and relays that everyone reaches.
+
+@derive(Copy, Eq)
+enum NatKind {
+    /// No NAT: the host's own address is public.
+    Open
+    /// One public port per host, and only answers get in.
+    Restricted
+    /// Another public port for every destination, so that nobody can tell the next one.
+    Symmetric
+    /// Nothing passes but what goes through relays.
+    Blocked
+}
+
+struct TestHost {
+    node: Node
+    seed: u8
+    nat: NatKind
+    /// Its address on its own network, and the one its NAT has.
+    inside: iroh.base.IpPort
+    outside: iroh.base.IpPort
+    /// Whom it sent to, and from which public port.
+    mappings: std.OrderedMap<iroh.base.IpPort, u16>
+    next_port: u16
+    /// What came of its connections, in words.
+    log: Vec<str>
+    accepted: Vec<iroh.quic.ConnId>
+    errands: Vec<Errand>
+}
+
+struct Flight {
+    at: u64
+    to: u64
+    from: Place
+    bytes: Vec<u8>
+}
+
+struct World {
+    now: u64
+    hosts: Vec<TestHost>
+    air: Vec<Flight>
+    /// One way, in microseconds.
+    direct_delay: u64
+    relay_delay: u64
+    relays_work: bool
+}
+
+fn must(ok: bool, what: str) {
+    if !ok { let _ = dbg(what.clone()) }
+    assert ok
+}
+
+fn new_world() -> World { World { now: 1_000_000, hosts: [], air: [], direct_delay: 5_000, relay_delay: 30_000, relays_work: true } }
+
+fn test_key(seed: u8) -> iroh.base.SecretKey { iroh.base.SecretKey.from_bytes([seed; 32]) }
+
+fn test_id(seed: u8) -> iroh.base.EndpointId {
+    let key = test_key(seed)
+    let id = key.public()
+    key.wipe()
+    id
+}
+
+fn test_ip(text: str) -> iroh.base.IpPort {
+    let made = try iroh.base.IpPort.parse(text)
+    must(made.is_ok(), text)
+    made.ok() ?? iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0))
+}
+
+fn test_relay(host: str) -> iroh.base.RelayUrl fails { iroh.base.BadRelayUrl } { iroh.base.RelayUrl.parse("https://$host")? }
+
+/// Adds a host. Each has a network of its own.
+fn World.add(mut w: World, nat: NatKind) -> u64 {
+    let n = w.hosts.len()
+    let seed = (n + 1).to_u8()
+    let node = Node.new(NodeOptions {
+        id: test_id(seed), quic: iroh.quic.QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed + 100; 32], choose_path: fastest_path
+        custom: [7]
+    })
+    let outside = test_ip("203.0.113.${n + 1}:4000")
+    let inside = if nat == .Open { outside } else { test_ip("10.0.${n}.1:4000") }
+    w.hosts.push(TestHost {
+        node: move node, seed, nat, inside, outside, mappings: std.OrderedMap.new(), next_port: 5000, log: [], accepted: [], errands: []
+    })
+    n
+}
+
+/// Runs `act` on a host's node.
+fn World.on(mut w: World, i: u64, act: |mut Node, u64| -> ()) {
+    let now = w.now
+    act(mut w.hosts[i].node, now)
+}
+
+/// Tells a host the addresses it would have found out.
+fn World.know_addresses(mut w: World, i: u64) {
+    let nat = w.hosts[i].nat
+    let addrs: Vec<DirectAddr> = [DirectAddr { addr: w.hosts[i].inside, source: .Local }]
+    if nat == .Restricted || nat == .Symmetric { addrs.push(DirectAddr { addr: w.hosts[i].outside, source: .Observed }) }
+    w.on(i) { mut n, now => n.set_direct(now, addrs) }
+}
+
+/// The address `to` sees when host `i` sends to it.
+fn World.translate(mut w: World, i: u64, to: iroh.base.IpPort) -> iroh.base.IpPort {
+    let h = w.hosts[i].outside
+    match w.hosts[i].nat {
+        .Open => h
+        .Restricted | .Blocked => {
+            w.hosts[i].mappings.insert(to, h.port())
+            h
+        }
+        .Symmetric => {
+            if w.hosts[i].mappings.get_cloned(to) is .Some(port) { return h.with_port(port) }
+            let port = w.hosts[i].next_port
+            w.hosts[i].next_port = port + 1
+            w.hosts[i].mappings.insert(to, port)
+            h.with_port(port)
+        }
+    }
+}
+
+/// The host a datagram gets to, if any.
+fn World.find(w: World, from: iroh.base.IpPort, to: iroh.base.IpPort) -> Option<u64> {
+    for i in 0..w.hosts.len() {
+        if !w.hosts[i].outside.same_ip(to) { continue }
+        match w.hosts[i].nat {
+            .Open => if w.hosts[i].outside == to { return .Some(i) }
+            .Restricted | .Symmetric => if w.hosts[i].mappings.get_cloned(from) == .Some(to.port()) { return .Some(i) }
+            .Blocked => {}
+        }
+    }
+    .None
+}
+
+/// Lets a host do what it can, and puts what it sends in the air.
+fn World.drive(mut w: World, i: u64) {
+    let now = w.now
+    let more = w.hosts[i].node.pump(now, 1000)
+    must(!more, "a host never stops sending")
+    while w.hosts[i].node.udp.pop_front() is .Some(d) {
+        if w.hosts[i].nat == .Blocked { continue }
+        let from = w.translate(i, d.0)
+        if w.find(from, d.0) is .Some(to) { w.air.push(Flight { at: now + w.direct_delay, to, from: .Ip(from), bytes: d.1.clone() }) }
+    }
+    for url in w.hosts[i].node.lines.keys_view().to_vec() {
+        for letter in w.hosts[i].node.take_letters(url, 1000) {
+            if !w.relays_work { continue }
+            for to in 0..w.hosts.len() {
+                if w.hosts[to].node.id == letter.to && w.hosts[to].node.lines.contains(url) {
+                    let from = Place.Relay { url: url.clone(), id: w.hosts[i].node.id }
+                    w.air.push(Flight { at: now + w.relay_delay, to, from: move from, bytes: letter.bytes.clone() })
+                }
+            }
+        }
+    }
+    for d in w.hosts[i].node.take_custom(7, 1000) {
+        for to in 0..w.hosts.len() {
+            if w.hosts[to].node.id.to_bytes()[0..32] == d.0.data[0..32] {
+                let from = Place.Custom(iroh.base.CustomAddr { transport: 7, data: w.hosts[i].node.id.to_bytes()[0..32].to_vec() })
+                w.air.push(Flight { at: now + 1_000, to, from: move from, bytes: d.1.clone() })
+            }
+        }
+    }
+    for e in std.mem.take(mut w.hosts[i].node.errands) { if !w.hosts[i].errands.contains(e) { w.hosts[i].errands.push(e.clone()) } }
+    w.hosts[i].node.news.clear()
+    w.welcome(i)
+}
+
+/// Accepts whoever visits.
+fn World.welcome(mut w: World, i: u64) {
+    let now = w.now
+    while w.hosts[i].node.visitors.pop_front() is .Some(v) {
+        let key = test_key(w.hosts[i].seed)
+        if w.hosts[i].node.quic.accept(now, v, .None, key) is .Some(c) { w.hosts[i].accepted.push(c) }
+        key.wipe()
+        w.drive(i)
+    }
+}
+
+/// Lets `span` pass.
+fn World.run(mut w: World, span: u64) {
+    let end = w.now + span
+    loop {
+        for i in 0..w.hosts.len() { w.drive(i) }
+        let next = end
+        for f in w.air { next = std.num.min(next, f.at) }
+        for h in w.hosts { if h.node.next_timeout() is .Some(t) { next = std.num.min(next, t) } }
+        w.now = std.num.max(w.now, next)
+        let now = w.now
+        let rest: Vec<Flight> = []
+        for f in std.mem.take(mut w.air) {
+            if f.at > now {
+                rest.push(f.clone())
+                continue
+            }
+            let key = test_key(w.hosts[f.to].seed)
+            w.hosts[f.to].node.receive(now, f.from, f.bytes, key)
+            key.wipe()
+        }
+        w.air = move rest
+        for i in 0..w.hosts.len() { w.hosts[i].node.on_timeout(now) }
+        if now >= end { break }
+    }
+    for i in 0..w.hosts.len() { w.drive(i) }
+}
+
+/// Connects host `a` to host `b` by the address given.
+fn World.dial(mut w: World, a: u64, addr: iroh.base.EndpointAddr) -> iroh.quic.ConnId {
+    let now = w.now
+    w.hosts[a].node.seek(now, addr)
+    w.hosts[a].node.dial(now, addr.id, [b"test".to_vec()], .None)
+}
+
+fn World.is_up(w: World, i: u64, c: iroh.quic.ConnId) -> bool {
+    if w.hosts[i].node.quic.get(c) is .Some(x) { x.is_established() } else { false }
+}
+
+/// The addresses of a connection's open paths, the selected one first.
+fn World.paths(w: World, i: u64, c: iroh.quic.ConnId) -> Vec<iroh.base.TransportAddr> {
+    let .Some(l) = w.hosts[i].node.links.get_view(c.raw) else { return [] }
+    let out: Vec<iroh.base.TransportAddr> = []
+    if l.selected is .Some(s) { out.push(s.clone()) }
+    for a in l.paths.values() { if l.selected != .Some(a.clone()) { out.push(a.clone()) } }
+    out
+}
+
+/// The path that data really takes.
+fn World.is_direct(w: World, i: u64, c: iroh.quic.ConnId) -> bool {
+    let p = w.paths(i, c)
+    !p.is_empty() && p[0].is_ip()
+}
+
+/// Two hosts, both with a home relay, know each other by relay only.
+fn relayed_pair(a: NatKind, b: NatKind) -> (World, iroh.quic.ConnId) fails { iroh.base.BadRelayUrl } {
+    let w = new_world()
+    let url = test_relay("one.example")?
+    let x = w.add(a)
+    let y = w.add(b)
+    for i in 0..2 { w.on(i) { mut n, now => n.set_home(now, .Some(url.clone())) } }
+    w.know_addresses(0)
+    w.know_addresses(1)
+    let c = w.dial(x, iroh.base.EndpointAddr.new(test_id(2)).with_relay(url.clone()))
+    let _ = y
+    (move w, c)
+}
+
+test "two hosts connect directly" {
+    let w = new_world()
+    let _ = w.add(.Open)
+    let _ = w.add(.Open)
+    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)))
+    w.run(100_000)
+    must(w.is_up(0, c) && w.is_up(1, w.hosts[1].accepted[0]), "not connected")
+    must(w.paths(0, c) == [at_ip(w.hosts[1].inside)], "wrong path")
+    must(w.paths(1, w.hosts[1].accepted[0]) == [at_ip(w.hosts[0].inside)], "wrong path back")
+    assert w.hosts[0].node.metrics.connections_direct == 1
+}
+
+fn at_ip(ip: iroh.base.IpPort) -> iroh.base.TransportAddr { .Ip(ip) }
+
+test "NATs give way to a direct path, and the relay stays in reserve" {
+    let (w, c) = relayed_pair(.Restricted, .Restricted)?
+    w.run(3_000_000)
+    let back = w.hosts[1].accepted[0]
+    must(w.is_up(0, c), "not connected")
+    must(w.is_direct(0, c), "the client still uses the relay")
+    must(w.is_direct(1, back), "the server still uses the relay")
+    let p = w.paths(0, c)
+    must(p.len() == 2 && p[0] == .Ip(w.hosts[1].outside) && p[1].is_relay(), "wrong paths")
+}
+
+test "through a symmetric NAT and an open one there is a way" {
+    let (w, c) = relayed_pair(.Symmetric, .Open)?
+    w.run(3_000_000)
+    must(w.is_direct(0, c), "no direct path")
+    must(w.is_direct(1, w.hosts[1].accepted[0]), "no direct path back")
+}
+
+test "between two symmetric NATs the relay has to do" {
+    let (w, c) = relayed_pair(.Symmetric, .Symmetric)?
+    w.run(10_000_000)
+    must(w.is_up(0, c), "not connected")
+    must(!w.is_direct(0, c), "a path that cannot be")
+    assert w.hosts[0].node.metrics.sent_relay > 0
+}
+
+test "when the direct path dies the relay takes over" {
+    let (w, c) = relayed_pair(.Restricted, .Restricted)?
+    w.run(3_000_000)
+    must(w.is_direct(0, c), "no direct path")
+    w.hosts[1].nat = .Blocked
+    w.hosts[0].nat = .Blocked
+    w.run(25_000_000)
+    must(w.is_up(0, c), "the connection died")
+    must(!w.is_direct(0, c), "still on the dead path")
+    // And back, once there is something new to try.
+    w.hosts[1].nat = .Restricted
+    w.hosts[0].nat = .Restricted
+    w.run(70_000_000)
+    must(w.is_direct(0, c), "never found the way back")
+}
+
+test "a connection outlives its relay once it is direct" {
+    let (w, c) = relayed_pair(.Restricted, .Restricted)?
+    w.run(3_000_000)
+    w.relays_work = false
+    w.run(60_000_000)
+    must(w.is_up(0, c) && w.is_direct(0, c), "the connection died with the relay")
+    must(w.paths(0, c).len() == 1, "the relay path should be gone")
+}
+
+test "a visitor by relay and address gets the relay in reserve" {
+    let w = new_world()
+    let url = test_relay("one.example")?
+    let _ = w.add(.Open)
+    let _ = w.add(.Open)
+    w.on(1) { mut n, now => n.set_home(now, .Some(url.clone())) }
+    w.hosts[0].node.open_line(w.now, url)
+    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)).with_relay(url.clone()))
+    w.run(1_000_000)
+    let p = w.paths(0, c)
+    must(p.len() == 2 && p[0].is_ip() && p[1].is_relay(), "wrong paths")
+}
+
+test "a custom transport carries connections" {
+    let w = new_world()
+    let _ = w.add(.Blocked)
+    let _ = w.add(.Blocked)
+    let addr = iroh.base.CustomAddr { transport: 7, data: test_id(2).to_bytes()[0..32].to_vec() }
+    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Custom(addr.clone())))
+    w.run(1_000_000)
+    must(w.is_up(0, c), "not connected")
+    must(w.paths(0, c) == [iroh.base.TransportAddr.Custom(addr.clone())], "wrong path")
+}
+
+test "someone without a known address is looked up" {
+    let w = new_world()
+    let _ = w.add(.Open)
+    let _ = w.add(.Open)
+    let who = test_id(2)
+    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    assert w.hosts[0].node.standing(who) is .Lost(_)
+    w.hosts[0].node.has_lookup = true
+    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    assert w.hosts[0].node.standing(who) is .Sought
+    w.drive(0)
+    assert w.hosts[0].errands.contains(.Lookup(who))
+    w.hosts[0].node.found(who, [at_ip(w.hosts[1].inside)])
+    assert w.hosts[0].node.standing(who) is .Reachable
+    w.hosts[0].node.search_over(w.now, who, [])
+    let c = w.dial(0, iroh.base.EndpointAddr.new(who))
+    w.run(1_000_000)
+    must(w.is_up(0, c), "not connected")
+}
+
+test "a fruitless lookup says why" {
+    let w = new_world()
+    let _ = w.add(.Open)
+    let who = test_id(9)
+    w.hosts[0].node.has_lookup = true
+    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    w.hosts[0].node.search_over(w.now, who, ["dns: no such name"])
+    let why = ""
+    if w.hosts[0].node.standing(who) is .Lost(f) { why = "$f" }
+    must(why == "no address found (dns: no such name)", why)
+    w.run(120_000_000)
+    assert w.hosts[0].node.remotes.is_empty()
+}
+
+test "closing says goodbye and forgets" {
+    let (w, c) = relayed_pair(.Restricted, .Restricted)?
+    w.run(3_000_000)
+    w.on(0) { mut n, now => n.close(now) }
+    w.run(10_000_000)
+    assert w.hosts[0].node.is_idle()
+    assert w.hosts[1].node.is_idle()
+    let why = ""
+    if w.hosts[1].node.quic.get(w.hosts[1].accepted[0]) is .Some(x) { if x.close_reason() is .Some(r) { why = "$r" } }
+    must(why == "closed by peer with code 0", why)
+    let _ = c
+    assert w.hosts[1].node.metrics.connections_closed == 1
+    w.run(120_000_000)
+    assert w.hosts[1].node.remotes.is_empty()
+}
+
+test "a new network is no reason to lose a connection" {
+    let (w, c) = relayed_pair(.Restricted, .Open)?
+    w.run(3_000_000)
+    must(w.is_direct(0, c), "no direct path")
+    let elsewhere = test_ip("198.51.100.9:4000")
+    w.hosts[0].outside = elsewhere
+    w.hosts[0].mappings = std.OrderedMap.new()
+    w.on(0) { mut n, now => n.network_changed(now, true) }
+    w.know_addresses(0)
+    w.run(5_000_000)
+    must(w.is_up(0, c) && w.is_direct(0, c), "lost the direct path")
+    let theirs = w.paths(1, w.hosts[1].accepted[0])
+    must(theirs[0] == .Ip(elsewhere), "the server sends to the old address")
+}

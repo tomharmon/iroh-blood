@@ -1,0 +1,90 @@
+namespace iroh
+
+priv fn at(host: u64) -> iroh.base.TransportAddr {
+    let addr = iroh.base.IpPort.parse("10.0.0.1:1") catch { std.Malformed { .. } => return .Custom(iroh.base.CustomAddr { transport: host, data: [] }) }
+    .Ip(addr.with_port(host.to_u16()))
+}
+
+priv fn relay_addr(host: str) -> iroh.base.TransportAddr fails { iroh.base.BadRelayUrl } { .Relay(iroh.base.RelayUrl.parse("https://$host")?) }
+
+priv fn v6(port: u16) -> iroh.base.TransportAddr fails { std.Malformed } { .Ip(iroh.base.IpPort.parse("[2001:db8::1]:1")?.with_port(port)) }
+
+test "few addresses are all remembered" {
+    let w = Ways.new()
+    for i in 0..29 {
+        w.learn(at(i))
+        w.gave_up(i, at(i))
+    }
+    assert w.addrs().len() == 29
+    assert w.state(at(3)) == .Some(.Unusable)
+}
+
+test "too many addresses are weeded by how promising they are" {
+    let w = Ways.new()
+    let relay = relay_addr("relay.example")?
+    w.learn(relay)
+    for i in 0..15 {
+        w.opened(at(i))
+        w.gave_up(100 + i, at(i))
+    }
+    for i in 15..29 { w.gave_up(0, at(i)) }
+    assert w.addrs().len() == 30
+    w.opened(at(29))
+    // Those that never worked are gone, and of those that did, the ten most recent remain.
+    assert w.state(at(20)) == .None
+    assert w.state(at(4)) == .None
+    assert w.state(at(5)) == .Some(.Closed(105))
+    assert w.state(at(29)) == .Some(.Open)
+    assert w.state(relay) == .Some(.Untried)
+    assert w.addrs().len() == 12
+}
+
+test "some failed addresses stay if there are no others" {
+    let w = Ways.new()
+    for i in 0..40 { w.gave_up(0, at(i)) }
+    assert w.addrs().len() == 30
+}
+
+test "an address that worked is not unusable when it stops" {
+    let w = Ways.new()
+    w.learn(at(1))
+    w.opened(at(1))
+    w.learn(at(1))
+    assert w.state(at(1)) == .Some(.Open)
+    w.gave_up(5, at(1))
+    w.gave_up(9, at(1))
+    assert w.state(at(1)) == .Some(.Closed(9))
+}
+
+test "direct paths beat relays however slow" {
+    let relay = relay_addr("relay.example")?
+    let paths = [PathSample { addr: relay.clone(), rtt: 1_000 }, PathSample { addr: at(1), rtt: 900_000 }]
+    assert fastest_path(.None, paths) == .Some(at(1))
+    assert fastest_path(.Some(relay), paths) == .Some(at(1))
+}
+
+test "a path is kept until another is clearly faster" {
+    let near = [PathSample { addr: at(1), rtt: 20_000 }, PathSample { addr: at(2), rtt: 16_000 }]
+    assert fastest_path(.Some(at(1)), near) == .Some(at(1))
+    assert fastest_path(.None, near) == .Some(at(2))
+    let far = [PathSample { addr: at(1), rtt: 20_000 }, PathSample { addr: at(2), rtt: 15_000 }]
+    assert fastest_path(.Some(at(1)), far) == .Some(at(2))
+}
+
+test "the fastest connection speaks for a path that several use" {
+    let paths = [PathSample { addr: at(1), rtt: 90_000 }, PathSample { addr: at(2), rtt: 20_000 }, PathSample { addr: at(1), rtt: 18_000 }]
+    assert fastest_path(.Some(at(2)), paths) == .Some(at(2))
+    assert fastest_path(.Some(at(1)), paths) == .Some(at(1))
+}
+
+test "IPv6 wins near ties" {
+    let six = v6(1)?
+    let paths = [PathSample { addr: at(1), rtt: 10_000 }, PathSample { addr: six.clone(), rtt: 12_000 }]
+    assert fastest_path(.None, paths) == .Some(six)
+}
+
+test "a path that is gone is replaced, and nothing comes of nothing" {
+    let paths = [PathSample { addr: at(2), rtt: 50_000 }]
+    assert fastest_path(.Some(at(1)), paths) == .Some(at(2))
+    assert fastest_path(.Some(at(1)), []) == .None
+}

@@ -476,8 +476,10 @@ priv fn Connection.on_path_response(mut c: Connection, now: u64, id: u32, token:
     c.paths[i].reach.ask_tries = 0
     c.paths[i].reach.want_challenge = false
     c.paths[i].prove_by = .None
+    let moved = c.paths[i].before.is_some()
     c.paths[i].before = .None
     c.announce(i)
+    if moved { c.events.push(.PathMoved(id)) }
 }
 
 priv fn Connection.announce(mut c: Connection, i: u64) {

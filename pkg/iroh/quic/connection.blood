@@ -65,6 +65,8 @@ pub enum Event {
     /// Proof of our address, to present to this server next time.
     AddressToken(Vec<u8>)
     PathOpened(u32)
+    /// The peer now sends from another address on this path, and has proven it.
+    PathMoved(u32)
     PathAbandoned { path: u32, reason: AbandonReason }
     /// The path is gone for good; these are its final numbers.
     PathClosed { path: u32, stats: PathStats }
@@ -689,13 +691,17 @@ pub fn Connection.set_backup(mut c: Connection, id: u32, backup: bool) fails { P
     }
 }
 
-/// Changes how long a path may stay silent, and how often to break the silence.
-pub fn Connection.set_path_timing(mut c: Connection, now: u64, id: u32, idle_timeout: Option<u64>, keep_alive: Option<u64>)
-    fails { PathError }
-{
+/// Changes how long a path may stay silent before it is given up.
+pub fn Connection.set_path_idle_timeout(mut c: Connection, now: u64, id: u32, after: Option<u64>) fails { PathError } {
     let .Some(i) = c.path_index(id) else { fail .Unknown }
-    c.paths[i].idle_timeout = idle_timeout
-    c.paths[i].keep_alive = keep_alive
+    c.paths[i].idle_timeout = after
+    c.paths[i].active_at = now
+}
+
+/// Changes how much silence on a path to break with a sign of life.
+pub fn Connection.set_path_keep_alive(mut c: Connection, now: u64, id: u32, after: Option<u64>) fails { PathError } {
+    let .Some(i) = c.path_index(id) else { fail .Unknown }
+    c.paths[i].keep_alive = after
     c.paths[i].active_at = now
 }
 

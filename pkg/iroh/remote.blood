@@ -1,0 +1,113 @@
+namespace iroh
+
+// What we know about reaching one other endpoint.
+
+/// What is known about an address of another endpoint.
+@derive(Copy, Eq, Show)
+enum WayState {
+    /// Someone told us of it, and nobody has tried it yet.
+    Untried
+    Open
+    /// It worked until this time.
+    Closed(u64)
+    /// It was tried and never worked.
+    Unusable
+}
+
+/// Addresses besides relays that we remember before weeding out, and how many of those that worked
+/// once we then keep.
+priv const MAX_DIRECT_WAYS: u64 = 30
+priv const MAX_CLOSED_WAYS: u64 = 10
+
+/// The addresses of one endpoint, in the order we learned them.
+struct Ways { known: std.OrderedMap<iroh.base.TransportAddr, WayState> }
+
+fn Ways.new() -> Ways { Ways { known: std.OrderedMap.new() } }
+
+fn Ways.is_empty(w: Ways) -> bool { w.known.is_empty() }
+
+fn Ways.addrs(w: Ways) -> Vec<iroh.base.TransportAddr> { w.known.keys() }
+
+fn Ways.state(w: Ways, addr: iroh.base.TransportAddr) -> Option<WayState> { w.known.get_cloned(addr) }
+
+/// Records an address without disturbing what is known about it.
+fn Ways.learn(mut w: Ways, addr: iroh.base.TransportAddr) {
+    if w.known.contains(addr) { return }
+    w.known.insert(addr.clone(), .Untried)
+    w.weed()
+}
+
+fn Ways.opened(mut w: Ways, addr: iroh.base.TransportAddr) {
+    w.known.insert(addr.clone(), .Open)
+    w.weed()
+}
+
+/// Notes that no connection uses the address any more, or that an attempt to do so failed.
+fn Ways.gave_up(mut w: Ways, now: u64, addr: iroh.base.TransportAddr) {
+    let next: WayState = match w.state(addr) {
+        .Some(.Open) | .Some(.Closed(_)) => .Closed(now)
+        _ => .Unusable
+    }
+    w.known.insert(addr.clone(), next)
+    w.weed()
+}
+
+/// Forgets the least promising addresses once there are too many. Relays always stay.
+fn Ways.weed(mut w: Ways) {
+    let failed: Vec<iroh.base.TransportAddr> = []
+    let closed: Vec<(u64, iroh.base.TransportAddr)> = []
+    let direct: u64 = 0
+    w.known.for_each { addr, state =>
+        if !addr.is_relay() {
+            direct += 1
+            match state {
+                .Unusable => failed.push(addr.clone())
+                .Closed(at) => closed.push((at, addr.clone()))
+                .Open | .Untried => {}
+            }
+        }
+    }
+    if direct < MAX_DIRECT_WAYS { return }
+    // If nothing ever worked, a bad address still beats none.
+    let spare = if failed.len() == w.known.len() { failed.len() - MAX_DIRECT_WAYS } else { failed.len() }
+    for i in 0..spare { let _ = w.known.remove(failed[i]) }
+    std.sort.sort_by_key(mut closed) { c => c.0 }
+    for i in 0..closed.len() - std.num.min(closed.len(), MAX_CLOSED_WAYS) { let _ = w.known.remove(closed[i].1) }
+}
+
+/// An open path of some connection to an endpoint, as a path selector sees it.
+pub struct PathSample {
+    pub addr: iroh.base.TransportAddr
+    /// Smoothed round-trip time in microseconds.
+    pub rtt: u64
+}
+
+/// How much faster IPv6 is taken to be than measured: it seldom has a NAT in the way.
+priv const V6_HEAD_START: u64 = 3_000
+/// How much faster another path must be to be worth switching to.
+priv const WORTH_SWITCHING: u64 = 5_000
+
+/// The path to use for an endpoint, given the one in use and all that are open: a direct one if there
+/// is any, else a relay, and among equals the fastest, without flapping between near ties.
+pub fn fastest_path(current: Option<iroh.base.TransportAddr>, paths: [PathSample]) -> Option<iroh.base.TransportAddr> {
+    let best: Option<PathSample> = .None
+    let best_score: (bool, u64) = (true, std.u64.MAX)
+    let current_score: Option<(bool, u64)> = .None
+    for p in paths {
+        let score = path_score(p)
+        if best.is_none() || score < best_score {
+            best = .Some(p.clone())
+            best_score = score
+        }
+        if current == .Some(p.addr.clone()) && (current_score is .None || current_score > .Some(score)) { current_score = .Some(score) }
+    }
+    let .Some(b) = move best else { return .None }
+    if current_score is .Some(c) { if c.0 == best_score.0 && best_score.1 + WORTH_SWITCHING > c.1 { return current.clone() } }
+    .Some(b.addr.clone())
+}
+
+/// Lower is better: first whether it is a relay, then the time, shifted so that it stays positive.
+priv fn path_score(p: PathSample) -> (bool, u64) {
+    let is_v6 = if p.addr is .Ip(ip) { ip.is_v6() } else { false }
+    (p.addr.is_relay(), if is_v6 { p.rtt } else { p.rtt + V6_HEAD_START })
+}

@@ -1,0 +1,65 @@
+namespace iroh
+
+/// Where a datagram goes to or came from.
+@derive(Eq, Ord, Hash)
+enum Place {
+    Ip(iroh.base.IpPort)
+    /// An endpoint, by way of a relay.
+    Relay { url: iroh.base.RelayUrl, id: iroh.base.EndpointId }
+    Custom(iroh.base.CustomAddr)
+    /// Wherever an endpoint can be reached. A connection starts out this way, before anyone knows
+    /// which of its addresses work.
+    Anywhere(iroh.base.EndpointId)
+}
+
+/// The place that `addr` stands for when it is an address of `id`.
+fn place_of(addr: iroh.base.TransportAddr, id: iroh.base.EndpointId) -> Place {
+    match addr {
+        .Ip(ip) => .Ip(ip)
+        .Relay(url) => .Relay { url: url.clone(), id }
+        .Custom(c) => .Custom(c.clone())
+    }
+}
+
+fn Place.addr(p: Place) -> Option<iroh.base.TransportAddr> {
+    match p {
+        .Ip(ip) => .Some(.Ip(ip))
+        .Relay { url, id } => .Some(.Relay(url.clone()))
+        .Custom(c) => .Some(.Custom(c.clone()))
+        .Anywhere(_) => .None
+    }
+}
+
+/// The numbers by which QUIC knows the places that are not IP addresses.
+struct Places {
+    numbers: Map<Place, u64>
+    places: Map<u64, Place>
+    next: u64
+}
+
+fn Places.new() -> Places { Places { numbers: Map.new(), places: Map.new(), next: 0 } }
+
+fn Places.route(mut p: Places, place: Place) -> iroh.quic.Route {
+    if place is .Ip(ip) { return .Ip(ip) }
+    if p.numbers.lookup(place) is .Some(n) { return .Handle(n) }
+    let n = p.next
+    p.next += 1
+    p.numbers.insert(place.clone(), n)
+    p.places.insert(n, place.clone())
+    .Handle(n)
+}
+
+fn Places.place(p: Places, route: iroh.quic.Route) -> Option<Place> {
+    match route {
+        .Ip(ip) => .Some(.Ip(ip))
+        .Handle(n) => p.places.lookup(n)
+    }
+}
+
+/// Forgets every place whose number is not in `used`.
+fn Places.sweep(mut p: Places, used: Set<u64>) {
+    for n in p.places.keys_view().to_vec() {
+        if used.contains(n) { continue }
+        if p.places.remove(n) is .Some(place) { let _ = p.numbers.remove(place) }
+    }
+}
