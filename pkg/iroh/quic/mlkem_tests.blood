@@ -1,0 +1,43 @@
+namespace iroh.quic
+
+// The expected digests come from the `ml-kem` crate, fed the same seeds.
+
+priv fn test_seed(round: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = ((i * 7 + round) & 0xff).to_u8() }
+    out
+}
+
+test "the post-quantum key agreement matches another implementation, forged messages included" {
+    let all = std.crypto.Sha3_256.new()
+    let forged = std.crypto.Sha3_256.new()
+    for round in 0..50 {
+        let random: [u8; 32] = [0; 32]
+        for i in 0..32 { random[i] = (((i * 13) & 0xff) ^ round).to_u8() }
+        let key = KemKey.from_seed(test_seed(round))
+        let .Some(there) = kem_encapsulate(key.public(), random) else {
+            assert false
+            return
+        }
+        assert key.decapsulate(there.sealed) == .Some(there.secret.clone())
+        all.update(key.public())
+        all.update(there.sealed)
+        all.update(there.secret)
+        there.sealed[round * 20] = there.sealed[round * 20] ^ 1
+        forged.update(key.decapsulate(there.sealed) ?? [])
+    }
+    assert std.enc.hex_str(all.finish()) == "013dff9eb20d6fd6b303fdc97f8589a6704edaac0cce6e31151ba1a8e66c9bea"
+    assert std.enc.hex_str(forged.finish()) == "749f81f8f18da0ddc3e122e9d748767f362fc54b1670c7d5b0d5b37ca517999a"
+}
+
+test "what is no public key and no sealed secret is refused" {
+    let key = KemKey.from_seed(test_seed(1))
+    let random: [u8; 32] = [7; 32]
+    let public = key.public().to_vec()
+    assert kem_encapsulate(public[1..public.len()], random).is_none()
+    // 0xfff is beyond the field.
+    public[0] = 0xff
+    public[1] = 0xff
+    assert kem_encapsulate(public, random).is_none()
+    assert key.decapsulate(public).is_none()
+}

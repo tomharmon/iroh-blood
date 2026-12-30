@@ -1,0 +1,348 @@
+namespace iroh.quic
+
+// ML-KEM-768 (FIPS 203): agreeing on a secret in a way that a quantum computer is not known to break.
+// `std.crypto` has the hashes it is built on, but not the scheme.
+//
+// Nothing here branches on a secret, indexes by one or divides one. The matrix comes from a public
+// seed, so drawing it may take as long as it likes.
+
+const KEM_PUBLIC_LEN: u64 = 1184
+const KEM_SEALED_LEN: u64 = 1088
+
+priv const Q: u32 = 3329
+priv const DEGREE: u64 = 256
+/// How many polynomials make a vector.
+priv const RANK: u64 = 3
+/// The bits kept of each coefficient in a sealed secret: of its vector, and of its last polynomial.
+priv const VECTOR_BITS: u64 = 10
+priv const LAST_BITS: u64 = 4
+priv const VECTOR_LEN: u64 = 960
+
+/// Powers of 17, a 256th root of unity, in the order the transform uses them up.
+priv const ZETAS: [u32; 128] = zetas()
+/// What each pair of transformed coefficients is multiplied modulo.
+priv const GAMMAS: [u32; 128] = gammas()
+
+priv fn power_of_17(n: u64) -> u32 {
+    let out: u32 = 1
+    for _ in 0..n { out = out * 17 % Q }
+    out
+}
+
+priv fn reversed7(i: u64) -> u64 {
+    let out: u64 = 0
+    for bit in 0..7 { out = out | (((i >> bit) & 1) << (6 - bit)) }
+    out
+}
+
+priv fn zetas() -> [u32; 128] {
+    let out: [u32; 128] = [0; 128]
+    for i in 0..128 { out[i] = power_of_17(reversed7(i)) }
+    out
+}
+
+priv fn gammas() -> [u32; 128] {
+    let out: [u32; 128] = [0; 128]
+    for i in 0..128 { out[i] = power_of_17(2 * reversed7(i) + 1) }
+    out
+}
+
+/// n / Q, exactly, for any n below 2^28. A division instruction may take longer for some numbers than
+/// for others.
+@inline
+priv fn over_q(n: u32) -> u32 { ((n.to_u64() * 330_282_857) >> 40).to_u32() }
+
+@inline
+priv fn mod_q(n: u32) -> u32 { n - over_q(n) * Q }
+
+/// A polynomial with coefficients below Q.
+priv struct Poly {
+    c: [u32; 256]
+}
+
+priv fn Poly.zero() -> Poly { Poly { c: [0; 256] } }
+
+priv fn Poly.add(mut p: Poly, other: Poly) {
+    for i in 0..DEGREE { p.c[i] = mod_q(p.c[i] + other.c[i]) }
+}
+
+/// p - other.
+priv fn Poly.minus(p: Poly, other: Poly) -> Poly {
+    let out = Poly.zero()
+    for i in 0..DEGREE { out.c[i] = mod_q(p.c[i] + Q - other.c[i]) }
+    out
+}
+
+/// Into the form where multiplying takes linear time.
+priv fn Poly.transform(mut p: Poly) {
+    let next: u64 = 1
+    let half: u64 = 128
+    while half >= 2 {
+        for block in 0..(DEGREE / (2 * half)) {
+            let zeta = ZETAS[next]
+            next += 1
+            let start = block * 2 * half
+            for i in start..(start + half) {
+                let t = mod_q(zeta * p.c[i + half])
+                p.c[i + half] = mod_q(p.c[i] + Q - t)
+                p.c[i] = mod_q(p.c[i] + t)
+            }
+        }
+        half = half / 2
+    }
+}
+
+/// Back from `transform`.
+priv fn Poly.restore(mut p: Poly) {
+    let next: u64 = 128
+    let half: u64 = 2
+    while half <= 128 {
+        for block in 0..(DEGREE / (2 * half)) {
+            next -= 1
+            let zeta = ZETAS[next]
+            let start = block * 2 * half
+            for i in start..(start + half) {
+                let t = p.c[i]
+                p.c[i] = mod_q(t + p.c[i + half])
+                p.c[i + half] = mod_q(zeta * (p.c[i + half] + Q - t))
+            }
+        }
+        half = half * 2
+    }
+    // 1/128, for the seven halvings the rounds above left out.
+    for i in 0..DEGREE { p.c[i] = mod_q(p.c[i] * 3303) }
+}
+
+/// Adds a * b, all in transformed form.
+priv fn Poly.add_product(mut p: Poly, a: Poly, b: Poly) {
+    for pair in 0..(DEGREE / 2) {
+        let i = pair * 2
+        let (a0, a1, b0, b1) = (a.c[i], a.c[i + 1], b.c[i], b.c[i + 1])
+        p.c[i] = mod_q(p.c[i] + a0 * b0 + mod_q(a1 * b1) * GAMMAS[pair])
+        p.c[i + 1] = mod_q(p.c[i + 1] + a0 * b1 + a1 * b0)
+    }
+}
+
+priv fn inner_product(a: Vec<Poly>, b: Vec<Poly>) -> Poly {
+    let out = Poly.zero()
+    for i in 0..RANK { out.add_product(a[i], b[i]) }
+    out
+}
+
+/// Evenly spread coefficients, in transformed form, from a public seed.
+priv fn sample_uniform(seed: [u8], column: u64, row: u64) -> Poly {
+    let xof = std.crypto.Shake128.new()
+    xof.update(seed)
+    xof.update([column.to_u8(), row.to_u8()])
+    let out = Poly.zero()
+    let have: u64 = 0
+    let block: [u8; 168] = [0; 168]
+    while have < DEGREE {
+        xof.squeeze(mut block)
+        for i in 0..56 {
+            let (b0, b1, b2) = (block[i * 3].to_u32(), block[i * 3 + 1].to_u32(), block[i * 3 + 2].to_u32())
+            for d in [b0 | ((b1 & 15) << 8), (b1 >> 4) | (b2 << 4)] {
+                if d < Q && have < DEGREE {
+                    out.c[have] = d
+                    have += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The matrix both sides work with, by rows, or by columns if `flipped`.
+priv fn matrix(seed: [u8], flipped: bool) -> Vec<Vec<Poly>> {
+    let out: Vec<Vec<Poly>> = []
+    for i in 0..RANK {
+        let line: Vec<Poly> = []
+        for j in 0..RANK { line.push(if flipped { sample_uniform(seed, i, j) } else { sample_uniform(seed, j, i) }) }
+        out.push(move line)
+    }
+    out
+}
+
+/// Small coefficients, between -2 and 2, from a secret seed.
+priv fn sample_small(seed: [u8], nonce: u64) -> Poly {
+    let input: Vec<u8> = seed.to_vec()
+    input.push(nonce.to_u8())
+    let bytes: [u8; 128] = [0; 128]
+    std.crypto.shake256_into(input, mut bytes)
+    let out = Poly.zero()
+    for i in 0..DEGREE {
+        let bits = (bytes[i / 2] >> ((i % 2) * 4).to_u8()).to_u32()
+        let plus = (bits & 1) + ((bits >> 1) & 1)
+        let minus = ((bits >> 2) & 1) + ((bits >> 3) & 1)
+        out.c[i] = mod_q(Q + plus - minus)
+    }
+    out
+}
+
+/// Keeps the upper `bits` of a coefficient, rounded.
+@inline
+priv fn squeeze_coefficient(x: u32, bits: u64) -> u32 {
+    over_q((x << bits.to_u32()) + Q / 2) & ((1 << bits.to_u32()) - 1)
+}
+
+@inline
+priv fn stretch_coefficient(x: u32, bits: u64) -> u32 {
+    (x * Q + (1 << (bits.to_u32() - 1))) >> bits.to_u32()
+}
+
+/// Writes coefficients of `bits` each, without gaps.
+priv fn pack(mut out: Vec<u8>, p: Poly, bits: u64) {
+    let held: u32 = 0
+    let count: u64 = 0
+    for i in 0..DEGREE {
+        held = held | (p.c[i] << count.to_u32())
+        count += bits
+        while count >= 8 {
+            out.push((held & 0xff).to_u8())
+            held = held >> 8
+            count -= 8
+        }
+    }
+}
+
+/// The polynomial that `pack` wrote as the `index`th.
+priv fn unpack(bytes: [u8], index: u64, bits: u64) -> Poly {
+    let out = Poly.zero()
+    let at = index * bits * DEGREE / 8
+    let held: u32 = 0
+    let count: u64 = 0
+    for i in 0..DEGREE {
+        while count < bits {
+            held = held | (bytes[at].to_u32() << count.to_u32())
+            at += 1
+            count += 8
+        }
+        out.c[i] = held & ((1 << bits.to_u32()) - 1)
+        held = held >> bits.to_u32()
+        count -= bits
+    }
+    out
+}
+
+/// SHA3-512 of two inputs, as its two halves.
+priv fn two_keys(a: [u8], b: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let h = std.crypto.Sha3_512.new()
+    h.update(a)
+    h.update(b)
+    let digest = h.finish()
+    (digest[0..32].to_vec(), digest[32..64].to_vec())
+}
+
+/// The half of a key pair that stays home.
+pub struct KemKey {
+    priv secret: Vec<Poly>
+    priv public: Vec<u8>
+    /// Makes up the answer to a forged message.
+    priv decoy: Vec<u8>
+}
+
+/// A key pair from 64 random bytes.
+pub fn KemKey.from_seed(seed: [u8; 64]) -> KemKey {
+    let (spread, noise) = two_keys(seed[0..32], [RANK.to_u8()])
+    let rows = matrix(spread, false)
+    let secret: Vec<Poly> = []
+    for i in 0..RANK {
+        let s = sample_small(noise, i)
+        s.transform()
+        secret.push(move s)
+    }
+    let public: Vec<u8> = Vec.with_capacity(KEM_PUBLIC_LEN)
+    for i in 0..RANK {
+        let t = sample_small(noise, RANK + i)
+        t.transform()
+        t.add(inner_product(rows[i], secret))
+        pack(mut public, t, 12)
+    }
+    for b in spread { public.push(b) }
+    KemKey { secret: move secret, public: move public, decoy: seed[32..64].to_vec() }
+}
+
+/// What to give to the peer.
+pub fn KemKey.public(k: KemKey) -> [u8] from { k } { k.public.view_of() }
+
+/// Encrypts 32 bytes to a public key. The same `noise` always gives the same result, by which the
+/// owner of the key can tell an honest message.
+priv fn encrypt(public: [u8], message: [u8], noise: [u8]) -> Vec<u8> {
+    let columns = matrix(public[KEM_PUBLIC_LEN - 32..KEM_PUBLIC_LEN], true)
+    let y: Vec<Poly> = []
+    let t: Vec<Poly> = []
+    for i in 0..RANK {
+        let p = sample_small(noise, i)
+        p.transform()
+        y.push(move p)
+        t.push(unpack(public, i, 12))
+    }
+    let out: Vec<u8> = Vec.with_capacity(KEM_SEALED_LEN)
+    for i in 0..RANK {
+        let u = inner_product(columns[i], y)
+        u.restore()
+        u.add(sample_small(noise, RANK + i))
+        for n in 0..DEGREE { u.c[n] = squeeze_coefficient(u.c[n], VECTOR_BITS) }
+        pack(mut out, u, VECTOR_BITS)
+    }
+    let v = inner_product(t, y)
+    v.restore()
+    v.add(sample_small(noise, 2 * RANK))
+    for n in 0..DEGREE {
+        // A one is as far from a zero as it can be: half of Q.
+        let bit = (message[n / 8] >> (n % 8).to_u8()).to_u32() & 1
+        v.c[n] = squeeze_coefficient(mod_q(v.c[n] + bit * (Q / 2 + 1)), LAST_BITS)
+    }
+    pack(mut out, v, LAST_BITS)
+    out
+}
+
+/// A fresh secret, and the message that lets the owner of a public key work it out.
+pub struct Encapsulated {
+    pub secret: Vec<u8>
+    pub sealed: Vec<u8>
+}
+
+/// Agrees on a secret with the owner of `public`, or `.None` if that is no public key.
+pub fn kem_encapsulate(public: [u8], random: [u8; 32]) -> Option<Encapsulated> {
+    if public.len() != KEM_PUBLIC_LEN { return .None }
+    for i in 0..RANK {
+        for x in unpack(public, i, 12).c { if x >= Q { return .None } }
+    }
+    let (secret, noise) = two_keys(random, std.crypto.sha3_256(public))
+    .Some(Encapsulated { sealed: encrypt(public, random, noise), secret: move secret })
+}
+
+/// The secret inside `sealed`, or `.None` if it has the wrong length. For a forged message this is a
+/// secret nobody else knows, so that the handshake fails without saying why.
+pub fn KemKey.decapsulate(k: KemKey, sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() != KEM_SEALED_LEN { return .None }
+    let u: Vec<Poly> = []
+    for i in 0..RANK {
+        let p = unpack(sealed, i, VECTOR_BITS)
+        for n in 0..DEGREE { p.c[n] = stretch_coefficient(p.c[n], VECTOR_BITS) }
+        p.transform()
+        u.push(move p)
+    }
+    let v = unpack(sealed[VECTOR_LEN..KEM_SEALED_LEN], 0, LAST_BITS)
+    for n in 0..DEGREE { v.c[n] = stretch_coefficient(v.c[n], LAST_BITS) }
+    let mask = inner_product(k.secret, u)
+    mask.restore()
+    let noisy = v.minus(mask)
+    let message: [u8; 32] = [0; 32]
+    for n in 0..DEGREE {
+        message[n / 8] = message[n / 8] | (squeeze_coefficient(noisy.c[n], 1).to_u8() << (n % 8).to_u8())
+    }
+
+    let (secret, noise) = two_keys(message, std.crypto.sha3_256(k.public))
+    let decoy: [u8; 32] = [0; 32]
+    let h = std.crypto.Shake256.new()
+    h.update(k.decoy)
+    h.update(sealed)
+    h.finish_into(mut decoy)
+    let differs: u8 = 0
+    let honest = encrypt(k.public, message, noise)
+    for i in 0..KEM_SEALED_LEN { differs = differs | (honest[i] ^ sealed[i]) }
+    std.crypto.ct_copy_if(std.crypto.ct_is_zero_u64(differs.to_u64()).to_u8(), mut decoy, secret)
+    .Some(decoy.to_vec())
+}
