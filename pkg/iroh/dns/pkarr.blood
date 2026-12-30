@@ -1,0 +1,116 @@
+namespace iroh.dns
+
+// Signed packets: a DNS message under its author's own key, so that anyone may pass it on and
+// nobody can alter it. Format: 32 bytes of key, 64 of signature, 8 of timestamp, then the message.
+
+priv const HEADER: u64 = 104
+priv const MAX_DNS_BYTES: u64 = 1000
+
+/// The largest a signed packet can be.
+pub const MAX_PACKET_BYTES: u64 = 1104
+
+@derive(Copy, Eq, Show)
+pub enum PacketError {
+    TooShort
+    TooLarge(u64)
+    BadKey
+    BadSignature
+    BadDns
+}
+
+/// A DNS message signed by an endpoint. Always well-formed; also authentic, unless it was read
+/// with `from_bytes_unchecked`.
+@derive(Eq)
+pub struct SignedPacket {
+    priv bytes: Vec<u8>
+    priv author: iroh.base.EndpointId
+}
+
+/// What the author signs: the message as BEP 44 frames a mutable value of the BitTorrent DHT.
+priv fn signable(timestamp: u64, message: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("3:seqi${timestamp}e1:v${message.len()}:")
+    out.push_bytes(message)
+    out
+}
+
+/// Signs the TXT records `values` of `name`, a name within the author's own zone. The timestamp, in
+/// microseconds since 1970, decides which of two packets is newer.
+pub fn SignedPacket.sign(key: iroh.base.SecretKey, timestamp: u64, name: str, values: Vec<str>, ttl: u32) -> SignedPacket fails { PacketError } {
+    let full = in_zone(name, key.public())
+    let answers = values.map { v => Record { name: full.clone(), ttl, data: .Txt(std.bytes.of_str(v)) } }
+    let message = encode_response(0, 0, .None, answers) catch { BadMessage {} => fail .BadDns }
+    if message.len() > MAX_DNS_BYTES { fail .TooLarge(HEADER + message.len()) }
+    let out = std.bytes.Bytes.with_capacity(HEADER + message.len())
+    out.push_bytes(key.public().to_bytes())
+    out.push_bytes(key.sign(signable(timestamp, message)).raw)
+    out.push_u64_be(timestamp)
+    out.push_bytes(message)
+    SignedPacket { bytes: out.into_vec(), author: key.public() }
+}
+
+/// Reads a packet and checks its signature.
+pub fn SignedPacket.from_bytes(bytes: [u8]) -> SignedPacket fails { PacketError } {
+    let p = SignedPacket.from_bytes_unchecked(bytes)?
+    if !p.author.verify(signable(p.timestamp(), p.message()), p.signature()?) { fail .BadSignature }
+    p
+}
+
+/// Reads a packet that is known to be authentic, such as one that we stored ourselves.
+pub fn SignedPacket.from_bytes_unchecked(bytes: [u8]) -> SignedPacket fails { PacketError } {
+    if bytes.len() < HEADER { fail .TooShort }
+    if bytes.len() > MAX_PACKET_BYTES { fail .TooLarge(bytes.len()) }
+    let author = iroh.base.EndpointId.from_bytes(bytes[0..32]) catch { _ => fail .BadKey }
+    let _ = decode(bytes[HEADER..bytes.len()]) catch { BadMessage {} => fail .BadDns }
+    SignedPacket { bytes: bytes.to_vec(), author }
+}
+
+/// Reads what a pkarr relay stores under `author`: the packet without its key.
+pub fn SignedPacket.from_relay_payload(author: iroh.base.EndpointId, payload: [u8]) -> SignedPacket fails { PacketError } {
+    let whole = author.to_bytes().to_vec()
+    whole.push_bytes(payload)
+    SignedPacket.from_bytes(whole)?
+}
+
+pub fn SignedPacket.as_bytes(p: SignedPacket) -> [u8] from { p } { p.bytes.view_of() }
+
+pub fn SignedPacket.to_relay_payload(p: SignedPacket) -> Vec<u8> { p.bytes[32..p.bytes.len()].to_vec() }
+
+pub fn SignedPacket.author(p: SignedPacket) -> iroh.base.EndpointId { p.author }
+
+priv fn SignedPacket.signature(p: SignedPacket) -> iroh.base.Signature fails { PacketError } {
+    iroh.base.Signature.from_bytes(p.bytes[32..96]) catch { _ => fail .BadSignature }
+}
+
+/// When the packet was signed, in microseconds since 1970.
+pub fn SignedPacket.timestamp(p: SignedPacket) -> u64 { std.bytes.load_u64_be(p.bytes, 96) }
+
+/// The DNS message inside.
+pub fn SignedPacket.message(p: SignedPacket) -> [u8] from { p } { p.bytes.view_range(HEADER, p.bytes.len()) }
+
+/// The TXT records of `name`, a name within the author's zone. Records that are not text are left out.
+pub fn SignedPacket.txt(p: SignedPacket, name: str) -> Vec<str> {
+    let full = in_zone(name, p.author)
+    let out: Vec<str> = []
+    let message = decode(p.message()) catch { BadMessage {} => return out }
+    for r in message.answers {
+        if r.name == full {
+            if r.data is .Txt(raw) { if (try std.text.from_utf8_slice(raw)) is .Ok(text) { out.push(text) } }
+        }
+    }
+    out
+}
+
+/// Whether this packet replaces `other`. Of two signed at the same instant the greater one wins,
+/// so that everyone settles on the same.
+pub fn SignedPacket.supersedes(p: SignedPacket, other: SignedPacket) -> bool {
+    if p.timestamp() != other.timestamp() { return p.timestamp() > other.timestamp() }
+    std.Ord.cmp(p.message().to_vec(), other.message().to_vec()) == .Greater
+}
+
+/// `name` made absolute in the zone of `author`: "@" is the zone itself.
+priv fn in_zone(name: str, author: iroh.base.EndpointId) -> str {
+    let zone = author.to_z32()
+    let bare = canonical(name)
+    if bare.is_empty() || bare == "@" { return zone }
+    if bare == zone || bare.ends_with(".$zone") { bare } else { "$bare.$zone" }
+}

@@ -1,0 +1,151 @@
+namespace iroh.dns
+
+// What an endpoint publishes about itself, and how that is written as TXT records.
+
+/// The name, within an endpoint's zone, of the records that say where it can be reached.
+pub const RECORD_NAME: str = "_iroh"
+
+/// Text of the application's own that travels with an endpoint's addresses, 245 bytes at most.
+@derive(Eq, Ord, Hash)
+pub struct UserData { priv text: str }
+
+@derive(Copy, Eq, Show)
+pub struct UserDataTooLong {}
+
+/// What remains of a 255-byte DNS string after "user-data=".
+pub const MAX_USER_DATA: u64 = 245
+
+pub fn UserData.new(text: str) -> UserData fails { UserDataTooLong } {
+    if text.len() > MAX_USER_DATA { fail UserDataTooLong {} }
+    UserData { text: text.clone() }
+}
+
+pub fn UserData.text(u: UserData) -> view str { u.text }
+
+impl Show for UserData {
+    fn show(u: UserData, mut out: str) { out.push(u.text) }
+}
+
+/// Where an endpoint can be reached, most important first, and what else it wants known.
+@derive(Eq)
+pub struct EndpointInfo {
+    pub id: iroh.base.EndpointId
+    priv addrs: Vec<iroh.base.TransportAddr>
+    pub user_data: Option<UserData>
+}
+
+pub fn EndpointInfo.new(id: iroh.base.EndpointId) -> EndpointInfo { EndpointInfo { id, addrs: [], user_data: .None } }
+
+pub fn EndpointInfo.from_addr(a: iroh.base.EndpointAddr) -> EndpointInfo {
+    let info = EndpointInfo.new(a.id)
+    for addr in a.addrs.to_vec_cloned() { info.add(addr) }
+    info
+}
+
+/// Adds an address unless it is there already.
+pub fn EndpointInfo.add(mut i: EndpointInfo, addr: iroh.base.TransportAddr) {
+    if !i.addrs.contains(addr) { i.addrs.push(addr.clone()) }
+}
+
+pub fn EndpointInfo.addrs(i: EndpointInfo) -> [iroh.base.TransportAddr] from { i } { i.addrs.view_of() }
+
+pub fn EndpointInfo.has_addrs(i: EndpointInfo) -> bool { !i.addrs.is_empty() }
+
+pub fn EndpointInfo.to_addr(i: EndpointInfo) -> iroh.base.EndpointAddr {
+    let out = iroh.base.EndpointAddr.new(i.id)
+    for a in i.addrs { out = out.with(a.clone()) }
+    out
+}
+
+/// Which addresses to publish.
+@derive(Copy)
+pub enum AddrFilter {
+    All
+    RelayOnly
+    /// Everything but relays.
+    DirectOnly
+    /// Any choice, and any order; what comes first survives longest where space is short.
+    Custom(fn(Vec<iroh.base.TransportAddr>) -> Vec<iroh.base.TransportAddr>)
+}
+
+pub fn AddrFilter.apply(f: AddrFilter, info: EndpointInfo) -> EndpointInfo {
+    let addrs = match f {
+        .All => info.addrs.clone()
+        .RelayOnly => info.addrs.filter { a => a.is_relay() }
+        .DirectOnly => info.addrs.filter { a => !a.is_relay() }
+        .Custom(choose) => choose(info.addrs).clone()
+    }
+    let out = EndpointInfo { id: info.id, addrs: [], user_data: info.user_data.clone() }
+    for a in addrs { out.add(a) }
+    out
+}
+
+/// Records that do not describe an endpoint.
+@derive(Eq, Show)
+pub enum InfoError {
+    /// Not of the form `key=value`.
+    NotAnAttribute(str)
+    UnknownKey(str)
+    /// Not a name of the form `_iroh.<endpoint>.<origin>`.
+    WrongName(str)
+}
+
+/// The TXT records that say all this, one `key=value` each.
+pub fn EndpointInfo.to_txt(i: EndpointInfo) -> Vec<str> {
+    let relays: Vec<str> = []
+    let direct: Vec<str> = []
+    for a in i.addrs {
+        match a {
+            .Relay(url) => relays.push("relay=$url")
+            .Ip(ip) => direct.push("addr=$ip")
+            .Custom(custom) => direct.push("addr=$custom")
+        }
+    }
+    relays.append_move(move direct)
+    if i.user_data is .Some(u) { relays.push("user-data=${u.text}") }
+    relays
+}
+
+/// Reads the TXT records of endpoint `id`. Addresses of a kind we do not know are left out.
+pub fn EndpointInfo.from_txt(id: iroh.base.EndpointId, records: Vec<str>) -> EndpointInfo fails { InfoError } {
+    let info = EndpointInfo.new(id)
+    let direct: Vec<iroh.base.TransportAddr> = []
+    for r in records {
+        let at = r.find("=") catch { NotFound => fail .NotAnAttribute(r.clone()) }
+        let value = r[at + 1..r.len()].clone()
+        match r[0..at].clone() {
+            "relay" => if (try iroh.base.RelayUrl.parse(value)) is .Ok(url) { info.add(.Relay(url)) }
+            "addr" => if parse_direct(value) is .Some(a) { direct.push(a) }
+            "user-data" => if info.user_data.is_none() { info.user_data = (try UserData.new(value)).ok() }
+            other => fail .UnknownKey(other.clone())
+        }
+    }
+    for a in direct { info.add(a) }
+    info
+}
+
+priv fn parse_direct(text: str) -> Option<iroh.base.TransportAddr> {
+    if (try iroh.base.IpPort.parse(text)) is .Ok(ip) { return .Some(.Ip(ip)) }
+    if (try iroh.base.CustomAddr.parse(text)) is .Ok(custom) { return .Some(.Custom(custom)) }
+    .None
+}
+
+/// The DNS name under `origin` at which endpoint `id` is found.
+pub fn record_name(id: iroh.base.EndpointId, origin: str) -> str { "$RECORD_NAME.${id.to_z32()}.$origin" }
+
+/// The endpoint that a name of the form `_iroh.<endpoint>.<origin>` is about.
+pub fn id_of_name(name: str) -> iroh.base.EndpointId fails { InfoError } {
+    let labels = name.split(".")
+    if labels.len() < 2 || labels[0] != RECORD_NAME { fail .WrongName(name.clone()) }
+    iroh.base.EndpointId.from_z32(labels[1]) catch { _ => fail .WrongName(name.clone()) }
+}
+
+/// Signs the information for publishing.
+pub fn EndpointInfo.sign(i: EndpointInfo, key: iroh.base.SecretKey, timestamp: u64, ttl: u32) -> SignedPacket fails { PacketError } {
+    SignedPacket.sign(key, timestamp, RECORD_NAME, i.to_txt(), ttl)?
+}
+
+/// Reads what an endpoint published about itself.
+pub fn EndpointInfo.from_packet(p: SignedPacket) -> EndpointInfo fails { InfoError } {
+    EndpointInfo.from_txt(p.author(), p.txt(RECORD_NAME))?
+}

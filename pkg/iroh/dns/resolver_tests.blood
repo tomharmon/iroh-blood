@@ -1,0 +1,111 @@
+namespace iroh.dns
+
+/// Answers questions on `udp` until asked for "stop", and says how many there were. Long answers
+/// are cut short, and `tcp` serves them in full, once.
+priv fn serve(udp: iroh.net.UdpPair, tcp: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let asked: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    let until = iroh.net.after_ms(10_000)
+    loop {
+        buffer.clear()
+        let .Some(from) = udp.receive(mut buffer) else {
+            if (try udp.wait(until)).is_err() { return asked }
+            continue
+        }
+        let .Ok(q) = try decode(buffer) else { continue }
+        let .Some((name, kind)) = q.question.clone() else { continue }
+        if name == "stop" { return asked }
+        asked += 1
+        // Too long for a datagram.
+        let short = if name == "long.test" { [] } else { zone(name) }
+        let reply = encode_response(q.id, if name == "gone.test" { 3 } else { 0 }, .Some((name.clone(), kind)), short) catch { BadMessage {} => continue }
+        if name == "long.test" { reply[2] |= 2 }
+        let _ = udp.send(from, reply)
+        if name == "long.test" { let _: Option<()> = try serve_stream(tcp) }
+    }
+}
+
+priv fn serve_stream(tcp: std.os.Fd) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError, std.sys.IoError, BadMessage } {
+    let fd = std.sys.Net.accept(tcp)?
+    let s = iroh.net.Stream.plain(move fd)?
+    let got = std.bytes.Bytes.new()
+    while got.len() < 2 || got.len() < 2 + std.bytes.load_u16_be(got, 0).to_u64() { s = s.receive_some(mut got, iroh.net.after_ms(5000))? }
+    let answer = try {
+        let q = decode(got.view_of()[2..got.len()])?
+        encode_response(q.id, 0, q.question, zone("long.test"))?
+    }
+    match answer {
+        .Ok(body) => {
+            let framed = std.bytes.Bytes.new()
+            framed.push_u16_be(body.len().to_u16())
+            framed.push_bytes(body)
+            s = s.send_all(framed, iroh.net.after_ms(5000))?
+            s.close()
+        }
+        .Err(e) => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+priv fn zone(name: str) -> Vec<Record> {
+    match name {
+        "alias.test" => [
+            Record { name: "alias.test", ttl: 60, data: .Cname("host.test") }
+            Record { name: "host.test", ttl: 60, data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+        ]
+        "fleeting.test" => [Record { name: "fleeting.test", ttl: 0, data: .A(std.sys.Ipv4Addr.LOCALHOST) }]
+        "long.test" => Vec.filled(4, Record { name: "long.test", ttl: 60, data: .Txt(Vec.filled(500, 0x78u8)) })
+        _ => []
+    }
+}
+
+test "the resolver follows aliases, remembers answers and falls back to a stream" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp)?)
+        let udp = iroh.net.UdpPair.of(.Some(iroh.net.Udp.bind(addr)?), .None)
+        defer udp.close()
+        let config = DnsConfig { nameservers: [Nameserver { addr, protocol: .Udp, server_name: .None }], use_system: false, fallback: .Never }
+        let asked = scope {
+            let server = fork { serve(udp, tcp) }
+            provide { Dns.With(config) } {
+                let home: Vec<Data> = [.A(std.sys.Ipv4Addr.LOCALHOST)]
+                let until = iroh.net.after_ms(5000)
+                assert (try Dns.lookup("Alias.test.", .A, until)) == .Ok(home.clone())
+                assert (try Dns.lookup("alias.test", .A, until)) == .Ok(home.clone())
+                assert (try Dns.lookup("gone.test", .A, until)) == .Err(.NoSuchName)
+                assert (try Dns.lookup("gone.test", .A, until)) == .Err(.NoSuchName)
+                assert (try Dns.lookup("empty.test", .A, until)) == .Err(.NoRecords)
+                assert (try Dns.lookup("fleeting.test", .A, until)) == .Ok(home.clone())
+                assert (try Dns.lookup("fleeting.test", .A, until)) == .Ok(home.clone())
+                assert (try Dns.lookup("long.test", .Txt, until)).ok().map { move all => all.len() } == .Some(4)
+                Dns.forget()
+                assert (try Dns.lookup("alias.test", .A, until)) == .Ok(home.clone())
+                assert (try Dns.lookup("stop", .A, iroh.net.after_ms(150))) == .Err(.TimedOut)
+            }
+            server.join_ok()
+        }
+        assert asked == 7
+    }
+}
+
+test "a table answers for a host and an endpoint" {
+    let key = iroh.base.SecretKey.from_bytes([5; 32])
+    let id = key.public()
+    key.wipe()
+    let table = DnsTable.new()
+        .with("host.test", .A(std.sys.Ipv4Addr.LOCALHOST))
+        .with("host.test", .Aaaa(std.sys.Ipv6Addr.LOCALHOST))
+        .with(record_name(id, "test."), .Txt(std.bytes.of_str("relay=https://relay.test./")))
+    provide { std.sys.Host, std.tasks.PoolTasks, Dns.Table(move table) } {
+        assert resolve("host.test", 7, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7), std.sys.SocketAddr.localhost(7)]
+        assert resolve("[::1]", 7, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7)]
+        assert (try resolve("other.test", 7, 0)) == .Err(.NoSuchName)
+        assert find_endpoint(id, "test.", 0)?.to_txt() == ["relay=https://relay.test./"]
+        assert find_endpoint_staggered(id, "test.", [20, 40], 0)? == find_endpoint_at("${id.to_z32()}.test", 0)?
+        assert (try find_endpoint_staggered(id, "elsewhere.", [1], 0)) == .Err(.Dns(.NoSuchName))
+    }
+}

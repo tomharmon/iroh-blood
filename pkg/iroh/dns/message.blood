@@ -1,0 +1,249 @@
+/// How iroh finds endpoints by name: DNS queries, and the signed packets ("pkarr") through which an
+/// endpoint publishes where it can be reached.
+namespace iroh.dns
+
+/// Bytes that are not a DNS message.
+@derive(Copy, Eq, Show)
+pub struct BadMessage {}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { A, Aaaa, Txt }
+
+pub fn Kind.code(k: Kind) -> u16 {
+    match k { .A => 1, .Txt => 16, .Aaaa => 28 }
+}
+
+priv const TYPE_CNAME: u16 = 5
+priv const TYPE_OPT: u16 = 41
+priv const CLASS_IN: u16 = 1
+
+@derive(Eq)
+pub enum Data {
+    A(std.sys.Ipv4Addr)
+    Aaaa(std.sys.Ipv6Addr)
+    /// The record's strings, joined.
+    Txt(Vec<u8>)
+    /// Another name for the one asked about.
+    Cname(str)
+    /// A record of a type we have no use for.
+    Other(u16)
+}
+
+@derive(Eq)
+pub struct Record {
+    /// Lowercase, without the final dot.
+    pub name: str
+    pub ttl: u32
+    pub data: Data
+}
+
+pub struct Message {
+    pub id: u16
+    pub is_response: bool
+    /// The answer did not fit; ask again over TCP.
+    pub is_truncated: bool
+    /// The response code: 0 is success, 3 means the name does not exist.
+    pub code: u8
+    pub question: Option<(str, u16)>
+    pub answers: Vec<Record>
+}
+
+priv const FLAG_RESPONSE: u16 = 0x8000
+priv const FLAG_TRUNCATED: u16 = 0x0200
+priv const FLAG_RECURSE: u16 = 0x0100
+
+/// The form in which names are compared: lowercase, without the final dot.
+pub fn canonical(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".") { lower[0..lower.len() - 1].clone() } else { lower }
+}
+
+/// Writes messages, spelling each name suffix out only once.
+priv struct Writer {
+    out: std.bytes.Bytes
+    seen: Map<str, u16>
+}
+
+priv fn Writer.name(mut w: Writer, name: str) fails { BadMessage } {
+    let rest = canonical(name)
+    if rest.len() > 253 { fail BadMessage {} }
+    while !rest.is_empty() {
+        if w.seen.lookup(rest) is .Some(at) {
+            w.out.push_u16_be(0xc000 | at)
+            return
+        }
+        if w.out.len() < 0x4000 { w.seen.insert(rest.clone(), w.out.len().to_u16()) }
+        let dot = rest.find(".") catch { NotFound => rest.len() }
+        if dot == 0 || dot > 63 { fail BadMessage {} }
+        w.out.push_byte(dot.to_u8())
+        w.out.push_str(rest[0..dot])
+        rest = if dot == rest.len() { "" } else { rest[dot + 1..rest.len()].clone() }
+    }
+    w.out.push_byte(0)
+}
+
+priv fn writer(id: u16, flags: u16, questions: u16, answers: u16, extra: u16) -> Writer {
+    let w = Writer { out: std.bytes.Bytes.with_capacity(512), seen: Map.new() }
+    w.out.push_u16_be(id)
+    w.out.push_u16_be(flags)
+    w.out.push_u16_be(questions)
+    w.out.push_u16_be(answers)
+    w.out.push_u16_be(0)
+    w.out.push_u16_be(extra)
+    w
+}
+
+/// The largest answer we take over UDP; more would risk fragments.
+priv const UDP_PAYLOAD: u16 = 1232
+
+/// Asks for the `kind` records of `name`.
+pub fn encode_query(id: u16, name: str, kind: Kind) -> Vec<u8> fails { BadMessage } {
+    let w = writer(id, FLAG_RECURSE, 1, 0, 1)
+    w.name(name)?
+    w.out.push_u16_be(kind.code())
+    w.out.push_u16_be(CLASS_IN)
+    w.out.push_byte(0)
+    w.out.push_u16_be(TYPE_OPT)
+    w.out.push_u16_be(UDP_PAYLOAD)
+    w.out.push_u32_be(0)
+    w.out.push_u16_be(0)
+    w.out.into_vec()
+}
+
+/// A response holding `answers`, to `question` if there was one.
+pub fn encode_response(id: u16, code: u8, question: Option<(str, u16)>, answers: Vec<Record>) -> Vec<u8> fails { BadMessage } {
+    let w = writer(id, FLAG_RESPONSE | code.to_u16(), if question.is_some() { 1 } else { 0 }, answers.len().to_u16(), 0)
+    if question is .Some(q) {
+        w.name(q.0)?
+        w.out.push_u16_be(q.1)
+        w.out.push_u16_be(CLASS_IN)
+    }
+    for r in answers {
+        w.name(r.name)?
+        w.out.push_u16_be(match r.data { .A(_) => 1, .Aaaa(_) => 28, .Txt(_) => 16, .Cname(_) => TYPE_CNAME, .Other(t) => t })
+        w.out.push_u16_be(CLASS_IN)
+        w.out.push_u32_be(r.ttl)
+        let mark = w.out.len()
+        w.out.push_u16_be(0)
+        match r.data {
+            .A(ip) => w.out.push_bytes(ip.octets())
+            .Aaaa(ip) => w.out.push_bytes(ip.octets())
+            .Txt(text) => {
+                // Strings hold at most 255 bytes each, and there must be at least one.
+                let at: u64 = 0
+                loop {
+                    let end = std.num.min(at + 255, text.len())
+                    w.out.push_byte((end - at).to_u8())
+                    w.out.push_bytes(text[at..end])
+                    at = end
+                    if at >= text.len() { break }
+                }
+            }
+            .Cname(name) => w.name(name)?
+            .Other(_) => {}
+        }
+        let len = w.out.len() - mark - 2
+        let size = w.out.slice_mut(mark, mark + 2)
+        size[0] = (len >> 8).to_u8()
+        size[1] = (len & 0xff).to_u8()
+    }
+    w.out.into_vec()
+}
+
+/// Reads the name at `at`, following compression, and answers it with the place after it.
+priv fn read_name(bytes: [u8], start: u64) -> (str, u64) fails { BadMessage } {
+    let name = std.bytes.Bytes.new()
+    let at = start
+    let after: Option<u64> = .None
+    // Pointers may only lead backwards, or a message could send us round in circles.
+    let limit = start
+    loop {
+        if at >= bytes.len() { fail BadMessage {} }
+        let len = bytes[at].to_u64()
+        if len == 0 {
+            at += 1
+            break
+        }
+        if len >= 0xc0 {
+            if at + 1 >= bytes.len() { fail BadMessage {} }
+            let to = ((len & 0x3f) << 8) | bytes[at + 1].to_u64()
+            if after.is_none() { after = .Some(at + 2) }
+            if to >= limit { fail BadMessage {} }
+            limit = to
+            at = to
+            continue
+        }
+        if len > 63 || at + 1 + len > bytes.len() || name.len() + len + 1 > 255 { fail BadMessage {} }
+        if !name.is_empty() { name.push_byte(46) }
+        for b in bytes[at + 1..at + 1 + len] {
+            // A dot inside a label must not pass for the end of one.
+            if b == 46 || b == 92 { name.push_byte(92) }
+            name.push_byte(b)
+        }
+        at += 1 + len
+    }
+    let text = std.text.from_utf8(name.into_vec()) catch { std.Malformed { .. } => fail BadMessage {} }
+    (std.text.ascii_lower_str(text), after ?? at)
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u16 fails { BadMessage } {
+    if at + 2 > bytes.len() { fail BadMessage {} }
+    std.bytes.load_u16_be(bytes, at)
+}
+
+/// Reads a message, skipping its authority and additional records.
+pub fn decode(bytes: [u8]) -> Message fails { BadMessage } {
+    if bytes.len() < 12 { fail BadMessage {} }
+    let flags = u16_at(bytes, 2)?
+    let questions = u16_at(bytes, 4)?
+    let count = u16_at(bytes, 6)?
+    let at: u64 = 12
+    let question: Option<(str, u16)> = .None
+    for i in 0..questions {
+        let (name, next) = read_name(bytes, at)?
+        if i == 0 { question = .Some((name, u16_at(bytes, next)?)) }
+        at = next + 4
+    }
+    let answers: Vec<Record> = []
+    for _ in 0..count {
+        let (name, next) = read_name(bytes, at)?
+        let kind = u16_at(bytes, next)?
+        if next + 10 > bytes.len() { fail BadMessage {} }
+        let ttl = std.bytes.load_u32_be(bytes, next + 4)
+        let len = u16_at(bytes, next + 8)?.to_u64()
+        let body = next + 10
+        if body + len > bytes.len() { fail BadMessage {} }
+        answers.push(Record { name, ttl, data: read_data(bytes, kind, body, len)? })
+        at = body + len
+    }
+    Message {
+        id: u16_at(bytes, 0)?, is_response: flags & FLAG_RESPONSE != 0, is_truncated: flags & FLAG_TRUNCATED != 0
+        code: (flags & 0xf).to_u8(), question, answers
+    }
+}
+
+priv fn read_data(bytes: [u8], kind: u16, at: u64, len: u64) -> Data fails { BadMessage } {
+    match kind {
+        1 => {
+            if len != 4 { fail BadMessage {} }
+            .A(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, at)))
+        }
+        28 => {
+            if len != 16 { fail BadMessage {} }
+            .Aaaa(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(bytes, at), lo: std.bytes.load_u64_be(bytes, at + 8) })
+        }
+        16 => {
+            let text: Vec<u8> = []
+            let pos = at
+            while pos < at + len {
+                let n = bytes[pos].to_u64()
+                if pos + 1 + n > at + len { fail BadMessage {} }
+                text.push_bytes(bytes[pos + 1..pos + 1 + n])
+                pos += 1 + n
+            }
+            .Txt(text)
+        }
+        TYPE_CNAME => .Cname(read_name(bytes, at)?.0)
+        other => .Other(other)
+    }
+}

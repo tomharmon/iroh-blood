@@ -1,0 +1,443 @@
+namespace iroh.dns
+
+// Asking name servers.
+
+@derive(Eq)
+pub enum DnsError {
+    /// No server answered in time.
+    TimedOut
+    /// The name does not exist.
+    NoSuchName
+    /// The name exists but has no record of the kind asked for.
+    NoRecords
+    /// The name is not one that DNS can carry.
+    BadName(str)
+    /// No name servers are configured.
+    NoServers
+    /// Every server failed; says how the last one did.
+    Failed(str)
+}
+
+impl Show for DnsError {
+    fn show(e: DnsError, mut out: str) {
+        match e {
+            .TimedOut => out.push("DNS lookup timed out")
+            .NoSuchName => out.push("domain name does not exist")
+            .NoRecords => out.push("no such records for this name")
+            .BadName(name) => out.push("not a domain name: $name")
+            .NoServers => out.push("no name servers configured")
+            .Failed(why) => out.push("DNS lookup failed: $why")
+        }
+    }
+}
+
+/// Looks names up. Provide `Dns.Live` for the real thing, `Dns.Table` for answers of your own, or
+/// any other layer to have iroh resolve names your way.
+pub shareable service Dns {
+    /// The `kind` records of `name`, or a failure by `deadline` on the clock of `iroh.net`.
+    fn lookup(name: str, kind: Kind, deadline: u64) -> Vec<Data> fails { DnsError };
+    /// Forgets cached answers. For when the network has changed.
+    fn forget();
+}
+
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    Udp
+    Tcp
+    /// DNS over TLS, RFC 7858.
+    Tls
+    /// DNS over HTTPS, RFC 8484.
+    Https
+}
+
+@derive(Eq)
+pub struct Nameserver {
+    pub addr: std.sys.SocketAddr
+    pub protocol: Protocol
+    /// The name in the server's certificate, if that is not its address.
+    pub server_name: Option<str>
+}
+
+/// The server at `ip` on the protocol's usual port.
+pub fn Nameserver.new(ip: std.sys.IpAddr, protocol: Protocol) -> Nameserver {
+    let port = match protocol { .Udp | .Tcp => 53, .Tls => 853, .Https => 443 }
+    Nameserver { addr: std.sys.SocketAddr.from_ip(ip, port), protocol, server_name: .None }
+}
+
+/// When to ask the fallback servers.
+@derive(Copy, Eq, Show)
+pub enum Fallback {
+    Never
+    /// Together with the others.
+    Always
+    /// Only when there are no others.
+    IfAlone
+    /// Once the others have failed or stayed silent.
+    Deferred
+}
+
+/// How `Dns.Live` finds its answers.
+pub struct DnsConfig {
+    /// Servers to ask before any others.
+    pub nameservers: Vec<Nameserver> = []
+    /// Use the system's resolver for addresses, and the servers its configuration names for the rest.
+    pub use_system: bool = true
+    pub fallback: Fallback = .Deferred
+    /// Empty stands for `public_nameservers`.
+    pub fallback_nameservers: Vec<Nameserver> = []
+}
+
+/// The public resolvers of Cloudflare, Google and Quad9.
+pub fn public_nameservers() -> Vec<Nameserver> {
+    let out: Vec<Nameserver> = []
+    let primary = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "2606:4700:4700::1111", "2001:4860:4860::8888", "2620:fe::fe"]
+    let secondary = ["1.0.0.1", "8.8.4.4", "149.112.112.112", "2606:4700:4700::1001", "2001:4860:4860::8844", "2620:fe::9"]
+    for list in [primary.clone(), secondary] {
+        for text in list { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { out.push(Nameserver.new(ip, .Udp)) } }
+    }
+    // HTTPS gets through where port 53 is blocked, but costs more to set up.
+    for text in primary[0..3] { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { out.push(Nameserver.new(ip, .Https)) } }
+    out
+}
+
+/// The servers that `/etc/resolv.conf` names; none on systems without one.
+priv fn system_nameservers() -> Vec<Nameserver> needs { std.sys.Fs } {
+    let out: Vec<Nameserver> = []
+    let text = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+    for line in text.lines() {
+        let words = line.replace("\t", " ").split(" ").filter { w => !w.is_empty() }
+        if words.len() >= 2 && words[0] == "nameserver" {
+            if (try std.sys.IpAddr.parse(words[1])) is .Ok(ip) { out.push(Nameserver.new(ip, .Udp)) }
+        }
+    }
+    out
+}
+
+priv struct Cached {
+    until: u64
+    /// `.None` if there is no such name.
+    data: Option<Vec<Data>>
+}
+
+priv struct Cache { entries: Map<(str, Kind), Cached> }
+
+priv const MAX_CACHED: u64 = 4096
+priv const MAX_TTL_S: u64 = 86_400
+/// How long we believe that a name does not exist.
+priv const NEGATIVE_TTL_S: u64 = 30
+
+priv fn drop_cache(move c: std.sync.Shared<std.sync.Mutex<Cache>>) { c.release_mutex() }
+
+/// Asks the system and its name servers, falling back on public ones, and remembers the answers.
+pub layer Dns.Live: Dns needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex(Cache { entries: Map.new() })
+    defer drop_cache(move cache)
+    fn lookup(name: str, kind: Kind, deadline: u64) -> Vec<Data> fails { DnsError } { cached_lookup(cache, DnsConfig {}, name, kind, deadline)? }
+    fn forget() { cache.with_mutex { mut c => c.entries.clear() } }
+}
+
+/// `Dns.Live` with servers and policy of your own.
+pub layer Dns.With(move config: DnsConfig): Dns needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex(Cache { entries: Map.new() })
+    defer drop_cache(move cache)
+    fn lookup(name: str, kind: Kind, deadline: u64) -> Vec<Data> fails { DnsError } { cached_lookup(cache, config, name, kind, deadline)? }
+    fn forget() { cache.with_mutex { mut c => c.entries.clear() } }
+}
+
+priv fn cached_lookup(cache: std.sync.Shared<std.sync.Mutex<Cache>>, config: DnsConfig, name: str, kind: Kind, deadline: u64) -> Vec<Data>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { DnsError }
+{
+    let key = (canonical(name), kind)
+    let hit: Option<Option<Vec<Data>>> = .None
+    cache.with_mutex { mut c =>
+        if c.entries.get_view(key) is .Some(e) { if e.until > iroh.net.now_ns() { hit = .Some(e.data.clone()) } }
+    }
+    if hit is .Some(known) { return known.clone() ?? fail .NoSuchName }
+    if config.use_system && config.nameservers.is_empty() && kind != .Txt {
+        // The system keeps its own cache.
+        if system_lookup(name, kind) is .Some(data) { return data }
+    }
+    let asked = try ask_everyone(config, key.0, kind, deadline)
+    match asked {
+        .Ok(found) => {
+            cache.with_mutex { mut c => c.store(key, .Some(found.0.clone()), found.1) }
+            found.0.clone()
+        }
+        .Err(e) => {
+            if e == .NoSuchName { cache.with_mutex { mut c => c.store(key, .None, NEGATIVE_TTL_S) } }
+            fail e
+        }
+    }
+}
+
+priv fn Cache.store(mut c: Cache, key: (str, Kind), data: Option<Vec<Data>>, ttl_s: u64) {
+    if c.entries.len() >= MAX_CACHED { c.entries.clear() }
+    let until = iroh.net.now_ns() + std.num.min(ttl_s, MAX_TTL_S) * 1_000_000_000
+    c.entries.insert((key.0.clone(), key.1), Cached { until, data: data.clone() })
+}
+
+/// Asks the operating system, which knows about hosts files and local names.
+priv fn system_lookup(name: str, kind: Kind) -> Option<Vec<Data>> needs { std.sys.Dns } {
+    let .Ok(hosts) = try std.sys.Dns.resolve(canonical(name)) else { return .None }
+    let out: Vec<Data> = []
+    for text in hosts {
+        match (try std.sys.IpAddr.parse(text), kind) {
+            (.Ok(.V4(ip)), .A) => out.push(.A(ip))
+            (.Ok(.V6(ip)), .Aaaa) => out.push(.Aaaa(ip))
+            _ => {}
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Asks the configured servers in the order that `config` prescribes. Answers the records and how
+/// many seconds they keep.
+priv fn ask_everyone(config: DnsConfig, name: str, kind: Kind, deadline: u64) -> (Vec<Data>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { DnsError }
+{
+    let first = config.nameservers.clone()
+    if config.use_system { first.append_move(system_nameservers()) }
+    let spare = if config.fallback_nameservers.is_empty() { public_nameservers() } else { config.fallback_nameservers.clone() }
+    match config.fallback {
+        .Always => first.append_move(move spare)
+        .Never => {}
+        .IfAlone => if first.is_empty() { first = move spare }
+        .Deferred => {
+            if first.is_empty() { first = move spare } else {
+                // The others get half of the time.
+                let now = iroh.net.now_ns()
+                let half = now + (std.num.max(deadline, now) - now) / 2
+                let asked = try ask(first, name, kind, half)
+                match asked {
+                    .Ok(found) => return found
+                    .Err(e) => if e == .NoSuchName || e == .NoRecords { fail e }
+                }
+                first = move spare
+            }
+        }
+    }
+    ask(first, name, kind, deadline)?
+}
+
+/// Aliases followed before giving up on a name.
+priv const MAX_ALIASES: u64 = 8
+
+priv fn ask(servers: Vec<Nameserver>, name: str, kind: Kind, deadline: u64) -> (Vec<Data>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DnsError }
+{
+    if servers.is_empty() { fail .NoServers }
+    let target = name.clone()
+    for _ in 0..MAX_ALIASES {
+        let m = exchange(servers, target, kind, deadline)?
+        let ttl: u64 = MAX_TTL_S
+        // Servers usually answer with the whole chain of aliases at once.
+        let followed = target.clone()
+        for _ in 0..MAX_ALIASES {
+            let alias: Option<str> = .None
+            for r in m.answers {
+                if r.name == followed { if r.data is .Cname(to) {
+                    alias = .Some(to.clone())
+                    ttl = std.num.min(ttl, r.ttl.to_u64())
+                } }
+            }
+            if alias is .Some(to) { followed = to.clone() } else { break }
+        }
+        let out: Vec<Data> = []
+        for r in m.answers {
+            let fits = match (r.data, kind) { (.A(_), .A) | (.Aaaa(_), .Aaaa) | (.Txt(_), .Txt) => true, _ => false }
+            if fits && r.name == followed {
+                out.push(r.data.clone())
+                ttl = std.num.min(ttl, r.ttl.to_u64())
+            }
+        }
+        if !out.is_empty() { return (out, ttl) }
+        if followed == target { fail .NoRecords }
+        target = move followed
+    }
+    fail .Failed("too many aliases")
+}
+
+priv fn random_id() -> u16 needs { std.sys.Random } fails { DnsError } {
+    let raw = std.sys.Random.bytes(2) catch { _ => fail .Failed("no randomness") }
+    (raw[0].to_u16() << 8) | raw[1].to_u16()
+}
+
+/// Gets one question answered by any of `servers`: those on UDP race, the others go in turn.
+priv fn exchange(servers: Vec<Nameserver>, name: str, kind: Kind, deadline: u64) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DnsError }
+{
+    let id = random_id()?
+    let query = encode_query(id, name, kind) catch { BadMessage {} => fail .BadName(name.clone()) }
+    let last: DnsError = .TimedOut
+    let udp = servers.filter { s => s.protocol == .Udp }
+    let rest = servers.filter { s => s.protocol != .Udp }
+    if !udp.is_empty() {
+        // Leave time for the others, should UDP be blocked.
+        let now = iroh.net.now_ns()
+        let until = if rest.is_empty() { deadline } else { now + (std.num.max(deadline, now) - now) * 2 / 3 }
+        match try ask_udp(udp, id, query, name, kind, until) {
+            .Ok(got) => {
+                if !got.0.is_truncated { return judge(got.0)? }
+                // The full answer takes a stream.
+                let first: Vec<Nameserver> = [Nameserver { addr: got.1, protocol: .Tcp, server_name: .None }]
+                first.append_move(move rest)
+                rest = move first
+            }
+            .Err(e) => { last = e }
+        }
+    }
+    for s in rest {
+        if iroh.net.now_ns() >= deadline { break }
+        match try ask_stream(s, query, deadline) {
+            .Ok(m) => if m.id == id || s.protocol == .Https { return judge(m)? } else { last = .Failed("answer to another question") }
+            .Err(e) => { last = .Failed("$e") }
+        }
+    }
+    fail last
+}
+
+priv fn judge(m: Message) -> Message fails { DnsError } {
+    match m.code {
+        0 => Message { id: m.id, is_response: true, is_truncated: m.is_truncated, code: 0, question: m.question.clone(), answers: m.answers.clone() }
+        3 => fail .NoSuchName
+        code => fail .Failed("server error $code")
+    }
+}
+
+/// Head start of each server over the next, and the wait before asking again.
+priv const NEXT_SERVER_MS: u64 = 100
+priv const ASK_AGAIN_MS: u64 = 600
+/// Rounds of asking everyone.
+priv const ROUNDS: u64 = 4
+
+/// Asks all `servers` over UDP and takes the first good answer, with the server it came from.
+priv fn ask_udp(servers: Vec<Nameserver>, id: u16, query: Vec<u8>, name: str, kind: Kind, deadline: u64) -> (Message, std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll } fails { DnsError }
+{
+    let sockets = iroh.net.UdpPair.any()
+    let got = race_udp(sockets, servers, id, query, name, kind, deadline)
+    sockets.close()
+    got ?? fail .TimedOut
+}
+
+priv fn race_udp(sockets: iroh.net.UdpPair, servers: Vec<Nameserver>, id: u16, query: Vec<u8>, name: str, kind: Kind, deadline: u64)
+    -> Option<(Message, std.sys.SocketAddr)> needs { std.sys.Net, std.sys.Poll }
+{
+    let turn: u64 = 0
+    let refused: Option<(Message, std.sys.SocketAddr)> = .None
+    let buffer = std.bytes.Bytes.with_capacity(2048)
+    while iroh.net.now_ns() < deadline {
+        if turn < servers.len() * ROUNDS {
+            let _ = sockets.send(servers[turn % servers.len()].addr, query)
+        }
+        turn += 1
+        let pause = if turn % servers.len() == 0 { ASK_AGAIN_MS } else { NEXT_SERVER_MS }
+        let until = std.num.min(deadline, iroh.net.after_ms(pause))
+        loop {
+            buffer.clear()
+            while sockets.receive(mut buffer) is .Some(from) {
+                let read = try decode(buffer)
+                buffer.clear()
+                let .Ok(m) = move read else { continue }
+                let ours = m.is_response && m.id == id && m.question == .Some((name.clone(), kind.code()))
+                if !ours || !servers.any({ n => n.addr == from }) { continue }
+                if m.code == 0 || m.code == 3 { return .Some((m, from)) }
+                refused = .Some((m, from))
+            }
+            if (try sockets.wait(until)).is_err() { break }
+        }
+    }
+    refused
+}
+
+priv fn trust() -> tls.TrustStore needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
+    tls.TrustStore.system() catch { _ => fail .Tls("no trusted roots") }
+}
+
+/// Asks one server over a stream of its own.
+priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { iroh.net.StreamError }
+{
+    let framed = std.bytes.Bytes.new()
+    let host = s.server_name.clone() ?? s.addr.ip().text()
+    if s.protocol == .Https {
+        let authority = if s.server_name.is_none() && s.addr.is_v6() { "[$host]" } else { host.clone() }
+        framed.push_str("POST /dns-query HTTP/1.1\r\nHost: $authority\r\nAccept: application/dns-message\r\n")
+        framed.push_str("Content-Type: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n")
+    } else { framed.push_u16_be(query.len().to_u16()) }
+    framed.push_bytes(query)
+    let stream = if s.protocol == .Tcp { iroh.net.dial([s.addr], deadline)? } else {
+        let client = tls.Client.from_config(tls.ClientConfig {
+            server_name: iroh.net.server_name(host), roots: trust()?, alpn: if s.protocol == .Https { ["http/1.1"] } else { [] }
+        })
+        let dialed = try iroh.net.dial_tls([s.addr], client, deadline)
+        client.close()
+        match move dialed {
+            .Ok(open) => open
+            .Err(e) => fail e
+        }
+    }
+    stream = stream.send_all(framed, deadline)?
+    let got = std.bytes.Bytes.new()
+    loop {
+        let body = if s.protocol == .Https { http_body(got) } else { length_prefixed(got) }
+        if body is .Some(b) {
+            let read = try decode(b)
+            stream.close()
+            return (move read).ok() ?? fail .Tls("malformed answer")
+        }
+        if got.len() > 70_000 {
+            stream.close()
+            fail .Tls("oversized answer")
+        }
+        stream = stream.receive_some(mut got, deadline)?
+    }
+}
+
+priv fn length_prefixed(got: std.bytes.Bytes) -> Option<Vec<u8>> {
+    if got.len() < 2 { return .None }
+    let len = std.bytes.load_u16_be(got, 0).to_u64()
+    if got.len() < 2 + len { .None } else { .Some(got.view_of()[2..2 + len].to_vec()) }
+}
+
+/// The body of a complete HTTP response of declared length; empty if it reports an error.
+priv fn http_body(got: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let view = got.view_of()
+    let end: u64 = 0
+    while end + 4 <= view.len() && view[end..end + 4] != b"\r\n\r\n" { end += 1 }
+    if end + 4 > view.len() { return .None }
+    let head = std.text.from_utf8_slice(view[0..end]) catch { std.Malformed { .. } => return .Some([]) }
+    let lines = head.lines()
+    if lines.is_empty() || !lines[0].contains(" 200") { return .Some([]) }
+    for line in lines {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let len = std.num.parse_u64(lower[15..lower.len()].trim()) ?? 0
+            if len > 65_535 { return .Some([]) }
+            return if view.len() < end + 4 + len { .None } else { .Some(view[end + 4..end + 4 + len].to_vec()) }
+        }
+    }
+    .Some([])
+}
+
+/// Fixed answers, for tests and closed networks.
+pub struct DnsTable { records: Map<str, Vec<Data>> }
+
+pub fn DnsTable.new() -> DnsTable { DnsTable { records: Map.new() } }
+
+pub fn DnsTable.with(move t: DnsTable, name: str, data: Data) -> DnsTable {
+    let all = t.records.lookup(canonical(name)) ?? []
+    all.push(data.clone())
+    t.records.insert(canonical(name), all)
+    t
+}
+
+pub layer Dns.Table(move table: DnsTable): Dns {
+    fn lookup(name: str, kind: Kind, _deadline: u64) -> Vec<Data> fails { DnsError } {
+        let .Some(all) = table.records.lookup(canonical(name)) else { fail .NoSuchName }
+        let fitting = all.filter { d => match (d, kind) { (.A(_), .A) | (.Aaaa(_), .Aaaa) | (.Txt(_), .Txt) => true, _ => false } }
+        if fitting.is_empty() { fail .NoRecords }
+        fitting
+    }
+    fn forget() {}
+}

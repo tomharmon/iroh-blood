@@ -1,0 +1,89 @@
+namespace iroh.dns
+
+// What iroh asks of DNS: the addresses of a host, and where an endpoint can be reached.
+
+/// Usual patience with one lookup.
+pub const TIMEOUT_MS: u64 = 3000
+
+/// Zone in which number 0 answers for endpoints that publish to its servers.
+pub const ORIGIN_PRODUCTION: str = "dns.iroh.link."
+pub const ORIGIN_STAGING: str = "staging-dns.iroh.link."
+
+/// Why an endpoint could not be found in DNS.
+@derive(Eq)
+pub enum LookupError {
+    Dns(DnsError)
+    /// There are records, but not such as describe an endpoint.
+    Info(InfoError)
+}
+
+impl Show for LookupError {
+    fn show(e: LookupError, mut out: str) {
+        match e {
+            .Dns(why) => out.push("$why")
+            .Info(why) => out.push("unusable endpoint records: $why")
+        }
+    }
+}
+
+/// The addresses of `host`, a name or an address literal, by `deadline`. Alternates between IPv6
+/// and IPv4, so that whoever tries them in order soon meets both.
+pub fn resolve(host: str, port: u16, deadline: u64) -> Vec<std.sys.SocketAddr> needs { Dns, std.tasks.Tasks } fails { DnsError } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { return [std.sys.SocketAddr.from_ip(ip, port)] }
+    let answers = std.tasks.for_n_bounded(2, 2) { i => try Dns.lookup(bare, if i == 0 { .Aaaa } else { .A }, deadline) }
+    let v6 = answers[0].clone().ok() ?? []
+    let v4 = answers[1].clone().ok() ?? []
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(v6.len(), v4.len()) {
+        if v6.get_cloned(i) is .Some(.Aaaa(ip)) { out.push(std.sys.SocketAddr.v6(ip, port)) }
+        if v4.get_cloned(i) is .Some(.A(ip)) { out.push(std.sys.SocketAddr.v4(ip, port)) }
+    }
+    if !out.is_empty() { return out }
+    // A host with no IPv6 is common, so what became of the IPv4 question says more.
+    if answers[1].clone() is .Err(e) { fail e }
+    fail .NoRecords
+}
+
+/// What endpoint `id` has published under `origin`.
+pub fn find_endpoint(id: iroh.base.EndpointId, origin: str, deadline: u64) -> EndpointInfo needs { Dns } fails { LookupError } {
+    find_endpoint_at(record_name(id, origin), deadline)?
+}
+
+/// What the endpoint with the domain name `domain` has published.
+pub fn find_endpoint_at(domain: str, deadline: u64) -> EndpointInfo needs { Dns } fails { LookupError } {
+    let name = if domain.starts_with("$RECORD_NAME.") { domain.clone() } else { "$RECORD_NAME.$domain" }
+    let id = id_of_name(name) catch { e => fail .Info(e) }
+    let found = Dns.lookup(name, .Txt, deadline) catch { e => fail .Dns(e) }
+    let texts: Vec<str> = []
+    for d in found { if d is .Txt(raw) { if (try std.text.from_utf8_slice(raw)) is .Ok(text) { texts.push(text) } } }
+    EndpointInfo.from_txt(id, texts) catch { e => fail .Info(e) }
+}
+
+/// Asks `find_endpoint` at once and again after each of `delays_ms`, counted from now and varied a
+/// little, each time with `timeout_ms` to answer. Takes the first success, or else fails as the
+/// first call did. Datagrams get lost, and this costs less time than waiting for a timeout.
+pub fn find_endpoint_staggered(id: iroh.base.EndpointId, origin: str, delays_ms: [u64], timeout_ms: u64) -> EndpointInfo
+    needs { Dns, std.tasks.Tasks, std.sys.Random } fails { LookupError }
+{
+    let waits: Vec<u64> = [0]
+    for d in delays_ms { waits.push(with_jitter(d)) }
+    let won = std.tasks.race_n_ok(waits.len(), waits.len()) { i =>
+        if i > 0 {
+            // Cancelled means that another call has succeeded, so this answer goes nowhere.
+            std.tasks.sleep(std.time.millis(waits[i].to_i64())) catch { std.tasks.Cancelled {} => return Result<EndpointInfo, LookupError>.Err(.Dns(.TimedOut)) }
+        }
+        try find_endpoint(id, origin, iroh.net.after_ms(timeout_ms))
+    }
+    match move won {
+        .Ok(info) => info
+        .Err(e) => fail e
+    }
+}
+
+/// `delay` give or take a fifth.
+priv fn with_jitter(delay: u64) -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(2) catch { std.os.Errno { .. } => return delay }
+    let part = (raw[0].to_u64() << 8) | raw[1].to_u64()
+    delay - delay / 5 + delay * 2 * part / (5 * 65_536)
+}
