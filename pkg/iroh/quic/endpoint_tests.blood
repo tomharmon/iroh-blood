@@ -138,7 +138,7 @@ test "a refused client hears so" {
     let p = pair(.Refuse)
     let _ = p.dial()
     p.run(20 * SECONDS)
-    must(p.logged("client aborted by peer: TransportCode.ConnectionRefused"), std.text.join(p.log, ", "))
+    must(p.logged("client aborted by peer: connection refused"), std.text.join(p.log, ", "))
     assert p.client.is_empty() && p.server.is_empty()
 }
 

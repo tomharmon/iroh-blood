@@ -68,18 +68,30 @@ priv linear struct Both {
     addr: std.sys.SocketAddr
 }
 
-/// Another program may hold the UDP port of the TCP listener, so this tries a few.
+/// A port that is free for both TCP and UDP.
+///
+/// Systems set whole runs of ports aside for one protocol and hand the others out in order, so
+/// trying again the same way can fail many times over. The two take turns at picking the port.
 priv fn bind_both(tries: u64) -> Both needs { std.sys.Net } fails { std.sys.IoError } {
-    let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp) ?? 0)
-    match move (try iroh.net.Udp.bind(addr)) {
-        .Ok(udp) => Both { tcp: move tcp, udp: move udp, addr }
-        .Err(e) => {
-            std.sys.Net.close_quiet(move tcp)
-            if tries == 0 { fail e }
-            bind_both(tries - 1)?
+    if tries % 2 == 0 {
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp) ?? 0)
+        match move (try iroh.net.Udp.bind(addr)) {
+            .Ok(udp) => return Both { tcp: move tcp, udp: move udp, addr }
+            .Err(e) => {
+                std.sys.Net.close_quiet(move tcp)
+                if tries == 0 { fail e }
+            }
+        }
+    } else {
+        let udp = iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
+        let addr = std.sys.SocketAddr.localhost(udp.port())
+        match move (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+            .Ok(tcp) => return Both { tcp: move tcp, udp: move udp, addr }
+            .Err(_) => udp.close()
         }
     }
+    bind_both(tries - 1)?
 }
 
 test "the resolver follows aliases, remembers answers and falls back to a stream" {
