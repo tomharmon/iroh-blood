@@ -238,12 +238,15 @@ struct MtuSearch {
     /// got through.
     suspicious: u64
     last_lost: Option<u64>
+    /// The newest packet of full size that got through. The path still carries those, so whatever
+    /// went missing before it did so for another reason.
+    delivered: u64
 }
 
 fn MtuSearch.new(options: MtuOptions, peer_max: u64) -> MtuSearch {
     MtuSearch {
         current: MIN_MTU, options, peer_max, lower: MIN_MTU, upper: MIN_MTU, probe: .None, probe_number: .None
-        lost: 0, resume: 0, searching: false, suspicious: 0, last_lost: .None
+        lost: 0, resume: 0, searching: false, suspicious: 0, last_lost: .None, delivered: 0
     }
 }
 
@@ -284,9 +287,13 @@ fn MtuSearch.on_acked(mut m: MtuSearch, number: u64, size: u64) -> bool {
         m.lower = m.probe ?? m.lower
         m.current = m.lower
         m.suspicious = 0
+        m.delivered = number
         return true
     }
-    if size >= m.current { m.suspicious = 0 }
+    if size >= m.current {
+        m.suspicious = 0
+        m.delivered = std.num.max(m.delivered, number)
+    }
     false
 }
 
@@ -299,7 +306,7 @@ fn MtuSearch.on_lost(mut m: MtuSearch, now: u64, number: u64, size: u64) -> bool
     }
     let same_burst = if m.last_lost is .Some(last) { number == last + 1 } else { false }
     m.last_lost = .Some(number)
-    if size <= MIN_MTU || same_burst { return false }
+    if size <= MIN_MTU || same_burst || number < m.delivered { return false }
     m.suspicious += 1
     if m.suspicious <= 3 { return false }
     m.suspicious = 0

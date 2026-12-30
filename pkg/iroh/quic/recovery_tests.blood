@@ -113,3 +113,12 @@ test "generated numbers repeat with the seed and differ without it" {
     assert(first != c.bytes(100))
     assert(first != a.bytes(100))
 }
+
+test "losses that a later full packet disproves do not shrink the path" {
+    let m = MtuSearch.new(MtuOptions {}, 65527)
+    let .Some(_) = m.next_probe(0) else { return assert(false) }
+    m.probe_number = .Some(0)
+    assert(m.on_acked(0, 1452) && !m.on_acked(100, 1452))
+    for i in 1..20 { assert(!m.on_lost(9, i * 4, 1452)) }
+    assert(m.current == 1452)
+}
