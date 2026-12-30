@@ -1,0 +1,41 @@
+namespace iroh.net
+
+/// Ways to wake waiting tasks, by number. A task waits on its slot's inbox, and hangs a bell here for
+/// others to ring.
+pub struct Bells {
+    priv place: Map<u64, u64>
+    priv owners: Vec<u64>
+    priv signals: Vec<std.sync.InboxSignal>
+}
+
+pub fn Bells.new() -> Bells { Bells { place: Map.new(), owners: [], signals: Vec.new_linear<std.sync.InboxSignal>() } }
+
+/// Hangs a bell for `id`, in place of its earlier one.
+pub fn Bells.hang(mut b: Bells, id: u64, move signal: std.sync.InboxSignal) {
+    b.take_down(id)
+    b.place.insert(id, b.owners.len())
+    b.owners.push(id)
+    b.signals.push_linear(move signal)
+}
+
+/// Wakes the owner of the bell `id`, now or as soon as it waits. Answers false if there is no such
+/// bell.
+pub fn Bells.ring(b: Bells, id: u64) -> bool {
+    let .Some(at) = b.place.lookup(id) else { return false }
+    b.signals.view_linear()[at].signal()
+}
+
+pub fn Bells.ring_all(b: Bells) { for at in 0..b.owners.len() { let _ = b.signals.view_linear()[at].signal() } }
+
+pub fn Bells.take_down(mut b: Bells, id: u64) {
+    let .Some(at) = b.place.remove(id) else { return }
+    let _ = b.owners.swap_remove(at) catch { NotFound => return }
+    let old = b.signals.swap_remove(at) catch { NotFound => return }
+    old.release()
+    if at < b.owners.len() { b.place.insert(b.owners[at], at) }
+}
+
+pub fn Bells.close(move b: Bells) {
+    let Bells { signals, .. } = move b
+    signals.drain_with { move s => s.release() }
+}
