@@ -4,12 +4,12 @@ Package {
     entry: "examples.echo.main"
     caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Scheduler, .Env]
     deps: [
-        Dep { name: "iroh", caps: [.Fs, .Net] }
-        Dep { name: "iroh.base" }
-        Dep { name: "iroh.quic" }
-        Dep { name: "iroh.net", caps: [.Fs, .Net] }
-        Dep { name: "iroh.dns", caps: [.Fs, .Net] }
-        Dep { name: "iroh.relay", caps: [.Fs, .Net] }
+        Dep { name: "iroh", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
+        Dep { name: "iroh.base", caps: [.Random] }
+        Dep { name: "iroh.quic", caps: [.Random] }
+        Dep { name: "iroh.net", caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "iroh.dns", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
+        Dep { name: "iroh.relay", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

@@ -1,5 +1,5 @@
 Package {
     name: "iroh.base"
     version: "0.1.0"
-    caps: []
+    caps: [.Random]
 }

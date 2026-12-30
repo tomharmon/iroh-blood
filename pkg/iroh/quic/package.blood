@@ -1,6 +1,8 @@
 Package {
     name: "iroh.quic"
     version: "0.1.0"
-    caps: []
-    deps: [Dep { name: "iroh.base" }]
+    // Only because `iroh.base` can make keys. Nothing here asks for anything: time and randomness come
+    // in as arguments.
+    caps: [.Random]
+    deps: [Dep { name: "iroh.base", caps: [.Random] }]
 }
