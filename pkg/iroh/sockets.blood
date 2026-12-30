@@ -99,13 +99,33 @@ fn Sockets.send(s: Sockets, to: iroh.base.IpPort, datagram: [u8]) -> bool needs 
     s.all.view_linear()[i].udp.send(to.socket_addr(), datagram)
 }
 
-/// Appends datagrams that have arrived to `out`, up to about `max` of them.
-fn Sockets.receive(s: Sockets, mut out: Vec<(iroh.base.IpPort, Vec<u8>)>, max: u64) needs { std.sys.Net } {
+/// Datagrams that have arrived, end to end in one buffer that is used again and again.
+struct Arrivals {
+    priv bytes: std.bytes.Bytes
+    /// Who sent each, and where it ends.
+    priv marks: Vec<(iroh.base.IpPort, u64)>
+}
+
+fn Arrivals.new() -> Arrivals { Arrivals { bytes: std.bytes.Bytes.new(), marks: [] } }
+
+fn Arrivals.is_empty(a: Arrivals) -> bool { a.marks.is_empty() }
+
+fn Arrivals.each(a: Arrivals, take: |iroh.base.IpPort, [u8]| -> ()) {
+    let start: u64 = 0
+    for m in a.marks {
+        take(m.0, a.bytes.view_of()[start..m.1])
+        start = m.1
+    }
+}
+
+/// Puts datagrams that have arrived in place of those in `into`, up to about `max` of them.
+fn Sockets.receive(s: Sockets, mut into: Arrivals, max: u64) needs { std.sys.Net } {
+    into.bytes.clear()
+    into.marks.clear()
     for i in 0..s.all.len_linear() {
-        while out.len() < max {
-            let buffer = std.bytes.Bytes.new()
-            let .Some(from) = s.all.view_linear()[i].udp.receive(mut buffer) else { break }
-            out.push((iroh.base.IpPort.new(from), buffer.into_vec()))
+        while into.marks.len() < max {
+            let .Some(from) = s.all.view_linear()[i].udp.receive(mut into.bytes) else { break }
+            into.marks.push((iroh.base.IpPort.new(from), into.bytes.len()))
         }
     }
 }

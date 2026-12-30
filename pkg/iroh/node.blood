@@ -259,7 +259,7 @@ fn Node.pump(mut n: Node, now: u64, budget: u64) -> bool {
     let left = budget
     loop {
         while n.quic.next_transmit(now) is .Some(t) {
-            n.dispatch(now, t.to, t.bytes)
+            n.dispatch(now, t.to, move t.bytes)
             left -= 1
             if left == 0 {
                 let _ = n.settle(now)
@@ -270,12 +270,12 @@ fn Node.pump(mut n: Node, now: u64, budget: u64) -> bool {
     }
 }
 
-priv fn Node.dispatch(mut n: Node, now: u64, to: iroh.quic.Route, bytes: Vec<u8>) {
+priv fn Node.dispatch(mut n: Node, now: u64, to: iroh.quic.Route, move bytes: Vec<u8>) {
     let .Some(place) = n.places.place(to) else { return }
     if place is .Anywhere(id) {
-        for addr in n.guesses(id) { n.send(now, place_of(addr, id), bytes) }
+        for addr in n.guesses(id) { n.send(now, place_of(addr, id), bytes.clone()) }
     } else {
-        n.send(now, place, bytes)
+        n.send(now, place, move bytes)
     }
 }
 
@@ -288,14 +288,14 @@ priv fn Node.guesses(n: Node, id: iroh.base.EndpointId) -> Vec<iroh.base.Transpo
     r.ways.addrs().filter { a => if a is .Ip(ip) { !n.direct.any({ d => d.addr == ip }) } else { true } }
 }
 
-priv fn Node.send(mut n: Node, now: u64, to: Place, bytes: Vec<u8>) {
+priv fn Node.send(mut n: Node, now: u64, to: Place, move bytes: Vec<u8>) {
     let size = bytes.len()
     match to {
         .Ip(ip) => {
             if !n.has_ip { return }
             if ip.is_v6() { n.metrics.sent_v6 += 1 } else { n.metrics.sent_v4 += 1 }
             n.metrics.sent_ip_bytes += size
-            n.udp.push_back((ip, bytes.clone()))
+            n.udp.push_back((ip, move bytes))
         }
         .Custom(addr) => {
             let is_full = false

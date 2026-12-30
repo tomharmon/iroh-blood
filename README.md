@@ -148,10 +148,13 @@ Not ported:
 - the local address on which a connection came in, and the preferred address of QUIC servers
 - in `transfer`, JSON output and the settings for servers of one's own
 
-Held back by what Blood 0.0.28 offers:
+Held back by what Blood 0.0.28 offers without foreign code, of which this port has none:
 
-- No ECN, no segmentation offload, and no larger receive buffers for sockets. Fast transfers lose some
-  packets even on one machine; QUIC sends them again, at some cost in speed.
+- Datagrams go to and from the kernel one at a time, where upstream hands over many at once. On a fast
+  network, bulk transfers therefore run at about half of upstream's speed. Over a link with a round trip of
+  40 ms the two were equally fast.
+- No ECN, and no larger receive buffers for sockets. Fast transfers lose some packets even on one machine;
+  QUIC sends them again.
 - Only the machine's IPv4 addresses can be listed, so IPv6 addresses are known only as others see them.
 - Changes of the network are noticed by looking every two seconds, and the router's address is a guess.
 - Connections to relays and other HTTPS servers use classical key exchange, and relays are shown who we

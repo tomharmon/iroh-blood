@@ -91,7 +91,7 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
     let .Ok(sockets) = move handover.try_recv() else { return }
     let perch = Perch.at(endpoint, .Driver)
     let sources = sockets.watch(mut perch.slot) catch { std.sys.IoError { .. } => [] }
-    let arrived: Vec<(iroh.base.IpPort, Vec<u8>)> = []
+    let arrived = Arrivals.new()
     loop {
         let departing: Vec<(iroh.base.IpPort, Vec<u8>)> = []
         let is_busy = false
@@ -101,12 +101,12 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
         let key_log: Vec<str> = []
         Iroh.with { mut s =>
             let turn = s.turn(endpoint, arrived)
-            departing = turn.departing.clone()
+            departing = std.mem.take(mut turn.departing)
             is_busy = turn.is_busy
             is_done = turn.is_done
             renew = turn.renew
             wake_at = turn.wake_at
-            key_log = turn.key_log.clone()
+            key_log = std.mem.take(mut turn.key_log)
         }
         for line in key_log { Hooks.log_key(line) }
         for d in departing { let _ = sockets.send(d.0, d.1) }
@@ -118,7 +118,6 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
             let bound = sockets.addrs()
             Iroh.with { mut s => s.rebound(endpoint, bound) }
         }
-        arrived.clear()
         sockets.receive(mut arrived, BATCH)
         if !arrived.is_empty() || is_busy { continue }
         let deadline: Option<u64> = if wake_at is .Some(t) { .Some(t * 1_000) } else { .None }
@@ -142,16 +141,16 @@ struct Turn {
 }
 
 /// Hands an endpoint what arrived, and lets it do whatever is due.
-fn State.turn(mut s: State, endpoint: u64, arrived: Vec<(iroh.base.IpPort, Vec<u8>)>) -> Turn {
+fn State.turn(mut s: State, endpoint: u64, arrived: Arrivals) -> Turn {
     let out = Turn { departing: [], is_busy: false, is_done: true, renew: false, wake_at: .None, key_log: [] }
     let .Some(i) = s.nodes.index_of_opt(endpoint) else { return out }
     let .Some(key) = s.key(endpoint) else { return out }
     let now = now_us()
     s.nodes.with_value_mut(i) { mut n =>
-        for d in arrived { n.receive(now, .Ip(d.0), d.1, key) }
+        arrived.each { from, d => n.receive(now, .Ip(from), d, key) }
         n.on_timeout(now)
         out.is_busy = n.pump(now, BATCH)
-        while n.udp.pop_front() is .Some(d) { out.departing.push((d.0, d.1.clone())) }
+        while move n.udp.pop_front() is .Some(d) { out.departing.push(move d) }
         out.wake_at = n.next_timeout()
         out.key_log = std.mem.take(mut n.key_log)
         out.is_done = n.is_closing && n.is_idle()
