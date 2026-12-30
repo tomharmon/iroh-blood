@@ -2,9 +2,6 @@ namespace iroh.quic
 
 // What went missing: acknowledgements, loss detection and every timer (RFC 9002).
 
-/// Packets overtaken by this many later ones count as lost.
-priv const PACKET_THRESHOLD: u64 = 3
-
 /// Longest wait between two probes. Connections with short idle timeouts probe faster, to get
 /// several tries in before the timeout.
 priv const MAX_PROBE_GAP: u64 = 2_000_000
@@ -136,11 +133,12 @@ priv fn Connection.detect_losses(mut c: Connection, now: u64, si: u64) {
     let id = c.spaces[si].path
     let .Some(i) = c.path_index(id) else { return }
     let rtt = c.paths[i].reach.rtt
-    let patience = std.num.max(std.num.max(rtt.latest, rtt.get()) * 9 / 8, MILLIS)
+    let round = std.num.max(rtt.latest, rtt.get())
+    let patience = std.num.max((round.to_f64() * c.config.time_threshold).to_u64(), MILLIS)
     let lost: Vec<u64> = []
     let next: Option<u64> = .None
     c.spaces[si].sent.for_each_range(.Unbounded, .Excluded { value: top }) { n, p =>
-        if n + PACKET_THRESHOLD <= top || p.at + patience <= now {
+        if n + c.config.packet_threshold <= top || p.at + patience <= now {
             lost.push(n)
         } else {
             next = .Some(std.num.min(next ?? std.u64.MAX, p.at + patience))
@@ -159,7 +157,7 @@ priv fn Connection.detect_losses(mut c: Connection, now: u64, si: u64) {
         c.paths[i].stats.lost_packets += 1
         c.paths[i].stats.lost_bytes += p.size
         if c.paths[i].reach.epoch == p.epoch {
-            if c.paths[i].reach.mtu.on_lost(now, n, p.size) { c.paths[i].reach.congestion.set_mtu(MIN_MTU) }
+            if c.paths[i].reach.mtu.on_lost(now, n, p.size) { c.paths[i].reach.congestion.set_mtu(c.paths[i].reach.mtu.current) }
             // A lost MTU probe says something about size, not about congestion.
             if !p.probe {
                 last_sent = .Some(p.at)
@@ -183,7 +181,7 @@ priv fn Connection.detect_losses(mut c: Connection, now: u64, si: u64) {
 /// Whether everything sent over a long stretch was lost (RFC 9002 section 7.6).
 priv fn Connection.is_persistent(c: Connection, si: u64, lost: Vec<u64>, i: u64) -> bool {
     if !c.paths[i].reach.rtt.measured { return false }
-    let span = 3 * c.pto(i, .OneRtt)
+    let span = c.config.persistent_congestion * c.pto(i, .OneRtt)
     let first: u64 = 0
     let from: u64 = 0
     for k in 0..lost.len() {

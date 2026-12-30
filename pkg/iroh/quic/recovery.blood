@@ -209,9 +209,17 @@ fn Pacer.delay(mut p: Pacer, now: u64, rtt: Rtt, window: u64, mtu: u64) -> Optio
 
 fn Pacer.spend(mut p: Pacer, bytes: u64) { p.tokens -= std.num.min(p.tokens, bytes) }
 
-/// What a connection does about larger packets.
+/// How large packets are. The figures are for what UDP carries.
 @derive(Copy)
 pub struct MtuOptions {
+    /// What to begin with. More than the default is only safe where every path is known to carry it.
+    pub initial: u64 = MIN_MTU
+    /// What to fall back to when larger packets no longer get through.
+    pub floor: u64 = MIN_MTU
+    /// Find out by trial whether a path carries more, up to `upper`.
+    pub searches: bool = true
+    /// Fill up packets that carry application data, so that their size says nothing about it.
+    pub pads: bool = false
     pub upper: u64 = 1452
     /// How long to rest between searches.
     pub interval: u64 = 600_000_000
@@ -244,8 +252,11 @@ struct MtuSearch {
 }
 
 fn MtuSearch.new(options: MtuOptions, peer_max: u64) -> MtuSearch {
+    // Every QUIC path has to carry the least.
+    let floor = std.num.max(options.floor, MIN_MTU)
+    let start = std.num.max(options.initial, floor)
     MtuSearch {
-        current: MIN_MTU, options, peer_max, lower: MIN_MTU, upper: MIN_MTU, probe: .None, probe_number: .None
+        current: start, options: MtuOptions { floor, ..options }, peer_max, lower: start, upper: start, probe: .None, probe_number: .None
         lost: 0, resume: 0, searching: false, suspicious: 0, last_lost: .None, delivered: 0
     }
 }
@@ -306,11 +317,11 @@ fn MtuSearch.on_lost(mut m: MtuSearch, now: u64, number: u64, size: u64) -> bool
     }
     let same_burst = if m.last_lost is .Some(last) { number == last + 1 } else { false }
     m.last_lost = .Some(number)
-    if size <= MIN_MTU || same_burst || number < m.delivered { return false }
+    if size <= m.options.floor || same_burst || number < m.delivered { return false }
     m.suspicious += 1
     if m.suspicious <= 3 { return false }
     m.suspicious = 0
-    m.current = MIN_MTU
+    m.current = m.options.floor
     m.searching = false
     m.probe = .None
     m.probe_number = .None

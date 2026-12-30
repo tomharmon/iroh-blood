@@ -133,6 +133,9 @@ priv fn number_len(number: u64, acked: Option<u64>) -> u64 {
     if unacked < 1 << 7 { 1 } else if unacked < 1 << 15 { 2 } else if unacked < 1 << 23 { 3 } else { 4 }
 }
 
+/// The one bit of a 1-RTT packet's header that anyone may read to measure the round trip.
+priv const SPIN_BIT: u8 = 0x20
+
 /// What goes in front of an outgoing packet.
 priv struct OutHead {
     level: Level
@@ -142,6 +145,7 @@ priv struct OutHead {
     number: u64
     acked: Option<u64>
     key_phase: bool
+    spin: bool
     path: u32
 }
 
@@ -166,7 +170,7 @@ priv fn seal_packet(h: OutHead, frames: std.bytes.Bytes, min_len: u64, keys: Dir
     let bits: u8 = 0x40 | (n - 1).to_u8()
     match h.level {
         .OneRtt => {
-            out.push_byte(bits | (if h.key_phase { 0x04 } else { 0 }))
+            out.push_byte(bits | (if h.key_phase { 0x04 } else { 0 }) | (if h.spin { SPIN_BIT } else { 0 }))
             out.push_bytes(h.dcid.to_vec())
         }
         _ => {

@@ -31,6 +31,8 @@ struct TokenMint {
     order: std.VecDeque<SpentToken>
     /// Tokens issued at or before this time no longer count.
     floor: u64
+    /// How long a client may take to come back after a Retry.
+    retry_lifetime: u64 = RETRY_LIFETIME
 }
 
 struct SpentToken {
@@ -86,7 +88,7 @@ fn TokenMint.judge(mut m: TokenMint, now: u64, from: Route, token: [u8]) -> Toke
     let .Some(seen) = r.take(expected.len()) else { return if retry { .Broken } else { .Worthless } }
     let same = seen == expected.view_of()
     if retry {
-        if !same || age > RETRY_LIFETIME { return .Broken }
+        if !same || age > m.retry_lifetime { return .Broken }
         return if read_cid(mut r) is .Some(cid) { .Retried(cid) } else { .Broken }
     }
     if !same || age > TOKEN_LIFETIME || issued <= m.floor || !m.spent.insert(nonce.to_vec()) { return .Worthless }

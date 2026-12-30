@@ -23,7 +23,7 @@ priv fn stream_pair(limits: StreamLimits, seed: u64, loss: u64) -> StreamPair {
 priv fn carry(mut from: Streams, mut to: Streams, mut rng: std.rand.Rng, loss: u64) -> bool fails { TransportError } {
     let out = std.bytes.Bytes.new()
     let sent: Vec<SentFrame> = []
-    from.fill(mut out, 300, mut sent)
+    from.fill(0, true, mut out, 300, mut sent)
     if out.is_empty() { return false }
     assert(out.len() <= 300)
     let lost = rng.below(100) < loss
@@ -135,7 +135,7 @@ test "higher priority streams go first" {
     loop {
         let out = std.bytes.Bytes.new()
         let sent: Vec<SentFrame> = []
-        p.a.fill(mut out, 300, mut sent)
+        p.a.fill(0, true, mut out, 300, mut sent)
         if sent.is_empty() { break }
         for f in sent { if f is .Stream { id, start, end, fin } { order.push(id) } }
     }
@@ -188,4 +188,59 @@ test "range sets agree with a plain list" (seed: u64) {
         for i in 0..64 { assert(set.contains(i) == model[i]) }
         for i in 1..set.pieces() { assert(set.at(i - 1).end < set.at(i).start) }
     }
+}
+
+/// The streams in the next packets on a path, one entry per frame.
+priv fn order(mut s: Streams, path: u32, with_any: bool, packets: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for _ in 0..packets {
+        let out = std.bytes.Bytes.new()
+        let sent: Vec<SentFrame> = []
+        s.fill(path, with_any, mut out, 300, mut sent)
+        for f in sent { if f is .Stream { id, start: _, end: _, fin: _ } { ids.push(id) } }
+    }
+    ids
+}
+
+test "streams share the line or do not, as they are told" {
+    for fair in [true, false] {
+        let p = stream_pair(StreamLimits { fair }, 1, 0)
+        let ids: Vec<u64> = []
+        for _ in 0..3 {
+            let .Some(id) = p.a.open(.Uni) else { return assert(false) }
+            ids.push(id)
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2])
+        // More than two packets each.
+        for id in [c, a, b] { let _ = p.a.write(id, pattern(500))? }
+        if fair { assert(p.a.set_sharing(b, false)) } else { assert(p.a.set_sharing(a, true) && p.a.set_sharing(c, true)) }
+        let seen = order(mut p.a, 0, true, 9)
+        // `b` is done before the others start, and those alternate, beginning with who got in line first.
+        let rest = seen.view_of()[2..seen.len()].to_vec()
+        assert(seen[0] == b && seen[1] == b && !rest.contains(b) && rest.len() >= 4)
+        let (x, y) = if fair { (c, a) } else { (a, c) }
+        for i in 0..4 { assert(rest[i] == if i % 2 == 0 { x } else { y }) }
+    }
+}
+
+test "a stream sticks to its path" {
+    let p = stream_pair(StreamLimits {}, 1, 0)
+    let .Some(free) = p.a.open(.Uni) else { return assert(false) }
+    let .Some(stuck) = p.a.open(.Uni) else { return assert(false) }
+    let _ = p.a.write(stuck, pattern(900))?
+    assert(p.a.set_affinity(stuck, .Path(3)))
+    let _ = p.a.write(free, pattern(100))?
+    assert(p.a.has_pending(0) && p.a.has_pending(3))
+    assert(order(mut p.a, 0, true, 3) == [free].to_vec())
+    assert(!p.a.has_pending(0))
+    // Even as a mere backup, path 3 carries it.
+    assert(order(mut p.a, 3, false, 1) == [stuck].to_vec())
+    assert(p.a.set_affinity(stuck, .Nowhere))
+    assert(!p.a.has_pending(3) && order(mut p.a, 3, true, 1).is_empty())
+    let _ = p.a.write(stuck, pattern(10))?
+    assert(!p.a.has_pending(3))
+    assert(p.a.set_affinity(stuck, .Any))
+    assert(order(mut p.a, 0, true, 9) == [stuck, stuck, stuck].to_vec())
+    p.a.reset(stuck, 1)?
+    assert(order(mut p.a, 0, true, 2).is_empty())
 }

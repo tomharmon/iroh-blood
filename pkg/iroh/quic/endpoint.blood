@@ -11,6 +11,10 @@ pub struct EndpointOptions {
     pub seed: [u8; 32]
     /// Of how many servers to remember what makes connecting again faster.
     pub remembered_servers: u64 = 256
+    /// How many connection attempts may wait for a decision. Beyond that, new ones are ignored.
+    pub max_waiting: u64 = 4096
+    /// How long a client may take to come back after a Retry, in microseconds.
+    pub retry_lifetime: u64 = 15_000_000
 }
 
 /// Names a connection of an endpoint. Never reused.
@@ -47,8 +51,7 @@ priv struct Waiting {
     since: u64
 }
 
-/// Attempts that may await a decision, and datagrams kept for each.
-priv const MAX_WAITING: u64 = 4096
+/// Datagrams kept for each attempt that awaits a decision.
 priv const MAX_KEPT: u64 = 16
 /// An attempt nobody decided on is forgotten; the client has long given up.
 priv const MAX_WAIT: u64 = 30_000_000
@@ -90,6 +93,7 @@ pub struct Endpoint {
     priv replies: std.VecDeque<Transmit>
     priv last_reset: u64
     priv remembered_servers: u64
+    priv max_waiting: u64
     priv keepsakes: std.OrderedMap<iroh.base.EndpointId, Keepsakes>
     priv events: Vec<EndpointEvent>
 }
@@ -99,12 +103,13 @@ pub fn Endpoint.new(o: EndpointOptions) -> Endpoint {
     let reset_key = rng.block32()
     let vault = TicketVault.new(rng.block32())
     let mint = token_mint(rng.block32())
+    mint.retry_lifetime = o.retry_lifetime
     Endpoint {
         config: o.config.clone(), alpns: o.alpns.clone(), rng: move rng, reset_key, vault: move vault, mint: move mint
         connections: Map.new(), attic: std.OrderedMap.new(), next_id: 0, routes: Map.new(), starts: Map.new(), start_of: Map.new(), resets: Map.new()
         waiting: Map.new(), waiting_at: Map.new(), ready: std.VecDeque.new(), is_ready: Set.new()
         timers: std.BTreeMap.new(), timer_of: Map.new(), replies: std.VecDeque.new(), last_reset: 0
-        remembered_servers: o.remembered_servers, keepsakes: std.OrderedMap.new(), events: []
+        remembered_servers: o.remembered_servers, max_waiting: o.max_waiting, keepsakes: std.OrderedMap.new(), events: []
     }
 }
 
@@ -149,11 +154,11 @@ pub fn Endpoint.take_events(mut e: Endpoint) -> Vec<EndpointEvent> { std.mem.tak
 /// What a connection attempt says about itself.
 pub fn Endpoint.incoming(e: Endpoint, id: u64) -> Option<Incoming> {
     let .Some(w) = e.waiting.get_view(id) else { return .None }
-    .Some(Incoming { id, from: w.from, validated: w.validated, alpns: offered_protocols(w) })
+    .Some(Incoming { id, from: w.from, validated: w.validated, alpns: offered_protocols(w, e.config.crypto_buffer) })
 }
 
 /// Reads the client's protocols out of its first packets.
-priv fn offered_protocols(w: Waiting) -> Option<Vec<Vec<u8>>> {
+priv fn offered_protocols(w: Waiting, limit: u64) -> Option<Vec<Vec<u8>>> {
     let hello = Assembler.new()
     let read = try {
         let keys = initial_keys(.Server, w.dcid)?
@@ -162,13 +167,13 @@ priv fn offered_protocols(w: Waiting) -> Option<Vec<Vec<u8>>> {
             if head.kind != .Initial { continue }
             if open_long(d, head, keys.read, 0) is .Some(p) {
                 for f in read_frames(p.payload, .Initial)? {
-                    if f is .Crypto { offset, data } { if offset < CRYPTO_BUFFER { hello.insert(offset, data) } }
+                    if f is .Crypto { offset, data } { if offset < limit { hello.insert(offset, data) } }
                 }
             }
         }
     }
     if read.is_err() { return .None }
-    let message = hello.read(CRYPTO_BUFFER)
+    let message = hello.read(limit)
     if message.len() < 4 || message.len() < 4 + std.bytes.load_u24_be(message, 1).to_u64() { return .None }
     let alpns = try { alpns_of_hello(message)? }
     if move alpns is .Ok(list) { .Some(move list) } else { .None }
@@ -283,7 +288,7 @@ priv fn nonce12(mut rng: Drbg) -> [u8; 12] {
 priv fn Endpoint.reject(mut e: Endpoint, to: Route, dcid: Cid, scid: Cid, code: TransportCode) {
     let body = std.bytes.Bytes.new()
     Frame.Close { code: code.to_u64(), frame: 0, reason: [] }.encode(mut body)
-    let head = OutHead { level: .Initial, dcid: scid, scid: e.rng.cid(), token: [], number: 0, acked: .None, key_phase: false, path: 0 }
+    let head = OutHead { level: .Initial, dcid: scid, scid: e.rng.cid(), token: [], number: 0, acked: .None, key_phase: false, spin: false, path: 0 }
     let out = std.bytes.Bytes.new()
     let made = try { initial_keys(.Server, dcid)? }
     if made is .Ok(keys) {
@@ -354,7 +359,7 @@ priv fn Endpoint.on_newcomer(mut e: Endpoint, now: u64, from: Route, datagram: [
         e.keep_datagram(id, datagram)
         return
     }
-    if e.waiting.len() >= MAX_WAITING { return }
+    if e.waiting.len() >= e.max_waiting { return }
     // Only a packet that decrypts comes from someone who meant to speak QUIC to us.
     let made = try { initial_keys(.Server, head.dcid)? }
     let genuine = if made is .Ok(keys) { open_long(datagram, head, keys.read, 0).is_some() } else { false }

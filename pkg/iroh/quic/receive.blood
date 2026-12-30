@@ -166,6 +166,8 @@ priv fn Connection.on_packet(
             // An abandoned path gets no second chance to acknowledge.
             if eliciting && c.paths[i].abandoned { c.spaces[si].ack_at = .Some(now) }
             let newest = c.spaces[si].newest == .Some(p.number)
+            // The client turns the bit around, and so it flips once per round trip.
+            if newest && c.spins && level == .OneRtt { c.paths[i].spin = (p.first & SPIN_BIT != 0) != (c.side == .Client) }
             let counts = !probing || (c.multipath && !c.nat.on)
             let allowed = c.side == .Server && c.config.allow_migration && c.confirmed && !c.paths[i].abandoned
             if newest && counts && allowed && c.paths[i].reach.remote != from { c.migrate(now, i, from) }
@@ -514,11 +516,11 @@ priv fn Connection.on_crypto(
     mut c: Connection, now: u64, level: Level, offset: u64, data: [u8], key: iroh.base.SecretKey, mut vault: TicketVault
 ) fails { TransportError } {
     let slot = crypto_slot(level)
-    if offset + data.len() > c.crypto_in[slot].read_at + CRYPTO_BUFFER {
+    if offset + data.len() > c.crypto_in[slot].read_at + c.config.crypto_buffer {
         fail TransportError.new(.CryptoBufferExceeded, "too much handshake data out of order")
     }
     c.crypto_in[slot].insert(offset, data.to_vec())
-    let ready = c.crypto_in[slot].read(CRYPTO_BUFFER)
+    let ready = c.crypto_in[slot].read(c.config.crypto_buffer)
     if ready.is_empty() { return }
     c.tls.read(level, ready, key, mut vault, now / MILLIS) catch {
         TlsError { alert, why } => fail TransportError.new(.Crypto(alert), why)
@@ -636,6 +638,13 @@ priv fn shorter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// Both sides are proven.
 priv fn Connection.on_complete(mut c: Connection, now: u64) {
     c.phase = .Established
+    c.streams.all_proven()
+    if c.config.ack_wish is .Some(wish) {
+        if c.peer.min_ack_delay_us is .Some(least) {
+            let max_delay_us = std.num.max(wish.max_delay ?? c.peer_ack_delay(), least)
+            c.control.push(.AckFrequency { seq: 0, threshold: wish.threshold, max_delay_us, reordering: wish.reordering })
+        }
+    }
     c.events.push(.Connected)
     if c.path_index(0) is .Some(i) {
         c.paths[i].reach.validated = true

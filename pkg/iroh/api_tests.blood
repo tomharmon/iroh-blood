@@ -73,6 +73,7 @@ test "a second connection starts without waiting" {
                 s2.finish()?
                 assert r2.read_to_end(10)? == b"two".to_vec()
                 assert early.wait_handshake()?
+                assert early.stats().sent_datagrams > 0 && early.stats().rtt > 0
                 assert second.wait()?.remote_id() == .Some(server.id())
             }
         }
@@ -150,9 +151,13 @@ test "streams are reset, stopped and closed under one's hands" {
                 assert up.wait_done()? == .Some(5)
                 assert (try up.write(b"more")) is .Err(.Stopped(5))
                 let cut = c.accept_uni()?
+                assert !cut.is_early()
+                assert cut.wait_reset()? == .Some(6)
                 assert (try cut.read_to_end(100)) is .Err(.Reset(6))
                 let long = c.accept_uni()?
+                assert long.wait_reset()? is .None
                 assert (try long.read_exact(3)) == .Ok(b"abc".to_vec())
+                assert long.taken() == .Some(3)
                 assert (try long.read_to_end(2)) is .Err(.TooLong)
                 let end = try c.accept_bi()
                 assert end is .Err(.Lost(.Remote { code: 9, reason: _ }))
@@ -279,6 +284,32 @@ test "an endpoint with nothing to do does nothing" {
             while iroh.net.now_ns() < until && perch.wait([], .Some(until)) { wakes += 1 }
             perch.leave()
             must(wakes < 10, "woken $wakes times")
+        }
+    }
+}
+
+test "a stream is held back, and let go by a path of choice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            scope {
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(local_addr(server), b"echo")?
+                let (held, back) = c.open_bi()?
+                held.set_affinity(.Nowhere)
+                held.write(b"wait")?
+                let (free, answer) = c.open_bi()?
+                free.write(b"go")?
+                free.finish()?
+                assert answer.read_to_end(10)? == b"go".to_vec()
+                assert back.taken() == .Some(0)
+                held.set_affinity(.Path(c.paths()[0].id))
+                held.finish()?
+                assert back.read_to_end(10)? == b"wait".to_vec()
+            }
         }
     }
 }

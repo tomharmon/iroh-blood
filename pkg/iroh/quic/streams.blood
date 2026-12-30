@@ -185,6 +185,29 @@ fn Assembler.read_any(mut a: Assembler, max: u64) -> Option<(u64, Vec<u8>)> {
     .Some((at, move chunk))
 }
 
+/// By which paths a stream may be sent.
+@derive(Copy, Eq, Show)
+pub enum Affinity {
+    /// Whichever the connection uses.
+    Any
+    /// Only the one with this number, even if the connection would rather use another. If that is no
+    /// longer open, nothing is sent.
+    Path(u32)
+    /// None: what is written stays here for now. It still takes up room in the send window that all
+    /// streams share.
+    Nowhere
+}
+
+/// A place in line. The lowest goes first: by priority, then those who do not share before those who do.
+@derive(Copy, Eq, Ord)
+priv struct Turn {
+    /// The priority below zero, and so in reverse.
+    rank: i64
+    shares: bool
+    /// Whoever has waited longest, or was opened first.
+    at: u64
+}
+
 priv struct SendStream {
     buffer: SendBuffer
     priority: i64
@@ -197,8 +220,11 @@ priv struct SendStream {
     fin_acked: bool
     reset: Option<u64>
     stopped: Option<u64>
-    /// Already waiting in the send queue.
-    queued: bool
+    affinity: Affinity
+    /// Takes turns with others of the same priority.
+    shares: bool
+    /// Its place in line, while it waits to send.
+    turn: Option<Turn>
     /// A write was refused, so the application waits to hear of room.
     wants_room: bool
 }
@@ -214,6 +240,8 @@ priv struct RecvStream {
     reset: Option<u64>
     /// We asked the peer to stop.
     stopped: Option<u64>
+    /// Opened before the peer had proven who it is.
+    early: bool
 }
 
 @derive(Copy)
@@ -226,6 +254,9 @@ pub struct StreamLimits {
     pub receive_window: u64 = VARINT_MAX
     /// How much may be written but unacknowledged.
     pub send_window: u64 = 10_000_000
+    /// Whether streams of the same priority take turns, or are sent one after the other. Each stream can
+    /// have it its own way, see `Streams.set_sharing`.
+    pub fair: bool = true
 }
 
 pub struct Streams {
@@ -254,10 +285,16 @@ pub struct Streams {
     /// Bytes the application consumed or gave up on.
     priv used_in: u64
     /// Streams with something to send, best priority first and in turn within one priority.
-    priv queue: std.BTreeMap<i64, std.VecDeque<u64>>
+    priv queue: std.BTreeMap<Turn, u64>
+    /// The same for streams that go by one path only.
+    priv bound: Map<u32, std.BTreeMap<Turn, u64>>
+    /// Counts the places given out.
+    priv serial: u64
     priv control: Vec<Frame>
     priv want_max_data: bool
     priv want_max_streams: [bool; 2]
+    /// The peer has proven who it is.
+    priv proven: bool
     priv events: Vec<StreamEvent>
     /// Why the peer stopped streams that are gone since, for an application that asks late.
     priv stop_codes: std.OrderedMap<u64, u64>
@@ -289,9 +326,12 @@ pub fn Streams.new(side: Side, limits: StreamLimits) -> Streams {
         got_in: 0
         used_in: 0
         queue: std.BTreeMap.new()
+        bound: Map.new()
+        serial: 0
         control: []
         want_max_data: false
         want_max_streams: [false, false]
+        proven: false
         events: []
         stop_codes: std.OrderedMap.new()
     }
@@ -330,12 +370,12 @@ priv fn Streams.add_halves(mut s: Streams, id: u64) {
     if ours || stream_dir(id) == .Bi {
         s.sending.insert(id, SendStream {
             buffer: SendBuffer.new(), priority: 0, max: s.initial_send_max(id), fin: false, fin_pending: false
-            fin_acked: false, reset: .None, stopped: .None, queued: false, wants_room: false
+            fin_acked: false, reset: .None, stopped: .None, affinity: .Any, shares: s.limits.fair, turn: .None, wants_room: false
         })
     }
     if !ours || stream_dir(id) == .Bi {
         s.receiving.insert(id, RecvStream {
-            data: Assembler.new(), max: s.limits.stream_window, highest: 0, size: .None, reset: .None, stopped: .None
+            data: Assembler.new(), max: s.limits.stream_window, highest: 0, size: .None, reset: .None, stopped: .None, early: !s.proven
         })
     }
 }
@@ -433,7 +473,25 @@ priv fn Streams.send_reset(mut s: Streams, id: u64) {
 }
 
 pub fn Streams.set_priority(mut s: Streams, id: u64, priority: i64) -> bool {
-    s.sending.modify(id) { mut v => v.priority = priority }
+    s.reorder(id) { mut v => v.priority = priority }
+}
+
+/// Changes something that decides over a stream's place in line. False if the stream is over.
+priv fn Streams.reorder(mut s: Streams, id: u64, act: |mut SendStream| -> ()) -> bool {
+    let was_waiting = s.dequeue(id)
+    let found = s.sending.modify(id, act)
+    let has_data = if s.sending.get_view(id) is .Some(v) { v.reset.is_none() && (v.buffer.has_pending() || v.fin_pending) } else { false }
+    if was_waiting || has_data { s.enqueue(id) }
+    found
+}
+
+/// Whether a stream takes turns with others of its priority. Those that do not go first, in the order
+/// they were opened.
+pub fn Streams.set_sharing(mut s: Streams, id: u64, shares: bool) -> bool { s.reorder(id) { mut v => v.shares = shares } }
+
+/// Has a stream sent only by certain paths. What is under way already is not called back.
+pub fn Streams.set_affinity(mut s: Streams, id: u64, affinity: Affinity) -> bool {
+    s.reorder(id) { mut v => v.affinity = affinity }
 }
 
 pub fn Streams.priority(s: Streams, id: u64) -> Option<i64> {
@@ -452,29 +510,54 @@ priv fn Streams.why_gone(s: Streams, id: u64) -> WriteError {
 /// Whether the sending half still exists: not yet fully acknowledged, nor reset.
 pub fn Streams.is_sending(s: Streams, id: u64) -> bool { s.sending.contains(id) }
 
+/// Has a stream with something to send wait for its turn.
 priv fn Streams.enqueue(mut s: Streams, id: u64) {
     let .Some(i) = s.sending.index_of_opt(id) else { return }
     let stream = s.sending.values_view()[i]
-    if stream.queued { return }
-    // Sorted ascending, so the highest priority must come out lowest.
-    let rank = -stream.priority
-    s.sending.with_value_mut(i) { mut v => v.queued = true }
-    let turn = s.queue.remove(rank) ?? std.VecDeque.new()
-    turn.push_back(id)
-    s.queue.insert(rank, move turn)
+    if stream.turn.is_some() { return }
+    s.serial += 1
+    let turn = Turn { rank: -1 - stream.priority, shares: stream.shares, at: if stream.shares { s.serial } else { id } }
+    match stream.affinity {
+        .Any => s.queue.insert(turn, id)
+        .Path(path) => {
+            let line = s.bound.remove(path) ?? std.BTreeMap.new()
+            line.insert(turn, id)
+            s.bound.insert(path, move line)
+        }
+        .Nowhere => return
+    }
+    s.sending.with_value_mut(i) { mut v => v.turn = .Some(turn) }
 }
 
-priv fn Streams.next_queued(mut s: Streams) -> Option<u64> {
-    while s.queue.pop_first() is .Some(entry) {
-        let (rank, turn) = entry
-        let next = turn.pop_front()
-        if !turn.is_empty() { s.queue.insert(rank, move turn) }
-        if next is .Some(id) {
-            let _ = s.sending.modify(id) { mut v => v.queued = false }
-            return .Some(id)
+/// Takes a stream out of the line it waits in. True if it did.
+priv fn Streams.dequeue(mut s: Streams, id: u64) -> bool {
+    let .Some(i) = s.sending.index_of_opt(id) else { return false }
+    let .Some(turn) = s.sending.values_view()[i].turn else { return false }
+    let affinity = s.sending.values_view()[i].affinity
+    s.sending.with_value_mut(i) { mut v => v.turn = .None }
+    if affinity is .Path(path) {
+        let _ = s.bound.modify(path) { mut line => { let _ = line.remove(turn) } }
+        let is_over = if s.bound.get_view(path) is .Some(line) { line.is_empty() } else { false }
+        if is_over { let _ = s.bound.remove(path) }
+    } else { let _ = s.queue.remove(turn) }
+    true
+}
+
+/// The stream whose turn it is on a path. Those that may use any path count only with `with_any`.
+priv fn Streams.next_queued(mut s: Streams, path: u32, with_any: bool) -> Option<u64> {
+    let best: Option<(Turn, u64)> = if with_any { s.queue.first_key_value_cloned() } else { .None }
+    if s.bound.get_view(path) is .Some(line) {
+        if line.first_key_value_cloned() is .Some(own) {
+            let is_better = if best is .Some(b) { own.0 < b.0 } else { true }
+            if is_better { best = .Some(own) }
         }
     }
-    .None
+    let .Some(b) = best else { return .None }
+    if s.dequeue(b.1) { return .Some(b.1) }
+    // It is gone, and left its place in line behind.
+    let _ = s.queue.remove(b.0)
+    let _ = s.bound.modify(path) { mut line => { let _ = line.remove(b.0) } }
+    s.next_queued(path, with_any)
 }
 
 /// Reads up to `max` bytes in order.
@@ -502,6 +585,33 @@ pub fn Streams.read(mut s: Streams, id: u64, max: u64) -> ReadOutcome {
     s.consumed(id, out.len())
     .Data(move out)
 }
+
+/// How far a stream has come, without reading any of it.
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    Incomplete
+    /// All of it is here.
+    Complete
+    /// The peer gave it up, with this code.
+    Reset(u64)
+    /// It is over: read to its end, or stopped by us.
+    Gone
+}
+
+pub fn Streams.arrival(s: Streams, id: u64) -> Arrival {
+    let .Some(v) = s.receiving.get_view(id) else { return .Gone }
+    if v.stopped.is_some() { return .Gone }
+    if v.reset is .Some(code) { return .Reset(code) }
+    if v.size == .Some(v.data.taken + v.data.held) { .Complete } else { .Incomplete }
+}
+
+/// How much of a stream was read, or `.None` once it is over.
+pub fn Streams.taken(s: Streams, id: u64) -> Option<u64> { if s.receiving.get_view(id) is .Some(v) { .Some(v.data.taken) } else { .None } }
+
+/// Whether a stream was opened before the peer had proven who it is. False once it is over.
+pub fn Streams.is_early(s: Streams, id: u64) -> bool { if s.receiving.get_view(id) is .Some(v) { v.early } else { false } }
+
+fn Streams.all_proven(mut s: Streams) { s.proven = true }
 
 /// Reads the earliest chunk that arrived, with its offset, without waiting for gaps to fill.
 /// `.None` when nothing is waiting. From then on `read` only tells how the stream ended.
@@ -562,6 +672,7 @@ priv fn Streams.drop_receiving(mut s: Streams, id: u64) {
 }
 
 priv fn Streams.drop_sending(mut s: Streams, id: u64) {
+    let _ = s.dequeue(id)
     if s.sending.contains(id) {
         if s.stopped(id) is .Some(code) {
             s.stop_codes.insert(id, code)
@@ -588,6 +699,16 @@ pub fn Streams.set_limit(mut s: Streams, dir: Dir, max: u64) {
     if max > old {
         s.peer_may_open[slot] = s.peer_may_open[slot] + (max - old)
         s.want_max_streams[slot] = true
+    }
+}
+
+/// Changes how much may arrive unread across all streams.
+pub fn Streams.set_receive_window(mut s: Streams, window: u64) {
+    let old = s.limits.receive_window
+    s.limits.receive_window = window
+    if window > old {
+        s.max_in = std.num.min(s.max_in.saturating_add(window - old), VARINT_MAX)
+        s.want_max_data = true
     }
 }
 
@@ -724,12 +845,18 @@ fn Streams.on_max_streams(mut s: Streams, dir: Dir, max: u64) fails { TransportE
 
 // What goes out.
 
-fn Streams.has_pending(s: Streams) -> bool {
-    !s.queue.is_empty() || !s.control.is_empty() || s.want_max_data || s.want_max_streams[0] || s.want_max_streams[1]
+fn Streams.has_pending(s: Streams, path: u32) -> bool {
+    !s.queue.is_empty() || s.bound.contains(path) || !s.control.is_empty() || s.want_max_data || s.want_max_streams[0] || s.want_max_streams[1]
 }
 
-/// Appends frames to `out` until it would pass `limit` bytes, noting each in `sent`.
-fn Streams.fill(mut s: Streams, mut out: std.bytes.Bytes, limit: u64, mut sent: Vec<SentFrame>) {
+/// Appends frames to `out` until it would pass `limit` bytes, noting each in `sent`. Without `with_any`,
+/// only what has to go by this very path.
+fn Streams.fill(mut s: Streams, path: u32, with_any: bool, mut out: std.bytes.Bytes, limit: u64, mut sent: Vec<SentFrame>) {
+    if with_any { s.fill_control(mut out, limit, mut sent) }
+    s.fill_data(path, with_any, mut out, limit, mut sent)
+}
+
+priv fn Streams.fill_control(mut s: Streams, mut out: std.bytes.Bytes, limit: u64, mut sent: Vec<SentFrame>) {
     // The longest control frame here is three varints and a type.
     if s.want_max_data && out.len() + 9 <= limit {
         s.want_max_data = false
@@ -754,9 +881,12 @@ fn Streams.fill(mut s: Streams, mut out: std.bytes.Bytes, limit: u64, mut sent: 
             _ => {}
         }
     }
+}
+
+priv fn Streams.fill_data(mut s: Streams, path: u32, with_any: bool, mut out: std.bytes.Bytes, limit: u64, mut sent: Vec<SentFrame>) {
     let again: Vec<u64> = []
     while out.len() + 20 < limit {
-        let .Some(id) = s.next_queued() else { break }
+        let .Some(id) = s.next_queued(path, with_any) else { break }
         let .Some(i) = s.sending.index_of_opt(id) else { continue }
         if s.sending.values_view()[i].reset.is_some() { continue }
         let room = limit - out.len()

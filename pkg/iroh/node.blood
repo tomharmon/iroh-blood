@@ -139,6 +139,8 @@ struct NodeOptions {
     has_relays: bool = true
     custom: Vec<u64> = []
     remembered_servers: u64 = 256
+    max_waiting: u64 = 4096
+    retry_lifetime: u64 = 15_000_000
 }
 
 struct Node {
@@ -192,7 +194,7 @@ fn Node.new(o: NodeOptions) -> Node {
     let custom: Map<u64, std.VecDeque<(iroh.base.CustomAddr, Vec<u8>)>> = Map.new()
     for t in o.custom { custom.insert(t, std.VecDeque.new()) }
     Node {
-        id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed, remembered_servers: o.remembered_servers })
+        id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed, remembered_servers: o.remembered_servers, max_waiting: o.max_waiting, retry_lifetime: o.retry_lifetime })
         places: Places.new(), remotes: Map.new(), links: Map.new(), soundings: Map.new(), direct: [], home: .None, lines: Map.new()
         policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
         udp: std.VecDeque.new(), custom: move custom, custom_addrs: Map.new(), visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []

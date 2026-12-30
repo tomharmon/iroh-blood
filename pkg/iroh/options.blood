@@ -86,6 +86,10 @@ pub struct Options {
     pub transports: Vec<u64> = []
     /// Of how many endpoints to remember what lets us connect to them again without a round trip.
     pub remembered_servers: u64 = 256
+    /// How many connection attempts may wait to be accepted. Beyond that, new ones are ignored.
+    pub max_waiting: u64 = 4096
+    /// How long others may take to come back after `Incoming.retry`, in microseconds.
+    pub retry_lifetime: u64 = 15_000_000
     /// How to pick the path to use among those that are open.
     pub path_policy: PathPolicy = PathPolicy {}
 }

@@ -34,7 +34,7 @@ pub struct QuicConfig {
     /// How many candidate addresses to track for NAT traversal, which also needs multipath.
     pub nat_addresses: Option<u8> = .Some(32)
     pub initial_rtt: u64 = 333_000
-    pub mtu: Option<MtuOptions> = .Some(MtuOptions {})
+    pub mtu: MtuOptions = MtuOptions {}
     pub congestion: CongestionAlgorithm = .Cubic
     /// Bytes of unread datagrams to hold; `.None` refuses datagrams.
     pub datagram_receive_buffer: Option<u64> = .Some(1_250_000)
@@ -45,12 +45,33 @@ pub struct QuicConfig {
     pub learn_addresses: bool = false
     /// Whether a client's address may change under a running connection.
     pub allow_migration: bool = true
+    /// A packet counts as lost once this many later ones have arrived,
+    pub packet_threshold: u64 = 3
+    /// or any later one, and this many round trips have passed.
+    pub time_threshold: f64 = 1.125
+    /// Losing everything for this many probe timeouts means starting over with a small window.
+    pub persistent_congestion: u64 = 3
+    /// Ask the peer to acknowledge less often, if it knows how.
+    pub ack_wish: Option<AckWish> = .None
+    /// How many handshake bytes may wait for a gap to fill.
+    pub crypto_buffer: u64 = 16_384
+    /// Let the network measure the round trip by a bit that flips with each. One connection in eight does
+    /// not in any case, so that nobody can tell who has turned it off.
+    pub spin: bool = true
     /// Give away the connection's keys by `Event.KeyLog`, for debugging.
     pub log_keys: bool = false
 }
 
-/// How many handshake bytes may wait for a gap to fill.
-priv const CRYPTO_BUFFER: u64 = 16_384
+/// How we would like our packets acknowledged.
+@derive(Copy)
+pub struct AckWish {
+    /// How many may arrive without an answer.
+    pub threshold: u64 = 1
+    /// The longest an answer may take, in microseconds; `.None` for what the peer said it would take.
+    pub max_delay: Option<u64> = .None
+    /// How far out of order one has to be for an answer at once. 0 for never.
+    pub reordering: u64 = 2
+}
 
 /// Connection IDs we keep in reserve per path.
 priv const REMOTE_CID_LIMIT: u64 = 5

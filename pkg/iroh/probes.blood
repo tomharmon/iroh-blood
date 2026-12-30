@@ -23,7 +23,7 @@ fn Node.sound(mut n: Node, now: u64, relay: iroh.base.RelayUrl, to: iroh.base.Ip
     if n.is_closing { return }
     let config = iroh.quic.QuicConfig {
         streams: iroh.quic.StreamLimits { max_bidi: 0, max_uni: 0 }, idle_timeout: .Some(35_000_000), keep_alive: .Some(25_000_000), max_paths: .None
-        nat_addresses: .None, initial_rtt: 111_000, mtu: .None, datagram_receive_buffer: .None, learn_addresses: true
+        nat_addresses: .None, initial_rtt: 111_000, mtu: iroh.quic.MtuOptions { searches: false }, datagram_receive_buffer: .None, learn_addresses: true
     }
     let id = n.quic.connect(now, .Ip(to), .Host(relay.host().to_owned()), [std.bytes.of_str(QAD_ALPN)], .Some(config))
     n.soundings.insert(id.raw, Sounding { relay: relay.clone(), is_v6: to.is_v6(), proof: .None })

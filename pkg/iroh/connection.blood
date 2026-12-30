@@ -322,6 +322,19 @@ fn Connection.await_stream(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iro
     fail .Interrupted
 }
 
+/// Changes how much may arrive on all streams together before we read it.
+pub fn Connection.set_receive_window(c: Connection, bytes: u64) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(c) { mut q, _ => q.streams.set_receive_window(bytes) } } }
+}
+
+/// What all paths did together since the beginning. The round trip and whatever else describes one path
+/// only is that of the best one.
+pub fn Connection.stats(c: Connection) -> iroh.quic.PathStats needs { Iroh } {
+    let out = iroh.quic.PathStats {}
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.stats() } }
+    out
+}
+
 /// Changes how many streams of a kind the other side may have open at once.
 pub fn Connection.set_max_streams(c: Connection, dir: iroh.quic.Dir, max: u64) needs { Iroh } {
     Iroh.with { mut s => { let _ = s.work(c) { mut q, _ => q.streams.set_limit(dir, max) } } }
@@ -428,6 +441,29 @@ pub fn SendStream.wait_done(w: SendStream) -> Option<u64> needs { Iroh, std.sys.
     } catch { Interrupted {} => fail .Interrupted }
     if why is .Some(x) { fail .Lost(x.clone()) }
     code
+}
+
+/// Has the stream sent only by certain paths of the connection, see `Connection.paths`. What is under way
+/// already stays so.
+///
+/// If the path closes, the stream waits until you choose another. Better not to open a stream at all
+/// while the path you want is not there: what waits takes up the room that all streams of the
+/// connection share.
+pub fn SendStream.set_affinity(w: SendStream, affinity: iroh.quic.Affinity) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(w.connection) { mut q, _ => { let _ = q.streams.set_affinity(w.id, affinity) } } } }
+}
+
+/// Whether to take turns with other streams of the same priority. Those that do not go first, one after
+/// the other. `StreamLimits.fair` says how streams start.
+pub fn SendStream.set_sharing(w: SendStream, shares: bool) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(w.connection) { mut q, _ => { let _ = q.streams.set_sharing(w.id, shares) } } } }
+}
+
+/// `.None` once the stream is over.
+pub fn SendStream.priority(w: SendStream) -> Option<i64> needs { Iroh } {
+    let out: Option<i64> = .None
+    Iroh.with { mut s => if s.connection(w.connection) is .Some(q) { out = q.streams.priority(w.id) } }
+    out
 }
 
 /// Streams of higher priority get to send first. All start at 0.
@@ -548,6 +584,45 @@ pub fn RecvStream.read_unordered(r: RecvStream, max: u64) -> Option<(u64, Vec<u8
     } catch { Interrupted {} => fail .Interrupted }
     if failure is .Some(f) { fail f.clone() }
     got
+}
+
+/// Waits, without reading anything, until all of the stream is here or the other side has given it up.
+/// Answers the code in the second case.
+pub fn RecvStream.wait_reset(r: RecvStream) -> Option<u64> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let c = r.connection
+    let code: Option<u64> = .None
+    let why: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: r.id }, .None) { mut s =>
+        let arrival: iroh.quic.Arrival = if s.connection(c) is .Some(q) { q.streams.arrival(r.id) } else { .Incomplete }
+        match arrival {
+            .Complete | .Gone => return true
+            .Reset(n) => {
+                code = .Some(n)
+                return true
+            }
+            .Incomplete => {}
+        }
+        why = s.ending(c)
+        why.is_some()
+    } catch { Interrupted {} => fail .Interrupted }
+    if why is .Some(x) { fail .Lost(x.clone()) }
+    code
+}
+
+/// How many bytes were read so far. `.None` once the stream is over.
+pub fn RecvStream.taken(r: RecvStream) -> Option<u64> needs { Iroh } {
+    let out: Option<u64> = .None
+    Iroh.with { mut s => if s.connection(r.connection) is .Some(q) { out = q.streams.taken(r.id) } }
+    out
+}
+
+/// Whether the stream was opened before the other side had proven who it is. What it says may then have
+/// been recorded and sent again by someone else. Ask before reading to the end, after which this is
+/// forgotten.
+pub fn RecvStream.is_early(r: RecvStream) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => if s.connection(r.connection) is .Some(q) { out = q.streams.is_early(r.id) } }
+    out
 }
 
 /// Tells the other side to send no more, and the code to its application.

@@ -184,6 +184,8 @@ struct Path {
     observed: Option<iroh.base.IpPort>
     observed_seq: Option<u64>
     stats: PathStats
+    /// How the spin bit of the next packet is.
+    spin: bool
 }
 
 pub struct PathStats {
@@ -203,9 +205,9 @@ pub struct PathStats {
 priv fn new_reach(config: QuicConfig, remote: Route, epoch: u64, peer_max: u64) -> Reach {
     Reach {
         remote, validated: false, received: 0, sent: 0, peer_chose: false, rtt: Rtt.assume(config.initial_rtt)
-        congestion: Congestion.new(config.congestion, MIN_MTU)
+        congestion: Congestion.new(config.congestion, std.num.max(std.num.max(config.mtu.initial, config.mtu.floor), MIN_MTU))
         pacer: Pacer { tokens: 10 * MIN_MTU, refilled: 0 }
-        mtu: MtuSearch.new(config.mtu ?? MtuOptions { upper: MIN_MTU }, peer_max)
+        mtu: MtuSearch.new(config.mtu, peer_max)
         in_flight: 0, epoch, app_limited: false, want_challenge: false, asked: [], ask_at: .None, ask_tries: 0
     }
 }
@@ -216,7 +218,7 @@ priv fn new_path(config: QuicConfig, id: u32, now: u64, move reach: Reach) -> Pa
         answers: [], pto_count: 0, last_sent: now, pace_at: .None, idle_timeout: config.path_idle_timeout
         keep_alive: config.path_keep_alive, active_at: now, sending_counts: true, alive_at: now, backup: false
         status_seq: 0, want_status: false, peer_backup: false, peer_status_seq: .None, want_report: false
-        observed: .None, observed_seq: .None, stats: PathStats {}
+        observed: .None, observed_seq: .None, stats: PathStats {}, spin: false
     }
 }
 
@@ -225,6 +227,17 @@ fn Reach.allowance(r: Reach) -> u64 {
     if r.validated || !r.peer_chose { return std.u64.MAX }
     let cap = 3 * r.received
     cap - std.num.min(cap, r.sent)
+}
+
+/// Counts what another path did as well.
+fn PathStats.add(mut s: PathStats, other: PathStats) {
+    s.sent_datagrams += other.sent_datagrams
+    s.sent_bytes += other.sent_bytes
+    s.received_datagrams += other.received_datagrams
+    s.received_bytes += other.received_bytes
+    s.lost_packets += other.lost_packets
+    s.lost_bytes += other.lost_bytes
+    s.congestion_events += other.congestion_events
 }
 
 fn Path.snapshot(p: Path) -> PathStats {

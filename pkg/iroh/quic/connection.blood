@@ -184,6 +184,11 @@ pub struct Connection {
     priv active_at: u64
     priv sending_counts: bool
     priv alive_at: u64
+    /// What paths did that are gone.
+    priv past: PathStats
+    /// Whether we let the network see round trips by the spin bit, and how the bit stays if not.
+    priv spins: bool
+    priv still: bool
     priv events: Vec<Event>
     priv notes: Vec<RouteNote>
 }
@@ -227,8 +232,10 @@ priv fn blank(
     side: Side, config: QuicConfig, move rng: Drbg, move tls: Tls, mine: TransportParams, my_cid: Cid, dcid: Cid
     reset_key: [u8; 32], now: u64
 ) -> Connection {
+    let source = move rng
+    let dice = source.u64()
     Connection {
-        side, config: config.clone(), rng: move rng, reset_key, tls: move tls, phase: .Handshaking, confirmed: false, closed: .None
+        side, config: config.clone(), rng: move source, reset_key, tls: move tls, phase: .Handshaking, confirmed: false, closed: .None
         close_frame: .Padding, close_due: false, close_at: .None
         initial: .None, handshake: .None, early: .None, early_state: .Unused, app: .None, app_sealed: 0, app_in_use: false
         drop_old_key_at: .None
@@ -244,7 +251,7 @@ priv fn blank(
         multipath: false, max_path: mine.max_path_id ?? 0, peer_max_path: 0, retired_paths: RangeSet.new()
         cids_issued_to: 1, no_path_at: .None, next_epoch: 1, nat: new_nat(side)
         policy: DEFAULT_ACK_POLICY, next_report: 0, idle_timeout: config.idle_timeout, active_at: now
-        sending_counts: true, alive_at: now, events: [], notes: []
+        sending_counts: true, alive_at: now, past: PathStats {}, spins: config.spin && dice % 8 != 0, still: dice & 8 != 0, events: [], notes: []
     }
 }
 
@@ -559,6 +566,20 @@ fn Path.info(p: Path) -> PathInfo {
 
 pub fn Connection.paths(c: Connection) -> Vec<PathInfo> { c.paths.map { p => p.info() } }
 
+/// What all paths did together since the beginning. The round trip and what else describes a single path
+/// is that of the best one.
+pub fn Connection.stats(c: Connection) -> PathStats {
+    let out = PathStats { ..c.past }
+    if c.best_path() is .Some(i) {
+        let best = c.paths[i].snapshot()
+        out.rtt = best.rtt
+        out.congestion_window = best.congestion_window
+        out.mtu = best.mtu
+    }
+    for p in c.paths { out.add(p.stats) }
+    out
+}
+
 pub fn Connection.path(c: Connection, id: u32) -> Option<PathInfo> {
     if c.path_index(id) is .Some(i) { .Some(c.paths[i].info()) } else { .None }
 }
@@ -670,6 +691,8 @@ fn Connection.discard_path(mut c: Connection, id: u32) {
     }
     c.drop_remote_cids(id)
     c.events.push(.PathClosed { path: id, stats: c.paths[i].snapshot() })
+    let last = c.paths[i].stats.clone()
+    c.past.add(last)
     let _ = c.paths.try_remove(i)
 }
 

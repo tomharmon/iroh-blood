@@ -535,3 +535,54 @@ test "paths without an answer give up, and the connection with the last of them"
     assert(saw(w.client_events, { e => e is .PathAbandoned { path: 1, reason: .TimedOut } }))
     assert(id == 1 && w.client.is_established())
 }
+
+test "padded packets are all alike" {
+    let w = world(QuicConfig { mtu: MtuOptions { initial: 1300, floor: 1250, searches: false, pads: true } }, 1)
+    assert(w.connect())
+    let .Some(id) = w.client.streams.open(.Uni) else { return assert(false) }
+    let sizes: Vec<u64> = []
+    for n in [1u64, 700, 40] {
+        let _ = w.client.streams.write(id, pattern(n))?
+        while w.client.next_transmit(w.now) is .Some(t) {
+            sizes.push(t.bytes.len())
+            w.launch(true, t)
+        }
+    }
+    assert(sizes.len() == 3 && !sizes.any { n => n != 1300 })
+}
+
+test "a client that wants fewer acknowledgements gets fewer" {
+    let counts: Vec<u64> = []
+    for wishes in [false, true] {
+        let ack_wish: Option<AckWish> = if wishes { .Some(AckWish { threshold: 20, max_delay: .Some(100 * MILLIS), reordering: 0 }) } else { .None }
+        let w = world(QuicConfig { ack_wish }, 1)
+        assert(w.connect() && w.exchange(400_000, 60 * SECONDS))
+        let .Some(s) = w.server else { return assert(false) }
+        counts.push(s.stats().received_datagrams + w.client.stats().received_datagrams)
+        assert(w.client.stats().sent_bytes > 400_000)
+    }
+    assert(counts[1] < counts[0])
+}
+
+test "the spin bit flips once per round trip" {
+    let flips: Vec<u64> = []
+    for spin in [true, false] {
+        // Among eight connections one is expected to stay out of it, and with these seeds the first is in.
+        let w = world(QuicConfig { spin, mtu: MtuOptions { searches: false } }, 1)
+        assert(w.connect())
+        let .Some(id) = w.client.streams.open(.Uni) else { return assert(false) }
+        let bits: Vec<bool> = []
+        for _ in 0..10 {
+            let _ = w.client.streams.write(id, b"x")?
+            while w.client.next_transmit(w.now) is .Some(t) {
+                if t.bytes[0] & 0x80 == 0 { bits.push(t.bytes[0] & SPIN_BIT != 0) }
+                w.launch(true, t)
+            }
+            let _ = w.run(41 * MILLIS, { _ => false })
+        }
+        let n: u64 = 0
+        for i in 1..bits.len() { if bits[i] != bits[i - 1] { n += 1 } }
+        flips.push(n)
+    }
+    assert(flips[0] >= 3 && flips[1] == 0)
+}

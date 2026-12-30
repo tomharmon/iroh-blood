@@ -45,7 +45,7 @@ priv fn Connection.compose(mut c: Connection, now: u64) -> Option<Transmit> fail
         let t = c.compose_on(now, i)?
         if t.is_some() { return t }
     }
-    if c.confirmed && c.config.mtu.is_some() {
+    if c.confirmed && c.config.mtu.searches {
         for i in 0..c.paths.len() {
             let t = c.compose_mtu_probe(now, i)?
             if t.is_some() { return t }
@@ -57,11 +57,12 @@ priv fn Connection.compose(mut c: Connection, now: u64) -> Option<Transmit> fail
 /// The header of the next packet on a path.
 priv fn Connection.head_for(c: Connection, level: Level, id: u32, si: u64) -> Option<OutHead> {
     let .Some(r) = c.remote_cids.get_view(id) else { return .None }
+    let spin = if c.spins { if c.path_index(id) is .Some(i) { c.paths[i].spin } else { false } } else { c.still }
     let phase = if c.app is .Some(k) { k.phase } else { false }
     let token: Vec<u8> = if level == .Initial { c.token.clone() } else { [] }
     .Some(OutHead {
         level, dcid: r.active.cid, scid: c.my_cid, token: move token, number: c.spaces[si].next, acked: c.spaces[si].acked
-        key_phase: phase, path: id
+        key_phase: phase, spin, path: id
     })
 }
 
@@ -131,8 +132,7 @@ priv fn Connection.compose_aside(mut c: Connection, now: u64) -> Option<Transmit
 priv fn Connection.compose_mtu_probe(mut c: Connection, now: u64, i: u64) -> Option<Transmit> fails { TransportError } {
     let id = c.paths[i].id
     if c.paths[i].abandoned || !c.paths[i].reach.validated || c.spaces.is_empty() { return .None }
-    let .Some(options) = c.config.mtu else { return .None }
-    if c.paths[i].reach.in_flight + options.upper > c.paths[i].reach.congestion.window() { return .None }
+    if c.paths[i].reach.in_flight + c.config.mtu.upper > c.paths[i].reach.congestion.window() { return .None }
     let .Some(si) = c.space_index(.OneRtt, id) else { return .None }
     let .Some(h) = c.head_for(.OneRtt, id, si) else { return .None }
     let .Some(size) = c.paths[i].reach.mtu.next_probe(now) else { return .None }
@@ -232,7 +232,8 @@ priv fn Connection.compose_on(mut c: Connection, now: u64, i: u64) -> Option<Tra
     for d in move drafts {
         left -= 1
         let start = out.len()
-        let pad = if full && left == 0 && size >= FULL_SIZE { FULL_SIZE - std.num.min(start, FULL_SIZE) } else { 0 }
+        let hides = c.config.mtu.pads && d.eliciting && left == 0 && (d.head.level == .OneRtt || d.head.level == .ZeroRtt)
+        let pad = if hides { size - start } else if full && left == 0 && size >= FULL_SIZE { FULL_SIZE - std.num.min(start, FULL_SIZE) } else { 0 }
         c.seal(d.head, d.si, d.body, pad, mut out)?
         c.spaces[d.si].ack_sent()
         if d.head.level == .Handshake { handshook = true }
@@ -270,12 +271,12 @@ priv fn Connection.is_clear(mut c: Connection, now: u64, i: u64) -> bool {
     let rtt = c.paths[i].reach.rtt
     let wait = c.paths[i].reach.pacer.delay(now, rtt, window, mtu)
     // Waking up for the pacer is only worth it with something to send.
-    c.paths[i].pace_at = if c.has_backlog() { wait } else { .None }
+    c.paths[i].pace_at = if c.has_backlog(c.paths[i].id) { wait } else { .None }
     wait.is_none()
 }
 
-priv fn Connection.has_backlog(c: Connection) -> bool {
-    c.streams.has_pending() || !c.outbox.is_empty() || !c.control.is_empty() || c.crypto_out.any({ b => b.has_pending() })
+priv fn Connection.has_backlog(c: Connection, path: u32) -> bool {
+    c.streams.has_pending(path) || !c.outbox.is_empty() || !c.control.is_empty() || c.crypto_out.any({ b => b.has_pending() })
 }
 
 /// Fills a packet at `level` with what is due, or `.None` if nothing is.
@@ -356,7 +357,11 @@ priv fn Draft.add(mut d: Draft, limit: u64, frame: Frame) -> bool {
 
 priv fn Connection.draft_app(mut c: Connection, now: u64, i: u64, level: Level, limit: u64, duty: Duty, mut d: Draft) {
     if level == .OneRtt { c.draft_upkeep(now, i, limit, mut d) }
-    if duty is .Upkeep { return }
+    if duty is .Upkeep {
+        // Streams can insist on a path that is only standing by.
+        if c.paths[i].reach.validated { c.draft_streams(i, false, limit, mut d) }
+        return
+    }
     if level == .OneRtt {
         // Paths that are over can no longer acknowledge for themselves.
         for si in 0..c.spaces.len() {
@@ -400,8 +405,12 @@ priv fn Connection.draft_app(mut c: Connection, now: u64, i: u64, level: Level, 
             c.events.push(.DatagramRoom)
         }
     }
+    c.draft_streams(i, true, limit, mut d)
+}
+
+priv fn Connection.draft_streams(mut c: Connection, i: u64, with_any: bool, limit: u64, mut d: Draft) {
     let before = d.body.len()
-    c.streams.fill(mut d.body, limit, mut d.sent)
+    c.streams.fill(c.paths[i].id, with_any, mut d.body, limit, mut d.sent)
     if d.body.len() > before { d.eliciting = true }
 }
 

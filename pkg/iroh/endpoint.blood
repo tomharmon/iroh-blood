@@ -41,6 +41,7 @@ pub fn Endpoint.bind_as(key: iroh.base.SecretKey, options: Options) -> Endpoint
                     id, quic: sane(options.quic), alpns: options.alpns.clone(), seed, policy: options.path_policy.clone()
                     has_lookup: !options.lookups.is_empty(), has_ip: !bound.is_empty(), has_relays: !(options.relays is .Off)
                     custom: options.transports.clone(), remembered_servers: options.remembered_servers
+                    max_waiting: options.max_waiting, retry_lifetime: options.retry_lifetime
                 })
                 number = s.add(move node, new_seat(options, relays, bound), key.duplicate(), move sockets)
             }
