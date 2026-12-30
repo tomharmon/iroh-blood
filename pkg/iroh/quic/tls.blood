@@ -19,6 +19,30 @@ pub struct TlsEntropy {
     pub ticket_age_add: u32
 }
 
+/// Whom a client expects to reach.
+@derive(Eq)
+pub enum Whom {
+    /// An iroh endpoint, which proves that it holds this very key.
+    Endpoint(iroh.base.EndpointId)
+    /// A host on the web, which shows a certificate for its name. Judging that takes trust anchors
+    /// and a calendar, so it is left to the caller; see `ServerProof`.
+    Host(str)
+}
+
+/// What a `Whom.Host` shows to prove who it is. Nothing vouches for it before the caller has checked
+/// that `chain` leads from a trusted authority to `host`, and that the key in its first certificate
+/// made `signature` over `signed`.
+@derive(Eq)
+pub struct ServerProof {
+    pub host: str
+    /// Certificates in DER form, the server's own first.
+    pub chain: Vec<Vec<u8>>
+    /// The signature scheme by its TLS number.
+    pub scheme: u16
+    pub signed: Vec<u8>
+    pub signature: Vec<u8>
+}
+
 /// What the connection must do for the handshake.
 pub enum TlsOutput {
     /// Send these handshake bytes in CRYPTO frames at `level`.
@@ -31,13 +55,15 @@ pub enum TlsOutput {
     EarlyData { accepted: bool }
     /// Both Finished messages are in; the peer is who `Tls.peer` says.
     Complete
+    /// Client only: check this, then call `approve`. The handshake waits for it.
+    Judge(ServerProof)
     /// Client only: a ticket for a later connection.
     Resumable(Ticket)
 }
 
 pub struct ClientOptions {
     /// Whom to expect. Any other identity ends the handshake.
-    pub server: iroh.base.EndpointId
+    pub server: Whom
     pub alpns: Vec<Vec<u8>>
     pub params: Vec<u8>
     pub ticket: Option<Ticket>
@@ -58,6 +84,7 @@ priv enum Step {
     AwaitCertificateOrRequest
     AwaitCertificate
     AwaitCertificateVerify
+    AwaitJudgement
     AwaitFinished
     AwaitClientHello
     AwaitRetriedClientHello
@@ -79,7 +106,9 @@ pub struct Tls {
     priv client_secret: Vec<u8>
     priv server_secret: Vec<u8>
     priv exporter: Vec<u8>
-    priv expected: Option<iroh.base.EndpointId>
+    priv expected: Option<Whom>
+    /// The certificates of a `Whom.Host`.
+    priv chain: Vec<Vec<u8>>
     priv peer: Option<iroh.base.EndpointId>
     /// The server asked us to prove our identity.
     priv client_auth: bool
@@ -107,6 +136,7 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
         server_secret: []
         exporter: []
         expected: .None
+        chain: []
         peer: .None
         client_auth: false
         resumed: false
@@ -123,7 +153,7 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
 /// Starts a client handshake; the ClientHello is the first output.
 pub fn Tls.client(options: ClientOptions, move entropy: TlsEntropy, now_ms: u64) -> Tls {
     let t = blank_tls(.Client, .AwaitServerHello, move entropy, options.alpns, options.params)
-    t.expected = .Some(options.server)
+    t.expected = .Some(options.server.clone())
     if options.ticket is .Some(ticket) {
         if ticket.is_fresh(now_ms) { t.ticket = .Some(ticket.clone()) }
     }
@@ -217,6 +247,7 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
     let alpns = t.alpns.clone()
     let params = t.params.clone()
     let ticket = t.ticket.clone()
+    let host: Option<str> = if t.expected is .Some(.Host(name)) { .Some(name.clone()) } else { .None }
     let msg = std.bytes.Bytes.with_capacity(512)
     handshake_message(mut msg, HS_CLIENT_HELLO) { mut m =>
         m.push_u16_be(0x0303)
@@ -232,7 +263,9 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
         nest16(mut m) { mut b =>
             extension(mut b, EXT_VERSIONS) { mut e => nest8(mut e) { mut l => l.push_u16_be(TLS13) } }
             extension(mut b, EXT_GROUPS) { mut e => nest16(mut e) { mut l => l.push_u16_be(GROUP_X25519) } }
-            extension(mut b, EXT_SIGNATURES) { mut e => nest16(mut e) { mut l => l.push_u16_be(SIG_ED25519) } }
+            extension(mut b, EXT_SIGNATURES) { mut e =>
+                nest16(mut e) { mut l => if host.is_some() { for s in SIG_WEB { l.push_u16_be(s) } } else { l.push_u16_be(SIG_ED25519) } }
+            }
             extension(mut b, EXT_KEY_SHARE) { mut e =>
                 nest16(mut e) { mut l =>
                     l.push_u16_be(GROUP_X25519)
@@ -244,8 +277,12 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
                     for alpn in alpns { nest8(mut l) { mut a => a.push_bytes(alpn) } }
                 }
             }
-            extension(mut b, EXT_CLIENT_CERT_TYPE) { mut e => nest8(mut e) { mut l => l.push_byte(RAW_PUBLIC_KEY) } }
-            extension(mut b, EXT_SERVER_CERT_TYPE) { mut e => nest8(mut e) { mut l => l.push_byte(RAW_PUBLIC_KEY) } }
+            if host is .Some(name) {
+                if !is_ip_literal(name) { extension(mut b, EXT_SERVER_NAME) { mut e => push_server_name(mut e, name) } }
+            } else {
+                extension(mut b, EXT_CLIENT_CERT_TYPE) { mut e => nest8(mut e) { mut l => l.push_byte(RAW_PUBLIC_KEY) } }
+                extension(mut b, EXT_SERVER_CERT_TYPE) { mut e => nest8(mut e) { mut l => l.push_byte(RAW_PUBLIC_KEY) } }
+            }
             extension(mut b, EXT_TRANSPORT_PARAMS) { mut e => e.push_bytes(params) }
             extension(mut b, EXT_PSK_MODES) { mut e => nest8(mut e) { mut l => l.push_byte(1) } }
             if ticket is .Some(offer) { offer_ticket(mut b, offer, now_ms) }
@@ -266,6 +303,23 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
         begin_schedule(mut t, .Some(offer.psk.clone()))
         let secret = derive(t, "c e traffic")
         t.outputs.push(.Keys { level: .ZeroRtt, suite: offer.suite, read: .None, write: .Some(move secret) })
+    }
+}
+
+/// Whether a host goes by a bare address, which TLS does not send as a name.
+priv fn is_ip_literal(host: str) -> bool {
+    if host.contains(":") { return true }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c != '.' && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn push_server_name(mut out: std.bytes.Bytes, name: str) {
+    nest16(mut out) { mut l =>
+        l.push_byte(0)
+        nest16(mut l) { mut n => n.push_str(name) }
     }
 }
 
@@ -294,7 +348,19 @@ pub fn Tls.read(
         t.inbox_level = level
     }
     t.inbox.push_bytes(bytes)
-    while t.inbox.len() >= 4 {
+    t.read_inbox(key, mut vault, now_ms)?
+}
+
+/// Goes on with the handshake after a `Judge` output whose proof turned out good.
+pub fn Tls.approve(mut t: Tls, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
+    if t.step != .AwaitJudgement { return }
+    t.step = .AwaitFinished
+    t.read_inbox(key, mut vault, now_ms)?
+}
+
+priv fn Tls.read_inbox(mut t: Tls, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
+    let level = t.inbox_level
+    while t.inbox.len() >= 4 && t.step != .AwaitJudgement {
         let len: u64 = 4 + std.bytes.load_u24_be(t.inbox, 1).to_u64()
         if len > 65_536 { fail bad_message("handshake message too long") }
         if t.inbox.len() < len { break }
@@ -339,9 +405,18 @@ priv fn on_message(
             on_certificate(mut t, body)?
         }
         .AwaitCertificateVerify if kind == HS_CERTIFICATE_VERIFY => {
-            check_certificate_verify(t, body)?
+            if t.expected is .Some(.Host(host)) {
+                let r = std.bytes.Reader.new(body)
+                let scheme = take16(mut r)?
+                let signature = take_vec16(mut r)?
+                let proof = ServerProof { host: host.clone(), chain: t.chain.clone(), scheme, signed: verify_input(t, .Server).into_vec(), signature }
+                t.outputs.push(.Judge(move proof))
+                t.step = .AwaitJudgement
+            } else {
+                check_certificate_verify(t, body)?
+                t.step = .AwaitFinished
+            }
             t.transcript.push_bytes(message)
-            t.step = .AwaitFinished
         }
         .AwaitFinished if kind == HS_FINISHED => on_finished(mut t, message, key, vault, now_ms)?
         .Connected if kind == HS_NEW_SESSION_TICKET && t.side == .Client => on_ticket(mut t, body, now_ms)?
@@ -389,7 +464,7 @@ priv fn on_server_hello(mut t: Tls, message: Vec<u8>) fails { TlsError } {
     t.suite = suite
     t.resumed = psk.is_some()
     // A resumed session vouches for the server: only it could open the ticket it issued us.
-    if t.resumed { t.peer = t.expected }
+    if t.resumed { if t.expected is .Some(.Endpoint(id)) { t.peer = .Some(id) } }
     begin_schedule(mut t, psk)
     t.transcript.push_bytes(message)
     enter_handshake(mut t, share)?
@@ -423,7 +498,8 @@ priv fn on_encrypted_extensions(mut t: Tls, body: [u8]) fails { TlsError } {
         fail tls_error(ALERT_ILLEGAL_PARAMETER, "server chose a protocol we did not offer")
     }
     t.alpn = chosen[0].clone()
-    if !t.resumed {
+    let is_endpoint = !(t.expected is .Some(.Host(_)))
+    if !t.resumed && is_endpoint {
         let raw: Vec<u8> = [RAW_PUBLIC_KEY]
         if (find_extension(extensions, EXT_SERVER_CERT_TYPE) ?? []) != raw {
             fail tls_error(ALERT_BAD_CERTIFICATE, "server does not use raw public keys")
@@ -441,8 +517,13 @@ priv fn on_encrypted_extensions(mut t: Tls, body: [u8]) fails { TlsError } {
 }
 
 priv fn on_certificate(mut t: Tls, body: [u8]) fails { TlsError } {
+    if t.expected is .Some(.Host(_)) {
+        t.chain = parse_chain(body)?
+        t.step = .AwaitCertificateVerify
+        return
+    }
     let id = parse_raw_key(body)?
-    if t.expected is .Some(want) {
+    if t.expected is .Some(.Endpoint(want)) {
         if want != id {
             fail tls_error(ALERT_BAD_CERTIFICATE, "dialed ${want.short()} but reached ${id.short()}")
         }

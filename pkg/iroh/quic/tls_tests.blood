@@ -65,6 +65,7 @@ priv fn Heard.collect(mut h: Heard, mut t: Tls) {
             .PeerParams(p) => { h.params = p.clone() }
             .EarlyData { accepted } => { h.early = .Some(accepted) }
             .Complete => { h.complete = true }
+            .Judge(_) => {}
             .Resumable(ticket) => { h.ticket = .Some(ticket.clone()) }
         }
     }
@@ -108,7 +109,7 @@ priv fn drive(
     s: Setup, mut vault: TicketVault, ck: iroh.base.SecretKey, sk: iroh.base.SecretKey
 ) -> Session fails { TlsError } {
     let client = Tls.client(ClientOptions {
-        server: seeded_id(s.dial), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()
+        server: .Endpoint(seeded_id(s.dial)), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()
     }, move entropy(s.salt), s.now)
     let server = Tls.server(ServerOptions {
         alpns: words(s.server_alpns), params: b"server params".to_vec(), terms: std.bytes.of_str(s.terms)
@@ -179,6 +180,22 @@ test "reaching someone else than dialed ends the handshake" {
     let setup = Setup.plain()
     setup.dial = 33
     assert(alert_from(setup, mut vault) == ALERT_BAD_CERTIFICATE)
+}
+
+test "asking for a host's certificate finds no endpoint willing to answer" {
+    let vault = TicketVault.new(block32(7))
+    let sk = seeded_key(SERVER_SEED)
+    let client = Tls.client(ClientOptions {
+        server: .Host("relay.example"), alpns: words(["a"]), params: b"client params".to_vec(), ticket: .None
+    }, move entropy(40), NOW)
+    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: b"server params".to_vec(), terms: b"v1".to_vec() }, move entropy(140))
+    let sent = Heard.new()
+    sent.collect(mut client)
+    assert(std.bytes.rfind(sent.wire[0].bytes, b"relay.example").is_some())
+    let answered = try server.read(.Initial, sent.wire[0].bytes, sk, mut vault, NOW)
+    sk.wipe()
+    assert(answered.is_err())
+    assert(client.peer().is_none())
 }
 
 test "no protocol in common ends the handshake" {
@@ -271,7 +288,7 @@ test "messages may arrive in any chunking" {
     let sk = seeded_key(SERVER_SEED)
     let vault = TicketVault.new(block32(7))
     let client = Tls.client(ClientOptions {
-        server: seeded_id(SERVER_SEED), alpns: words(["a"]), params: [], ticket: .None
+        server: .Endpoint(seeded_id(SERVER_SEED)), alpns: words(["a"]), params: [], ticket: .None
     }, move entropy(1), NOW)
     let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [], terms: [] }, move entropy(2))
     let heard = Heard.new()
@@ -294,7 +311,7 @@ test "a client without a usable key share is asked once for another" {
     let sk = seeded_key(SERVER_SEED)
     let vault = TicketVault.new(block32(7))
     let client = Tls.client(ClientOptions {
-        server: seeded_id(SERVER_SEED), alpns: words(["a"]), params: [], ticket: .None
+        server: .Endpoint(seeded_id(SERVER_SEED)), alpns: words(["a"]), params: [], ticket: .None
     }, move entropy(1), NOW)
     let heard = Heard.new()
     heard.collect(mut client)

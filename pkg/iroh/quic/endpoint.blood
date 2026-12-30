@@ -158,25 +158,34 @@ priv fn offered_protocols(w: Waiting) -> Option<Vec<Vec<u8>>> {
 // Clients.
 
 /// Starts connecting to `server` at `to`, resuming an earlier session if one is remembered.
-pub fn Endpoint.connect(mut e: Endpoint, now: u64, to: Route, server: iroh.base.EndpointId, alpns: Vec<Vec<u8>>, config: Option<QuicConfig>)
+pub fn Endpoint.connect(mut e: Endpoint, now: u64, to: Route, server: Whom, alpns: Vec<Vec<u8>>, config: Option<QuicConfig>)
     -> ConnId
 {
     let ticket: Option<Ticket> = .None
     let token: Vec<u8> = []
-    if e.keepsakes.remove(server) is .Some(kept) {
+    if server is .Endpoint(id) { if e.keepsakes.remove(id) is .Some(kept) {
         token = kept.token.clone()
         // Each ticket serves once, so that onlookers cannot link the connections it starts.
         while ticket.is_none() && !kept.tickets.is_empty() {
             let newest = kept.tickets.try_remove(kept.tickets.len() - 1)
             if newest is .Some(t) { if t.is_fresh(now / MILLIS) && alpns.contains(t.protocol()) { ticket = .Some(t.clone()) } }
         }
-        if !kept.tickets.is_empty() { e.keepsakes.insert(server, Keepsakes { tickets: kept.tickets.clone(), token: [] }) }
-    }
+        if !kept.tickets.is_empty() { e.keepsakes.insert(id, Keepsakes { tickets: kept.tickets.clone(), token: [] }) }
+    } }
     let c = Connection.client(now, Dial {
-        config: config ?? e.config.clone(), to, server, alpns: alpns.clone(), ticket: move ticket, token: move token
+        config: config ?? e.config.clone(), to, server: server.clone(), alpns: alpns.clone(), ticket: move ticket, token: move token
         reset_key: e.reset_key, seed: e.rng.block32()
     })
     e.adopt(move c)
+}
+
+/// Lets a connection go on whose `Event.Judge` showed a good proof.
+pub fn Endpoint.approve(mut e: Endpoint, now: u64, id: ConnId, key: iroh.base.SecretKey) {
+    let .Some(i) = e.connections.index_of_opt(id.raw) else { return }
+    let vault = std.mem.replace(mut e.vault, TicketVault.new([0; 32]))
+    e.connections.with_value_mut(i) { mut c => c.approve(now, key, mut vault) }
+    e.vault = move vault
+    e.wake(id.raw)
 }
 
 priv fn Endpoint.adopt(mut e: Endpoint, move c: Connection) -> ConnId {

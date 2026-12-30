@@ -72,7 +72,7 @@ priv fn identity(seed: [u8; 32]) -> iroh.base.EndpointId {
 
 priv fn dial(config: QuicConfig, seed: u64, now: u64, ticket: Option<Ticket>) -> Connection {
     Connection.client(now, Dial {
-        config: config.clone(), to: ip(2, 200), server: identity(SERVER_SECRET), alpns: [b"test".to_vec()], ticket: ticket.clone(), token: []
+        config: config.clone(), to: ip(2, 200), server: .Endpoint(identity(SERVER_SECRET)), alpns: [b"test".to_vec()], ticket: ticket.clone(), token: []
         reset_key: [3; 32], seed: block(4, seed)
     })
 }
@@ -317,7 +317,7 @@ test "closing tells the other side why" {
 test "someone else's identity is refused" {
     let w = world(QuicConfig {}, 6)
     w.client = Connection.client(w.now, Dial {
-        config: QuicConfig {}, to: ip(2, 200), server: identity([9; 32]), alpns: [b"test".to_vec()], ticket: .None, token: []
+        config: QuicConfig {}, to: ip(2, 200), server: .Endpoint(identity([9; 32])), alpns: [b"test".to_vec()], ticket: .None, token: []
         reset_key: [3; 32], seed: [4; 32]
     })
     assert(!w.connect())

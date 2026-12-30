@@ -12,6 +12,7 @@ const HS_CERTIFICATE_VERIFY: u8 = 15
 const HS_FINISHED: u8 = 20
 const HS_MESSAGE_HASH: u8 = 254
 
+const EXT_SERVER_NAME: u16 = 0
 const EXT_GROUPS: u16 = 10
 const EXT_SIGNATURES: u16 = 13
 const EXT_ALPN: u16 = 16
@@ -27,6 +28,8 @@ const EXT_TRANSPORT_PARAMS: u16 = 57
 const TLS13: u16 = 0x0304
 const GROUP_X25519: u16 = 0x001d
 const SIG_ED25519: u16 = 0x0807
+/// What certificate authorities sign with: ECDSA, RSA-PSS and, in certificates only, RSA PKCS #1.
+const SIG_WEB: [u16; 12] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b, 0x0401, 0x0501, 0x0601]
 /// RFC 7250: the certificate is a bare SubjectPublicKeyInfo.
 const RAW_PUBLIC_KEY: u8 = 2
 
@@ -175,6 +178,21 @@ priv fn parse_alpns(body: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
     let inner = std.bytes.Reader.new(list)
     let out: Vec<Vec<u8>> = []
     while !inner.is_empty() { out.push(take_vec8(mut inner)?) }
+    out
+}
+
+/// The certificates of an X.509 Certificate message body, the server's own first.
+priv fn parse_chain(body: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
+    let r = std.bytes.Reader.new(body)
+    let _ = take_vec8(mut r)?
+    let list = take_vec24(mut r)?
+    if list.is_empty() { fail tls_error(ALERT_CERTIFICATE_REQUIRED, "server sent no certificate") }
+    let inner = std.bytes.Reader.new(list)
+    let out: Vec<Vec<u8>> = []
+    while !inner.is_empty() {
+        out.push(take_vec24(mut inner)?)
+        let _ = take_vec16(mut inner)?
+    }
     out
 }
 

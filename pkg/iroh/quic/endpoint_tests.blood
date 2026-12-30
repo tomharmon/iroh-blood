@@ -89,7 +89,7 @@ priv fn Pair.decide(mut p: Pair, id: u64, key: iroh.base.SecretKey) {
 }
 
 priv fn Pair.dial(mut p: Pair) -> ConnId {
-    p.client.connect(p.now, ip(2, 200), identity(SERVER_SECRET), [b"test".to_vec()], .None)
+    p.client.connect(p.now, ip(2, 200), .Endpoint(identity(SERVER_SECRET)), [b"test".to_vec()], .None)
 }
 
 priv fn Pair.logged(p: Pair, what: str) -> bool { p.log.contains(what) }

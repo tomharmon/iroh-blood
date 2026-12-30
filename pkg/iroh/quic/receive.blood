@@ -524,6 +524,16 @@ priv fn Connection.on_crypto(
     c.pump_tls(now)?
 }
 
+/// Goes on connecting after an `Event.Judge` whose proof turned out good. Without this the
+/// connection never gets anywhere, so `close` it if the proof is bad.
+fn Connection.approve(mut c: Connection, now: u64, key: iroh.base.SecretKey, mut vault: TicketVault) {
+    let done = try {
+        c.tls.approve(key, mut vault, now / MILLIS) catch { TlsError { alert, why } => fail TransportError.new(.Crypto(alert), why) }
+        c.pump_tls(now)?
+    }
+    if done is .Err(e) { c.abort(now, e) }
+}
+
 /// Carries out what the handshake decided.
 fn Connection.pump_tls(mut c: Connection, now: u64) fails { TransportError } {
     for output in move c.tls.take_outputs() {
@@ -533,6 +543,7 @@ fn Connection.pump_tls(mut c: Connection, now: u64) fails { TransportError } {
             .PeerParams(raw) => c.on_params(raw)?
             .EarlyData { accepted } => if accepted { c.early_state = .Accepted } else { c.refuse_early() }
             .Complete => c.on_complete(now)
+            .Judge(proof) => c.events.push(.Judge(move proof))
             .Resumable(ticket) => c.events.push(.Resumable(move ticket))
         }
     }
