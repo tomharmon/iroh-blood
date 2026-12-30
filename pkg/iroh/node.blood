@@ -817,6 +817,18 @@ priv fn Node.samples(n: Node, raw: u64) -> Vec<PathSample> {
     out
 }
 
+priv fn fastest_direct(paths: Vec<PathSample>) -> Option<iroh.base.TransportAddr> {
+    let out: Option<iroh.base.TransportAddr> = .None
+    let rtt = std.u64.MAX
+    for p in paths {
+        if p.addr.is_ip() && p.rtt < rtt {
+            rtt = p.rtt
+            out = .Some(p.addr.clone())
+        }
+    }
+    out
+}
+
 /// Decides how best to reach an endpoint, and has all of its connections do so.
 priv fn Node.select(mut n: Node, now: u64, id: iroh.base.EndpointId) {
     let all: Vec<PathSample> = []
@@ -828,7 +840,7 @@ priv fn Node.select(mut n: Node, now: u64, id: iroh.base.EndpointId) {
     for link in n.links_of(id) { n.prefer(now, link, best) }
 }
 
-/// Has a connection use `best`, and keep relays but no other direct paths in reserve.
+/// Has a connection use `best`, and keep the others in reserve, but only one that is direct.
 priv fn Node.prefer(mut n: Node, now: u64, raw: u64, best: iroh.base.TransportAddr) {
     n.open_path(now, raw, best)
     let .Some(l) = n.links.get_view(raw) else { return }
@@ -836,10 +848,11 @@ priv fn Node.prefer(mut n: Node, now: u64, raw: u64, best: iroh.base.TransportAd
     let paths = l.paths.entries()
     // Until the best path is open here, the others have to do.
     let has_best = paths.any({ p => p.1 == best })
+    let direct = if best.is_ip() { best.clone() } else { fastest_direct(n.samples(raw)) ?? best.clone() }
     let _ = n.quic.with(iroh.quic.ConnId { raw }) { mut c =>
         for p in paths {
             // Only the client closes paths, lest both sides close a different one and none remain.
-            if is_client && has_best && p.1.is_ip() && p.1 != best {
+            if is_client && has_best && p.1.is_ip() && p.1 != direct {
                 let _ = try c.close_path(p.0, iroh.quic.PATH_ABANDONED_BY_APP)
             } else {
                 let _ = try c.set_backup(p.0, p.1 != best)

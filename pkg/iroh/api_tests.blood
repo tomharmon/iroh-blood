@@ -246,6 +246,31 @@ test "hooks see connections, find endpoints and get the keys" {
     }
 }
 
+test "who leaves at once has been here all the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        let guests = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move guests)
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            let to = local_addr(server)
+            scope {
+                let serving = fork { server.serve { c => if c.remote_id() == .Some(client.id()) { guests.with { n => { let _ = n.fetch_add(1, .Relaxed) } } } } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                for _ in 0..10 { client.connect(to, b"echo")?.close(0, []) }
+                let seen: u64 = 0
+                for _ in 0..200 {
+                    guests.with { n => seen = n.load(.Relaxed) }
+                    if seen == 10 { break }
+                    let _ = doze(client.number, 10)
+                }
+                assert seen == 10
+            }
+        }
+    }
+}
+
 test "forty connections at once" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {

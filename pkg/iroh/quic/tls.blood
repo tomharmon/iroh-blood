@@ -637,7 +637,7 @@ priv fn on_finished(
         send_finished(mut t, ours)
         install_keys(mut t, .OneRtt, app.client, app.server)
     } else {
-        send_ticket(mut t, vault, now_ms)?
+        for n in 0..TICKETS_EACH { send_ticket(mut t, vault, now_ms, n)? }
     }
     t.step = .Connected
     t.outputs.push(.Complete)
@@ -659,20 +659,28 @@ priv fn resumption_psk(t: Tls, nonce: [u8]) -> Vec<u8> {
     t.suite.expand_label(derive(t, "res master"), "resumption", nonce, t.suite.hash_len())
 }
 
-priv fn send_ticket(mut t: Tls, vault: TicketVault, now_ms: u64) fails { TlsError } {
+/// How many tickets a client gets for each connection. Each serves once, and a client that leaves early may
+/// not see the last ones.
+priv const TICKETS_EACH: u64 = 2
+
+/// Gives the client its ticket number `n` for later connections.
+priv fn send_ticket(mut t: Tls, vault: TicketVault, now_ms: u64, n: u64) fails { TlsError } {
     let .Some(peer) = t.peer else { return }
-    let nonce: Vec<u8> = [0]
-    let age_add = t.entropy.ticket_age_add
+    let nonce: Vec<u8> = [n.to_u8()]
+    let psk = resumption_psk(t, nonce)
+    let seal_nonce = t.entropy.ticket_nonce
+    seal_nonce[11] = seal_nonce[11] ^ n.to_u8()
+    let age_add = if n == 0 { t.entropy.ticket_age_add } else { std.bytes.load_u32_be(t.suite.expand_label(psk, "age", [], 4), 0) }
     let state = SessionState {
         suite: t.suite
-        psk: resumption_psk(t, nonce)
+        psk: move psk
         peer
         alpn: t.alpn.clone()
         terms: t.terms.clone()
         age_add
         issued_ms: now_ms
     }
-    let sealed = seal_ticket(vault, t.entropy.ticket_nonce, state)?
+    let sealed = seal_ticket(vault, seal_nonce, state)?
     let msg = std.bytes.Bytes.with_capacity(sealed.len() + 32)
     handshake_message(mut msg, HS_NEW_SESSION_TICKET) { mut m =>
         m.push_u32_be((TICKET_LIFETIME_MS / 1000).to_u32())

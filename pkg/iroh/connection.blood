@@ -86,11 +86,13 @@ pub fn Connection.wait_handshake(c: Connection) -> bool needs { Iroh, std.sys.Po
     let why: Option<iroh.quic.CloseReason> = .None
     let taken = true
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        // Someone may connect only to leave at once. That still counts as having been here.
+        if s.connection(c) is .Some(q) {
+            taken = q.early_data_accepted() ?? true
+            if q.was_established() { return true }
+        }
         why = s.ending(c)
-        if why.is_some() { return true }
-        let .Some(q) = s.connection(c) else { return true }
-        taken = q.early_data_accepted() ?? true
-        q.is_established()
+        why.is_some()
     } catch { Interrupted {} => fail .Interrupted }
     if why is .Some(w) { fail .Lost(w.clone()) }
     taken

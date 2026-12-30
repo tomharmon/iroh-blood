@@ -42,6 +42,7 @@ priv struct Heard {
     early: Option<bool>
     complete: bool
     ticket: Option<Ticket>
+    tickets: Vec<Ticket>
     wire: Vec<Flight>
 }
 
@@ -51,7 +52,7 @@ priv struct Flight {
 }
 
 priv fn Heard.new() -> Heard {
-    Heard { reads: [], writes: [], params: [], early: .None, complete: false, ticket: .None, wire: [] }
+    Heard { reads: [], writes: [], params: [], early: .None, complete: false, ticket: .None, tickets: [], wire: [] }
 }
 
 priv fn Heard.collect(mut h: Heard, mut t: Tls) {
@@ -66,7 +67,10 @@ priv fn Heard.collect(mut h: Heard, mut t: Tls) {
             .EarlyData { accepted } => { h.early = .Some(accepted) }
             .Complete => { h.complete = true }
             .Judge(_) => {}
-            .Resumable(ticket) => { h.ticket = .Some(ticket.clone()) }
+            .Resumable(ticket) => {
+                h.ticket = .Some(ticket.clone())
+                h.tickets.push(ticket.clone())
+            }
         }
     }
 }
@@ -218,6 +222,18 @@ test "a flipped bit anywhere in the handshake is caught" {
         setup.corrupt = .Some(i)
         let outcome = try { run(setup, mut vault)? }
         assert(outcome.is_err())
+    }
+}
+
+test "each connection earns two tickets, and either will do" {
+    let vault = TicketVault.new(block32(7))
+    let first = run(Setup.plain(), mut vault)?
+    assert first.at_client.tickets.len() == 2
+    for i in 0..2 {
+        let again = Setup.plain()
+        again.ticket = .Some(first.at_client.tickets[i].clone())
+        again.salt = 60 + i.to_u8() * 10
+        assert run(again, mut vault)?.at_client.early == .Some(true)
     }
 }
 

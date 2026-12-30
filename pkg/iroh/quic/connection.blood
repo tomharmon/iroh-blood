@@ -377,6 +377,9 @@ pub fn Connection.side(c: Connection) -> Side { c.side }
 
 pub fn Connection.phase(c: Connection) -> Phase { c.phase }
 
+/// Whether the peer was proven at some point, even if the connection has ended since.
+pub fn Connection.was_established(c: Connection) -> bool { c.tls.is_connected() }
+
 /// Whether the peer is proven and the connection not closing.
 pub fn Connection.is_established(c: Connection) -> bool { c.phase == .Established }
 
