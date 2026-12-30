@@ -75,12 +75,11 @@ fn survey(endpoint: u64)
         desk.interfaces = interfaces.clone()
         // The addresses of our own interfaces are good to have even before anyone else has told us more.
         Iroh.with { mut s => s.update_addrs(endpoint, interfaces) }
-        if b.relays.is_empty() {
-            Iroh.with { mut s => s.file(endpoint, .None) }
-        } else if has_moved || b.is_due || iroh.net.now_ns() >= report_at {
-            let r = desk.look_around(endpoint, b, has_moved, mut perch)
+        if has_moved || b.is_due || iroh.net.now_ns() >= report_at {
+            // Without relays there is nobody to ask.
+            let r: Option<Report> = if b.relays.is_empty() { .None } else { .Some(desk.look_around(endpoint, b, has_moved, mut perch)) }
             Iroh.with { mut s =>
-                s.file(endpoint, .Some(r.clone()))
+                s.file(endpoint, r)
                 s.update_addrs(endpoint, interfaces)
             }
             report_at = iroh.net.after_ms(REPORT_MS + jittered(REPORT_SPREAD_MS))
