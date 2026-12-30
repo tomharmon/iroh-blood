@@ -1,0 +1,124 @@
+namespace iroh.quic
+
+// Session resumption. A client keeps `Ticket`s; a server keeps only one key and a short memory of
+// spent tickets, because everything else about the session travels sealed inside the ticket.
+
+/// How long a ticket stays good. TLS allows up to seven days.
+pub const TICKET_LIFETIME_MS: u64 = 86_400_000
+
+/// Spent tickets remembered. When full the oldest is forgotten, and early data in any ticket
+/// issued up to that one's time is refused, so forgetting never permits a replay.
+const SPENT_LIMIT: u64 = 4096
+
+/// What a client saves from one connection to start the next one faster.
+pub struct Ticket {
+    pub issued_ms: u64
+    priv lifetime_ms: u64
+    priv identity: Vec<u8>
+    priv suite: Suite
+    priv psk: Vec<u8>
+    priv age_add: u32
+    priv alpn: Vec<u8>
+    priv early_data: bool
+    /// The server's transport parameters, which bound what 0-RTT data may use.
+    pub server_params: Vec<u8>
+}
+
+pub fn Ticket.is_fresh(t: Ticket, now_ms: u64) -> bool {
+    now_ms >= t.issued_ms && now_ms - t.issued_ms < t.lifetime_ms
+}
+
+pub fn Ticket.allows_early_data(t: Ticket) -> bool { t.early_data }
+
+/// The protocol the ticket's session spoke; early data speaks it too.
+pub fn Ticket.protocol(t: Ticket) -> Vec<u8> { t.alpn.clone() }
+
+/// The resumable half of a session, as the server seals it into a ticket.
+priv struct SessionState {
+    suite: Suite
+    psk: Vec<u8>
+    peer: iroh.base.EndpointId
+    alpn: Vec<u8>
+    server_params: Vec<u8>
+    age_add: u32
+    issued_ms: u64
+}
+
+/// The server side of resumption, shared by every connection of an endpoint.
+pub struct TicketVault {
+    priv key: [u8; 32]
+    priv spent: Set<Vec<u8>>
+    priv spent_order: std.VecDeque<SpentTicket>
+    /// Tickets issued at or before this moment may no longer carry early data.
+    priv early_floor_ms: u64
+}
+
+priv struct SpentTicket {
+    mark: Vec<u8>
+    issued_ms: u64
+}
+
+pub fn TicketVault.new(key: [u8; 32]) -> TicketVault {
+    TicketVault { key, spent: Set.new(), spent_order: std.VecDeque.new(), early_floor_ms: 0 }
+}
+
+priv fn seal_ticket(vault: TicketVault, nonce: [u8; 12], s: SessionState) -> Vec<u8> fails { TlsError } {
+    let plain = std.bytes.Bytes.new()
+    plain.push_u16_be(s.suite.code())
+    plain.push_u64_be(s.issued_ms)
+    plain.push_u32_be(s.age_add)
+    plain.push_bytes(s.peer.to_bytes())
+    nest8(mut plain) { mut b => b.push_bytes(s.psk) }
+    nest8(mut plain) { mut b => b.push_bytes(s.alpn) }
+    nest16(mut plain) { mut b => b.push_bytes(s.server_params) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    std.crypto.chacha20_poly1305_seal(vault.key, nonce, b"iroh ticket", plain, mut out) catch {
+        _ => fail tls_error(ALERT_INTERNAL_ERROR, "could not seal a session ticket")
+    }
+    out.into_vec()
+}
+
+/// Reads back a ticket this vault sealed, or `.None` for anything forged, foreign or expired.
+priv fn open_ticket(vault: TicketVault, ticket: [u8], now_ms: u64) -> Option<SessionState> {
+    if ticket.len() < 12 + TAG_LEN { return .None }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = ticket[i] }
+    let plain = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(vault.key, nonce, b"iroh ticket", ticket[12..ticket.len()], mut plain) catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => return .None
+    }
+    let s = read_session_state(plain) catch { TlsError { .. } => return .None }
+    if now_ms < s.issued_ms || now_ms - s.issued_ms >= TICKET_LIFETIME_MS { return .None }
+    .Some(move s)
+}
+
+priv fn read_session_state(plain: [u8]) -> SessionState fails { TlsError } {
+    let r = std.bytes.Reader.new(plain)
+    let .Some(suite) = Suite.from_code(take16(mut r)?) else { fail bad_message("ticket suite") }
+    let .Some(issued_ms) = r.u64_be() else { fail bad_message("ticket time") }
+    let age_add = take32(mut r)?
+    let id = take_bytes(mut r, 32)?
+    let peer = iroh.base.EndpointId.from_bytes(id) catch { _ => fail bad_message("ticket peer") }
+    let psk = take_vec8(mut r)?
+    let alpn = take_vec8(mut r)?
+    let server_params = take_vec16(mut r)?
+    SessionState { suite, psk: move psk, peer, alpn: move alpn, server_params: move server_params, age_add, issued_ms }
+}
+
+/// Spends a ticket for early data. True at most once per ticket: early data is the one part of a
+/// handshake an attacker could replay.
+priv fn spend_ticket(mut vault: TicketVault, ticket: [u8], issued_ms: u64) -> bool {
+    if issued_ms <= vault.early_floor_ms { return false }
+    // The sealing nonce alone identifies the ticket.
+    let mark = ticket[0..12].to_vec()
+    if !vault.spent.insert(mark.clone()) { return false }
+    vault.spent_order.push_back(SpentTicket { mark: move mark, issued_ms })
+    if vault.spent_order.len() > SPENT_LIMIT {
+        if vault.spent_order.pop_front() is .Some(oldest) {
+            let _ = vault.spent.remove(oldest.mark)
+            vault.early_floor_ms = std.num.max(vault.early_floor_ms, oldest.issued_ms)
+        }
+    }
+    true
+}

@@ -1,0 +1,313 @@
+namespace iroh.quic
+
+// A client and a server engine wired back to back, with no packets in between.
+
+priv const CLIENT_SEED: u8 = 11
+priv const SERVER_SEED: u8 = 22
+priv const NOW: u64 = 1_800_000_000_000
+
+priv fn seeded_key(seed: u8) -> iroh.base.SecretKey { iroh.base.SecretKey.from_bytes(block32(seed)) }
+
+priv fn block32(fill: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = fill }
+    out
+}
+
+priv fn seeded_id(seed: u8) -> iroh.base.EndpointId {
+    let key = seeded_key(seed)
+    let id = key.public()
+    key.wipe()
+    id
+}
+
+priv fn entropy(fill: u8) -> TlsEntropy {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[0] = fill
+    TlsEntropy { hello: block32(fill), key_share: block32(fill + 1), ticket_nonce: nonce, ticket_age_add: 0xffff_fff0 }
+}
+
+priv fn words(list: Vec<str>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for w in list { out.push(std.bytes.of_str(w)) }
+    out
+}
+
+/// Everything one side was told, sorted by kind.
+priv struct Heard {
+    /// Secrets as "Level read write" lines, for comparing the two sides.
+    reads: Vec<Vec<u8>>
+    writes: Vec<Vec<u8>>
+    params: Vec<u8>
+    early: Option<bool>
+    complete: bool
+    ticket: Option<Ticket>
+    wire: Vec<Flight>
+}
+
+priv struct Flight {
+    level: Level
+    bytes: Vec<u8>
+}
+
+priv fn Heard.new() -> Heard {
+    Heard { reads: [], writes: [], params: [], early: .None, complete: false, ticket: .None, wire: [] }
+}
+
+priv fn Heard.collect(mut h: Heard, mut t: Tls) {
+    for o in t.take_outputs() {
+        match o {
+            .Send { level, bytes } => h.wire.push(Flight { level, bytes: bytes.clone() })
+            .Keys { level, suite, read, write } => {
+                if read is .Some(s) { h.reads.push(s.clone()) }
+                if write is .Some(s) { h.writes.push(s.clone()) }
+            }
+            .PeerParams(p) => { h.params = p.clone() }
+            .EarlyData { accepted } => { h.early = .Some(accepted) }
+            .Complete => { h.complete = true }
+            .Resumable(ticket) => { h.ticket = .Some(ticket.clone()) }
+        }
+    }
+}
+
+priv struct Session {
+    client: Tls
+    server: Tls
+    at_client: Heard
+    at_server: Heard
+}
+
+priv struct Setup {
+    dial: u8
+    client_alpns: Vec<str>
+    server_alpns: Vec<str>
+    ticket: Option<Ticket>
+    salt: u8
+    now: u64
+    /// Flip a bit in the nth flight that crosses the wire.
+    corrupt: Option<u64>
+}
+
+priv fn Setup.plain() -> Setup {
+    Setup {
+        dial: SERVER_SEED, client_alpns: ["b", "a"], server_alpns: ["a", "b"], ticket: .None, salt: 40, now: NOW, corrupt: .None
+    }
+}
+
+priv fn run(s: Setup, mut vault: TicketVault) -> Session fails { TlsError } {
+    let ck = seeded_key(CLIENT_SEED)
+    let sk = seeded_key(SERVER_SEED)
+    let out = try { drive(s, mut vault, ck, sk)? }
+    ck.wipe()
+    sk.wipe()
+    out?
+}
+
+priv fn drive(
+    s: Setup, mut vault: TicketVault, ck: iroh.base.SecretKey, sk: iroh.base.SecretKey
+) -> Session fails { TlsError } {
+    let client = Tls.client(ClientOptions {
+        server: seeded_id(s.dial), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()
+    }, move entropy(s.salt), s.now)
+    let server = Tls.server(ServerOptions {
+        alpns: words(s.server_alpns), params: b"server params".to_vec()
+    }, move entropy(s.salt + 100))
+    let at_client = Heard.new()
+    let at_server = Heard.new()
+    let crossed: u64 = 0
+    at_client.collect(mut client)
+    while !at_client.wire.is_empty() || !at_server.wire.is_empty() {
+        for f in std.mem.take(mut at_client.wire) {
+            server.read(f.level, damaged(f.bytes, s.corrupt, crossed), sk, mut vault, s.now)?
+            crossed += 1
+            at_server.collect(mut server)
+        }
+        for f in std.mem.take(mut at_server.wire) {
+            client.read(f.level, damaged(f.bytes, s.corrupt, crossed), ck, mut vault, s.now)?
+            crossed += 1
+            at_client.collect(mut client)
+        }
+    }
+    Session { client: move client, server: move server, at_client: move at_client, at_server: move at_server }
+}
+
+/// The alert a doomed setup ends with, or 0 if it connects after all.
+priv fn alert_from(s: Setup, mut vault: TicketVault) -> u8 {
+    let _ = run(s, mut vault) catch { e => return e.alert }
+    0
+}
+
+priv fn damaged(bytes: Vec<u8>, corrupt: Option<u64>, index: u64) -> Vec<u8> {
+    let out = bytes.clone()
+    if corrupt is .Some(n) {
+        if n == index { out[out.len() - 1] = out[out.len() - 1] ^ 1 }
+    }
+    out
+}
+
+test "both sides prove who they are and agree on everything" {
+    let vault = TicketVault.new(block32(7))
+    let s = run(Setup.plain(), mut vault)?
+    assert(s.client.is_connected() && s.server.is_connected())
+    assert(s.at_client.complete && s.at_server.complete)
+    assert(s.client.peer() == .Some(seeded_id(SERVER_SEED)))
+    assert(s.server.peer() == .Some(seeded_id(CLIENT_SEED)))
+    // The server's preference wins.
+    assert(s.client.protocol() == b"a".to_vec())
+    assert(s.server.protocol() == b"a".to_vec())
+    assert(s.at_client.params == b"server params".to_vec())
+    assert(s.at_server.params == b"client params".to_vec())
+    assert(s.at_client.reads == s.at_server.writes)
+    assert(s.at_client.writes == s.at_server.reads)
+    assert(s.at_client.reads.len() == 2)
+    assert(!s.client.was_resumed())
+}
+
+test "exported keys match, and depend on label and context" {
+    let vault = TicketVault.new(block32(7))
+    let s = run(Setup.plain(), mut vault)?
+    let ours = s.client.export("label", b"ctx", 32)
+    assert(ours.is_some())
+    assert(ours == s.server.export("label", b"ctx", 32))
+    assert(ours != s.client.export("other", b"ctx", 32))
+    assert(ours != s.client.export("label", b"etc", 32))
+}
+
+test "reaching someone else than dialed ends the handshake" {
+    let vault = TicketVault.new(block32(7))
+    let setup = Setup.plain()
+    setup.dial = 33
+    assert(alert_from(setup, mut vault) == ALERT_BAD_CERTIFICATE)
+}
+
+test "no protocol in common ends the handshake" {
+    let vault = TicketVault.new(block32(7))
+    let setup = Setup.plain()
+    setup.client_alpns = ["c"]
+    assert(alert_from(setup, mut vault) == ALERT_NO_APPLICATION_PROTOCOL)
+}
+
+test "a flipped bit anywhere in the handshake is caught" {
+    // Hello, server hello, five server messages, three client messages. The ticket that follows
+    // is opaque to the client, so damage there only spoils a later resumption.
+    for i in 0..10 {
+        let vault = TicketVault.new(block32(7))
+        let setup = Setup.plain()
+        setup.corrupt = .Some(i)
+        let outcome = try { run(setup, mut vault)? }
+        assert(outcome.is_err())
+    }
+}
+
+test "a ticket resumes the session and carries early data once" {
+    let vault = TicketVault.new(block32(7))
+    let first = run(Setup.plain(), mut vault)?
+    let .Some(ticket) = first.at_client.ticket.clone() else { return assert(false) }
+    assert(ticket.allows_early_data())
+    assert(ticket.server_params == b"server params".to_vec())
+
+    let again = Setup.plain()
+    again.ticket = .Some(ticket.clone())
+    again.salt = 60
+    again.now = NOW + 5000
+    let second = run(again, mut vault)?
+    assert(second.client.was_resumed() && second.server.was_resumed())
+    assert(second.at_client.early == .Some(true))
+    assert(second.server.peer() == .Some(seeded_id(CLIENT_SEED)))
+    assert(second.client.peer() == .Some(seeded_id(SERVER_SEED)))
+    assert(second.at_client.writes == second.at_server.reads)
+    assert(second.at_client.writes.len() == 3)
+
+    // Replaying the ticket still resumes, but its early data is refused.
+    again.salt = 80
+    let third = run(again, mut vault)?
+    assert(third.client.was_resumed())
+    assert(third.at_client.early == .Some(false))
+    assert(third.server.is_connected())
+}
+
+test "tickets from a stranger or from long ago fall back to a full handshake" {
+    let vault = TicketVault.new(block32(7))
+    let first = run(Setup.plain(), mut vault)?
+    let again = Setup.plain()
+    again.ticket = first.at_client.ticket.clone()
+    let other = TicketVault.new(block32(8))
+    let s = run(again, mut other)?
+    assert(s.client.is_connected() && !s.client.was_resumed())
+    assert(s.at_client.early == .Some(false))
+
+    again.now = NOW + TICKET_LIFETIME_MS
+    let late = run(again, mut vault)?
+    assert(!late.client.was_resumed())
+    assert(late.at_client.early == .None)
+}
+
+test "early data is refused when the protocol would change" {
+    let vault = TicketVault.new(block32(7))
+    let first = run(Setup.plain(), mut vault)?
+    let again = Setup.plain()
+    again.ticket = first.at_client.ticket.clone()
+    again.server_alpns = ["b"]
+    let s = run(again, mut vault)?
+    assert(s.client.was_resumed())
+    assert(s.at_client.early == .Some(false))
+    assert(s.client.protocol() == b"b".to_vec())
+}
+
+test "messages may arrive in any chunking" {
+    let ck = seeded_key(CLIENT_SEED)
+    let sk = seeded_key(SERVER_SEED)
+    let vault = TicketVault.new(block32(7))
+    let client = Tls.client(ClientOptions {
+        server: seeded_id(SERVER_SEED), alpns: words(["a"]), params: [], ticket: .None
+    }, move entropy(1), NOW)
+    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
+    let heard = Heard.new()
+    heard.collect(mut client)
+    let outcome = try {
+        for b in heard.wire[0].bytes {
+            let one: Vec<u8> = [b]
+            server.read(.Initial, one, sk, mut vault, NOW)?
+        }
+    }
+    ck.wipe()
+    sk.wipe()
+    assert(outcome.is_ok())
+    let replies = Heard.new()
+    replies.collect(mut server)
+    assert(replies.wire.len() == 6)
+}
+
+test "a client without a usable key share is asked once for another" {
+    let sk = seeded_key(SERVER_SEED)
+    let vault = TicketVault.new(block32(7))
+    let client = Tls.client(ClientOptions {
+        server: seeded_id(SERVER_SEED), alpns: words(["a"]), params: [], ticket: .None
+    }, move entropy(1), NOW)
+    let heard = Heard.new()
+    heard.collect(mut client)
+    let good = heard.wire[0].bytes.clone()
+    // Relabel the X25519 share as P-256, leaving X25519 among the supported groups.
+    let odd = good.clone()
+    for i in 0..odd.len() - 4 {
+        if odd[i] == 0 && odd[i + 1] == 0x1d && odd[i + 2] == 0 && odd[i + 3] == 32 { odd[i + 1] = 0x17 }
+    }
+    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
+    let stubborn = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
+    let outcome = try {
+        server.read(.Initial, odd, sk, mut vault, NOW)?
+        stubborn.read(.Initial, odd, sk, mut vault, NOW)?
+    }
+    let asked = Heard.new()
+    asked.collect(mut server)
+    let retried = try { server.read(.Initial, good, sk, mut vault, NOW)? }
+    let refused = try { stubborn.read(.Initial, odd, sk, mut vault, NOW)? }
+    sk.wipe()
+    assert(outcome.is_ok())
+    assert(asked.wire.len() == 1)
+    assert(asked.wire[0].bytes.view_of()[6..38].to_vec() == RETRY_RANDOM.to_vec())
+    assert(retried.is_ok())
+    asked.collect(mut server)
+    assert(asked.wire.len() == 7)
+    assert(refused.is_err())
+}

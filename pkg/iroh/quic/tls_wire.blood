@@ -1,0 +1,200 @@
+namespace iroh.quic
+
+// The TLS 1.3 vocabulary QUIC needs, and helpers for its length-prefixed structures.
+
+const HS_CLIENT_HELLO: u8 = 1
+const HS_SERVER_HELLO: u8 = 2
+const HS_NEW_SESSION_TICKET: u8 = 4
+const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+const HS_CERTIFICATE: u8 = 11
+const HS_CERTIFICATE_REQUEST: u8 = 13
+const HS_CERTIFICATE_VERIFY: u8 = 15
+const HS_FINISHED: u8 = 20
+const HS_MESSAGE_HASH: u8 = 254
+
+const EXT_GROUPS: u16 = 10
+const EXT_SIGNATURES: u16 = 13
+const EXT_ALPN: u16 = 16
+const EXT_CLIENT_CERT_TYPE: u16 = 19
+const EXT_SERVER_CERT_TYPE: u16 = 20
+const EXT_PRE_SHARED_KEY: u16 = 41
+const EXT_EARLY_DATA: u16 = 42
+const EXT_VERSIONS: u16 = 43
+const EXT_PSK_MODES: u16 = 45
+const EXT_KEY_SHARE: u16 = 51
+const EXT_TRANSPORT_PARAMS: u16 = 57
+
+const TLS13: u16 = 0x0304
+const GROUP_X25519: u16 = 0x001d
+const SIG_ED25519: u16 = 0x0807
+/// RFC 7250: the certificate is a bare SubjectPublicKeyInfo.
+const RAW_PUBLIC_KEY: u8 = 2
+
+/// The fixed DER in front of the 32 key bytes of an ed25519 SubjectPublicKeyInfo.
+const SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+/// The server random that turns a ServerHello into a HelloRetryRequest.
+const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+const ALERT_UNEXPECTED_MESSAGE: u8 = 10
+const ALERT_HANDSHAKE_FAILURE: u8 = 40
+const ALERT_BAD_CERTIFICATE: u8 = 42
+const ALERT_ILLEGAL_PARAMETER: u8 = 47
+const ALERT_DECODE_ERROR: u8 = 50
+const ALERT_DECRYPT_ERROR: u8 = 51
+const ALERT_PROTOCOL_VERSION: u8 = 70
+const ALERT_INTERNAL_ERROR: u8 = 80
+const ALERT_MISSING_EXTENSION: u8 = 109
+const ALERT_CERTIFICATE_REQUIRED: u8 = 116
+const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120
+
+/// A handshake that cannot continue. QUIC reports `alert` as error code 0x100 + alert.
+@derive(Eq, Show)
+pub struct TlsError {
+    pub alert: u8
+    pub why: str
+}
+
+priv fn tls_error(alert: u8, why: str) -> TlsError { TlsError { alert, why: why.clone() } }
+
+priv fn bad_message(why: str) -> TlsError { tls_error(ALERT_DECODE_ERROR, why) }
+
+/// Writes `body` behind a two-byte length that is filled in afterwards.
+priv fn nest16(mut out: std.bytes.Bytes, body: (mut std.bytes.Bytes) -> ()) {
+    let at = out.len()
+    out.push_u16_be(0)
+    body(mut out)
+    out.put_u16_be(at, (out.len() - at - 2).to_u16())
+}
+
+priv fn nest8(mut out: std.bytes.Bytes, body: (mut std.bytes.Bytes) -> ()) {
+    let at = out.len()
+    out.push_byte(0)
+    body(mut out)
+    out.set(at, (out.len() - at - 1).to_u8())
+}
+
+priv fn handshake_message(mut out: std.bytes.Bytes, kind: u8, body: (mut std.bytes.Bytes) -> ()) {
+    out.push_byte(kind)
+    let at = out.len()
+    out.push_u24_be(0)
+    body(mut out)
+    out.put_u24_be(at, (out.len() - at - 3).to_u32())
+}
+
+priv fn extension(mut out: std.bytes.Bytes, kind: u16, body: (mut std.bytes.Bytes) -> ()) {
+    out.push_u16_be(kind)
+    nest16(mut out, body)
+}
+
+priv fn take8(mut r: std.bytes.Reader) -> u8 fails { TlsError } {
+    let .Some(v) = r.u8() else { fail bad_message("message ends early") }
+    v
+}
+
+priv fn take16(mut r: std.bytes.Reader) -> u16 fails { TlsError } {
+    let .Some(v) = r.u16_be() else { fail bad_message("message ends early") }
+    v
+}
+
+priv fn take32(mut r: std.bytes.Reader) -> u32 fails { TlsError } {
+    let .Some(v) = r.u32_be() else { fail bad_message("message ends early") }
+    v
+}
+
+priv fn take_bytes(mut r: std.bytes.Reader, n: u64) -> Vec<u8> fails { TlsError } {
+    let .Some(v) = r.take(n) else { fail bad_message("message ends early") }
+    v.to_vec()
+}
+
+priv fn take_vec8(mut r: std.bytes.Reader) -> Vec<u8> fails { TlsError } {
+    let n = take8(mut r)?
+    take_bytes(mut r, n.to_u64())?
+}
+
+priv fn take_vec16(mut r: std.bytes.Reader) -> Vec<u8> fails { TlsError } {
+    let n = take16(mut r)?
+    take_bytes(mut r, n.to_u64())?
+}
+
+priv fn take_vec24(mut r: std.bytes.Reader) -> Vec<u8> fails { TlsError } {
+    let n = take_bytes(mut r, 3)?
+    take_bytes(mut r, std.bytes.load_u24_be(n, 0).to_u64())?
+}
+
+priv struct Extension {
+    kind: u16
+    body: Vec<u8>
+}
+
+/// Reads an extension block, refusing repeats.
+priv fn take_extensions(mut r: std.bytes.Reader) -> Vec<Extension> fails { TlsError } {
+    let block = take_vec16(mut r)?
+    let inner = std.bytes.Reader.new(block)
+    let out: Vec<Extension> = []
+    while !inner.is_empty() {
+        let kind = take16(mut inner)?
+        for seen in out {
+            if seen.kind == kind { fail tls_error(ALERT_ILLEGAL_PARAMETER, "repeated extension $kind") }
+        }
+        out.push(Extension { kind, body: take_vec16(mut inner)? })
+    }
+    out
+}
+
+priv fn find_extension(all: Vec<Extension>, kind: u16) -> Option<Vec<u8>> {
+    for e in all {
+        if e.kind == kind { return .Some(e.body.clone()) }
+    }
+    .None
+}
+
+/// Whether a list of 16-bit codes behind a 16-bit length holds `code`.
+priv fn list16_has(body: [u8], code: u16) -> bool fails { TlsError } {
+    let r = std.bytes.Reader.new(body)
+    let list = take_vec16(mut r)?
+    let inner = std.bytes.Reader.new(list)
+    while !inner.is_empty() {
+        if take16(mut inner)? == code { return true }
+    }
+    false
+}
+
+priv fn list8_has(body: [u8], code: u8) -> bool fails { TlsError } {
+    let r = std.bytes.Reader.new(body)
+    let list = take_vec8(mut r)?
+    list.contains(code)
+}
+
+priv fn parse_alpns(body: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
+    let r = std.bytes.Reader.new(body)
+    let list = take_vec16(mut r)?
+    let inner = std.bytes.Reader.new(list)
+    let out: Vec<Vec<u8>> = []
+    while !inner.is_empty() { out.push(take_vec8(mut inner)?) }
+    out
+}
+
+/// The public key inside a raw-public-key Certificate message body.
+priv fn parse_raw_key(body: [u8]) -> iroh.base.EndpointId fails { TlsError } {
+    let r = std.bytes.Reader.new(body)
+    let _ = take_vec8(mut r)?
+    let list = take_vec24(mut r)?
+    if list.is_empty() { fail tls_error(ALERT_CERTIFICATE_REQUIRED, "peer sent no key") }
+    let inner = std.bytes.Reader.new(list)
+    let spki = take_vec24(mut inner)?
+    let _ = take_vec16(mut inner)?
+    if !inner.is_empty() || !r.is_empty() {
+        fail tls_error(ALERT_BAD_CERTIFICATE, "expected exactly one raw public key")
+    }
+    if spki.len() != 44 { fail tls_error(ALERT_BAD_CERTIFICATE, "peer key is not ed25519") }
+    for i in 0..12 {
+        if spki[i] != SPKI_PREFIX[i] { fail tls_error(ALERT_BAD_CERTIFICATE, "peer key is not ed25519") }
+    }
+    iroh.base.EndpointId.from_bytes(spki.view_of()[12..44]) catch {
+        e => fail tls_error(ALERT_BAD_CERTIFICATE, "peer key: $e")
+    }
+}
