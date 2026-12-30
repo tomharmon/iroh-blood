@@ -1,0 +1,6 @@
+iroh for Blood
+
+A port of iroh (https://github.com/n0-computer/iroh) and of the parts of its companion crates it
+needs (iroh-base, iroh-relay, iroh-dns, noq), Copyright N0, INC. and contributors, to the Blood
+programming language. The originals are licensed MIT OR Apache-2.0, and so is this port; see
+LICENSE-MIT and LICENSE-APACHE.

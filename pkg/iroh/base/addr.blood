@@ -1,0 +1,183 @@
+namespace iroh.base
+
+/// An address on a transport this library does not know: a registered transport number and bytes
+/// only that transport understands.
+///
+/// Text form is `<number>_<bytes>`, both lowercase hex. Binary form is the number as eight
+/// little-endian bytes, then the data.
+@derive(Eq, Ord, Hash)
+pub struct CustomAddr {
+    pub transport: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CustomAddrError { MissingSeparator, BadTransport, BadData }
+
+pub fn CustomAddr.parse(text: str) -> CustomAddr fails { CustomAddrError } {
+    let at = text.find("_") catch { NotFound => fail .MissingSeparator }
+    if at == 0 || at > 16 { fail .BadTransport }
+    let transport: u64 = 0
+    for i in 0..at {
+        let .Some(nibble) = std.enc.hex_nibble(text.byte(i)) else { fail .BadTransport }
+        transport = (transport << 4) | nibble.to_u64()
+    }
+    let rest: view str = text[at + 1..]
+    if !rest.is_empty() && !std.enc.is_lower_hex(rest) { fail .BadData }
+    let data = std.enc.hex_decode_vec(rest) catch { std.Malformed { .. } => fail .BadData }
+    CustomAddr { transport, data: move data }
+}
+
+pub fn CustomAddr.to_bytes(a: CustomAddr) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + a.data.len())
+    out.push_u64_le(a.transport)
+    out.push_bytes(a.data)
+    out.into_vec()
+}
+
+pub fn CustomAddr.from_bytes(bytes: [u8]) -> CustomAddr fails { CustomAddrError } {
+    if bytes.len() < 8 { fail .BadTransport }
+    CustomAddr { transport: std.bytes.load_u64_le(bytes, 0), data: bytes[8..].to_vec() }
+}
+
+impl std.Show for CustomAddr {
+    fn show(a: CustomAddr, mut out: str) {
+        let digits = std.bytes.Bytes.new()
+        let width: u64 = 1
+        while width < 16 && (a.transport >> (width * 4)) != 0 { width += 1 }
+        digits.push_hex(a.transport, width, .Lower)
+        out.push(digits.into_str_lossy())
+        out.push("_")
+        out.push(std.enc.hex_str(a.data))
+    }
+}
+
+/// One way to reach an endpoint. Ordered so relays sort first, then direct addresses.
+@derive(Eq, Ord, Hash)
+pub enum TransportAddr {
+    Relay(RelayUrl)
+    Ip(IpPort)
+    Custom(CustomAddr)
+}
+
+/// A UDP address in a form that orders and hashes. An IPv4 address that arrived in IPv6-mapped
+/// clothing is stored as IPv4, so one destination has one spelling.
+@derive(Copy, Eq, Ord, Hash)
+pub struct IpPort {
+    /// Whether `hi`/`lo` hold an IPv6 address; for IPv4 only the low 32 bits of `lo` count.
+    priv v6: bool
+    priv hi: u64
+    priv lo: u64
+    priv port: u16
+    /// The interface a link-local IPv6 address belongs to, else 0.
+    priv scope: u32
+}
+
+pub fn IpPort.new(addr: std.sys.SocketAddr) -> IpPort {
+    match addr {
+        .V4 { ip, port } => IpPort { v6: false, hi: 0, lo: ip.bits().to_u64(), port, scope: 0 }
+        .V6 { ip, port, scope_id } => {
+            if ip.hi == 0 && (ip.lo >> 32) == 0xffff {
+                IpPort { v6: false, hi: 0, lo: ip.lo & 0xffff_ffff, port, scope: 0 }
+            } else {
+                IpPort { v6: true, hi: ip.hi, lo: ip.lo, port, scope: scope_id }
+            }
+        }
+    }
+}
+
+pub fn IpPort.parse(text: str) -> IpPort fails { std.Malformed } {
+    IpPort.new(std.sys.SocketAddr.parse(text)?)
+}
+
+pub fn IpPort.port(a: IpPort) -> u16 { a.port }
+
+pub fn IpPort.is_v6(a: IpPort) -> bool { a.v6 }
+
+pub fn IpPort.with_port(a: IpPort, port: u16) -> IpPort { IpPort { port, ..a } }
+
+pub fn IpPort.same_ip(a: IpPort, b: IpPort) -> bool { a.v6 == b.v6 && a.hi == b.hi && a.lo == b.lo }
+
+pub fn IpPort.socket_addr(a: IpPort) -> std.sys.SocketAddr {
+    if a.v6 {
+        std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr { hi: a.hi, lo: a.lo }, a.port, a.scope)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(a.lo.to_u32()), a.port)
+    }
+}
+
+impl std.Show for IpPort {
+    fn show(a: IpPort, mut out: str) { out.push(a.socket_addr().text()) }
+}
+
+pub fn IpPort.is_unspecified(a: IpPort) -> bool { a.hi == 0 && a.lo == 0 }
+
+pub fn IpPort.is_loopback(a: IpPort) -> bool {
+    if a.v6 { a.hi == 0 && a.lo == 1 } else { (a.lo >> 24) == 127 }
+}
+
+pub fn IpPort.is_link_local(a: IpPort) -> bool {
+    if a.v6 { (a.hi >> 54) == 0x3fa } else { (a.lo >> 16) == 0xa9fe }
+}
+
+/// Reachable only inside one site: RFC 1918 and carrier-grade NAT ranges, or IPv6 unique local.
+pub fn IpPort.is_private(a: IpPort) -> bool {
+    if a.v6 { return (a.hi >> 57) == 0x7e }
+    (a.lo >> 24) == 10 || (a.lo >> 20) == 0xac1 || (a.lo >> 16) == 0xc0a8 || (a.lo >> 22) == 0x191
+}
+
+pub fn TransportAddr.ip(addr: std.sys.SocketAddr) -> TransportAddr { .Ip(IpPort.new(addr)) }
+
+pub fn TransportAddr.is_relay(a: TransportAddr) -> bool { a is .Relay(_) }
+
+pub fn TransportAddr.is_ip(a: TransportAddr) -> bool { a is .Ip(_) }
+
+pub fn TransportAddr.is_custom(a: TransportAddr) -> bool { a is .Custom(_) }
+
+impl std.Show for TransportAddr {
+    fn show(a: TransportAddr, mut out: str) {
+        match a {
+            .Relay(url) => out.push("relay:$url")
+            .Ip(addr) => out.push("ip:$addr")
+            .Custom(addr) => out.push("custom:$addr")
+        }
+    }
+}
+
+/// Everything needed to dial an endpoint: who it is, and any known ways to reach it. With no
+/// addresses, dialing relies on address lookup.
+@derive(Eq)
+pub struct EndpointAddr {
+    pub id: EndpointId
+    pub addrs: std.BTreeSet<TransportAddr>
+}
+
+pub fn EndpointAddr.new(id: EndpointId) -> EndpointAddr { EndpointAddr { id, addrs: std.BTreeSet.new() } }
+
+pub fn EndpointAddr.with(move a: EndpointAddr, move addr: TransportAddr) -> EndpointAddr {
+    let _ = a.addrs.insert(move addr)
+    a
+}
+
+pub fn EndpointAddr.with_ip(move a: EndpointAddr, addr: std.sys.SocketAddr) -> EndpointAddr {
+    EndpointAddr.with(move a, TransportAddr.ip(addr))
+}
+
+pub fn EndpointAddr.with_relay(move a: EndpointAddr, move url: RelayUrl) -> EndpointAddr {
+    EndpointAddr.with(move a, .Relay(move url))
+}
+
+/// Whether only the identity is known.
+pub fn EndpointAddr.is_empty(a: EndpointAddr) -> bool { a.addrs.is_empty() }
+
+pub fn EndpointAddr.ips(a: EndpointAddr) -> Vec<IpPort> {
+    let out: Vec<IpPort> = []
+    a.addrs.for_each { addr => if addr is .Ip(ip) { out.push(ip) } }
+    out
+}
+
+pub fn EndpointAddr.relays(a: EndpointAddr) -> Vec<RelayUrl> {
+    let out: Vec<RelayUrl> = []
+    a.addrs.for_each { addr => if addr is .Relay(url) { out.push(url.clone()) } }
+    out
+}

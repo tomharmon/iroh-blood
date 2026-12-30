@@ -1,0 +1,57 @@
+namespace iroh.base
+
+test "a seed yields the public key RFC 8032 lists for it" {
+    let key = SecretKey.parse("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    assert "${key.public()}" == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    key.wipe()
+}
+
+test "hex, base32 and z-base-32 all name the same key" {
+    let key = SecretKey.from_bytes([7; 32])
+    let id = key.public()
+    key.wipe()
+    assert EndpointId.parse("$id")? == id
+    assert EndpointId.parse(std.enc.base32_str(id.to_bytes(), .StandardNoPad))? == id
+    assert EndpointId.from_z32(id.to_z32())? == id
+    assert id.to_z32().len() == 52
+}
+
+test "text that is not a key says why" {
+    assert (try EndpointId.parse("foobarbaz")) == .Err(KeyError.BadLength)
+    let shouting = std.text.ascii_upper_str("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6")
+    assert (try EndpointId.parse(shouting)) == .Err(KeyError.BadEncoding)
+}
+
+test "only curve points become public keys" {
+    assert is_curve_point([0; 32])
+    // y = 2 leaves a non-square on the other side of the curve equation.
+    let two: [u8; 32] = [0; 32]
+    two[0] = 2
+    assert !is_curve_point(two)
+    assert (try EndpointId.from_bytes(two)) == .Err(KeyError.NotAPoint)
+}
+
+test "every generated key is a curve point" (seed: u64) {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 { bytes[i] = ((seed * 31 + i * 17) & 0xff).to_u8() }
+    let key = SecretKey.from_bytes(bytes)
+    assert is_curve_point(key.public().to_bytes())
+    key.wipe()
+}
+
+test "signatures bind the message and the signer" {
+    let alice = SecretKey.from_bytes([1; 32])
+    let bob = SecretKey.from_bytes([2; 32])
+    let sig = alice.sign(b"hello")
+    assert alice.public().verify(b"hello", sig)
+    assert !alice.public().verify(b"hullo", sig)
+    assert !bob.public().verify(b"hello", sig)
+    alice.wipe()
+    bob.wipe()
+}
+
+test "a secret key never prints its seed" {
+    let key = SecretKey.from_bytes([7; 32])
+    assert !"$key".contains("0707")
+    key.wipe()
+}

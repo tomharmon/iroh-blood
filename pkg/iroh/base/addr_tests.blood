@@ -1,0 +1,61 @@
+namespace iroh.base
+
+test "custom addresses keep their text and binary forms" {
+    let mac = CustomAddr { transport: 1, data: [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6] }
+    assert "$mac" == "1_a1b2c3d4e5f6"
+    assert CustomAddr.parse("$mac")? == mac
+    assert CustomAddr.from_bytes(mac.to_bytes())? == mac
+    let bare = CustomAddr { transport: 0, data: [] }
+    assert "$bare" == "0_"
+    assert CustomAddr.parse("0_")? == bare
+    assert "${CustomAddr { transport: 0xdeadbeef, data: [1, 2] }}" == "deadbeef_0102"
+}
+
+test "malformed custom addresses are told apart" {
+    assert (try CustomAddr.parse("1a1b2")) == .Err(CustomAddrError.MissingSeparator)
+    assert (try CustomAddr.parse("xyz_00")) == .Err(CustomAddrError.BadTransport)
+    assert (try CustomAddr.parse("1_0g")) == .Err(CustomAddrError.BadData)
+}
+
+test "a relay URL gains a trailing slash and joins under its prefix" {
+    assert "${RelayUrl.parse("https://example.com")?}" == "https://example.com/"
+    let prefixed = RelayUrl.parse("https://example.com/a/b")?
+    assert prefixed.join("relay") == "https://example.com/a/b/relay"
+}
+
+test "equivalent relay spellings sign alike" {
+    let want: Option<str> = .Some("https://relay.example.com/")
+    for text in ["https://relay.example.com", "wss://relay.example.com.:443/?x=1", "https://me@relay.example.com/#top"] {
+        assert RelayUrl.parse(text)?.signing_form() == want
+    }
+    assert RelayUrl.parse("http://127.0.0.1:3340")?.signing_form() == .Some("http://127.0.0.1:3340/")
+    assert RelayUrl.parse("ftp://example.com")?.signing_form() == .None
+}
+
+test "a mapped IPv4 address is the IPv4 address" {
+    assert IpPort.parse("[::ffff:10.0.0.7]:99")? == IpPort.parse("10.0.0.7:99")?
+    assert "${IpPort.parse("[2001:db8::1]:4433")?}" == "[2001:db8::1]:4433"
+}
+
+test "address scopes" {
+    assert IpPort.parse("192.168.1.4:1")?.is_private()
+    assert IpPort.parse("100.64.0.1:1")?.is_private()
+    assert IpPort.parse("172.31.0.1:1")?.is_private()
+    assert !IpPort.parse("172.32.0.1:1")?.is_private()
+    assert IpPort.parse("[fd00::1]:1")?.is_private()
+    assert IpPort.parse("[fe80::1]:1")?.is_link_local()
+    assert IpPort.parse("127.0.0.1:1")?.is_loopback()
+}
+
+test "an endpoint address collects distinct ways in, relays first" {
+    let key = SecretKey.from_bytes([3; 32])
+    let id = key.public()
+    key.wipe()
+    let addr = EndpointAddr.new(id)
+        .with_ip(std.sys.SocketAddr.localhost(7))
+        .with_ip(std.sys.SocketAddr.localhost(7))
+        .with_relay(RelayUrl.parse("https://r.example")?)
+    assert addr.addrs.len() == 2
+    assert addr.ips().len() == 1 && addr.relays().len() == 1
+    assert addr.addrs.first_cloned() is .Some(first) && first.is_relay()
+}

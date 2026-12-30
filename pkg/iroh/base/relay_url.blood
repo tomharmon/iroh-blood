@@ -1,0 +1,99 @@
+namespace iroh.base
+
+/// The address of a relay server, always an absolute URL whose path ends in `/`, so that a relay
+/// served under a prefix keeps it when `relay` or `ping` is joined on.
+///
+/// Prefer a fully qualified host (`relay.example.com.`): without the final dot a resolver may
+/// try local search domains first.
+@derive(Eq, Ord, Hash)
+pub struct RelayUrl {
+    priv scheme: str
+    priv userinfo: str
+    priv host: str
+    /// Only a port that differs from the scheme's own.
+    priv port: Option<u16>
+    priv path: str
+    /// Query and fragment as written, with their `?` and `#`.
+    priv tail: str
+}
+
+@derive(Eq, Show)
+pub struct BadRelayUrl { pub text: str }
+
+pub fn RelayUrl.parse(text: str) -> RelayUrl fails { BadRelayUrl } {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail BadRelayUrl { text: text.clone() } }
+    if url.host.is_empty() { fail BadRelayUrl { text: text.clone() } }
+    let port: Option<u16> = if url.port == default_port(url.scheme) { .None } else { url.port }
+    let path = url.path.clone()
+    if !path.ends_with("/") { path.push("/") }
+    let tail = ""
+    if url.query is .Some(q) { tail.push("?$q") }
+    if url.fragment is .Some(f) { tail.push("#$f") }
+    RelayUrl {
+        scheme: url.scheme.clone()
+        userinfo: url.userinfo.clone()
+        host: url.host.clone()
+        port
+        path: move path
+        tail: move tail
+    }
+}
+
+impl std.Show for RelayUrl {
+    fn show(u: RelayUrl, mut out: str) {
+        out.push("${u.scheme}://")
+        if !u.userinfo.is_empty() { out.push("${u.userinfo}@") }
+        out.push(u.authority())
+        out.push(u.path)
+        out.push(u.tail)
+    }
+}
+
+pub fn RelayUrl.host(u: RelayUrl) -> view str { u.host }
+
+/// The port to dial, or `.None` for a scheme with no known default.
+pub fn RelayUrl.port(u: RelayUrl) -> Option<u16> {
+    if u.port is .Some(_) { u.port } else { default_port(u.scheme) }
+}
+
+pub fn RelayUrl.is_tls(u: RelayUrl) -> bool { u.scheme == "https" || u.scheme == "wss" }
+
+/// `host` or `host:port`, as an HTTP `Host` header carries it.
+pub fn RelayUrl.authority(u: RelayUrl) -> str {
+    if u.port is .Some(port) { "${u.host}:$port" } else { u.host.clone() }
+}
+
+/// The request path of one of the relay's own endpoints, such as `relay` or `ping`.
+pub fn RelayUrl.path_of(u: RelayUrl, leaf: str) -> str { "${u.path}$leaf" }
+
+pub fn RelayUrl.join(u: RelayUrl, leaf: str) -> str {
+    "${u.scheme}://${u.authority()}${u.path_of(leaf)}"
+}
+
+/// The spelling both sides of a relay handshake sign, or `.None` for a scheme relays do not use.
+///
+/// Spellings that reach the same server collapse into one: websocket schemes become HTTP ones,
+/// and default ports, credentials, query, fragment and one trailing host dot disappear. Never
+/// dial this form, since dropping the dot changes how the name resolves.
+pub fn RelayUrl.signing_form(u: RelayUrl) -> Option<str> {
+    let scheme = match u.scheme {
+        "http" | "ws" => "http"
+        "https" | "wss" => "https"
+        _ => return .None
+    }
+    let keep: u64 = if u.host.ends_with(".") { u.host.len() - 1 } else { u.host.len() }
+    let host: view str = u.host[0..keep]
+    if host.is_empty() || host.ends_with(".") { return .None }
+    let out = "$scheme://$host"
+    if u.port is .Some(port) { out.push(":$port") }
+    out.push(u.path)
+    .Some(move out)
+}
+
+priv fn default_port(scheme: str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => .Some(80)
+        "https" | "wss" => .Some(443)
+        _ => .None
+    }
+}

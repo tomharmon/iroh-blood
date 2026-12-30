@@ -1,0 +1,171 @@
+namespace iroh.base
+
+/// Why text or bytes did not name a key.
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// Neither 64 hex digits nor 52 base32 characters, or not 32 bytes.
+    BadLength
+    /// A character outside the alphabet its length implied.
+    BadEncoding
+    /// Well-formed bytes that are not a point on the curve.
+    NotAPoint
+}
+
+/// Who an endpoint is: its ed25519 public key, always a valid curve point.
+@derive(Copy, Eq, Ord, Hash)
+pub struct EndpointId { priv raw: [u8; 32] }
+
+@derive(Copy, Eq)
+pub struct Signature { pub raw: [u8; 64] }
+
+pub const KEY_LEN: u64 = 32
+pub const SIGNATURE_LEN: u64 = 64
+
+/// Zooko's human-oriented base32, the alphabet pkarr uses for DNS labels.
+const Z32: [u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769"
+
+pub fn EndpointId.from_bytes(bytes: [u8]) -> EndpointId fails { KeyError } {
+    if bytes.len() != KEY_LEN { fail .BadLength }
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..KEY_LEN { raw[i] = bytes[i] }
+    if !is_curve_point(raw) { fail .NotAPoint }
+    EndpointId { raw }
+}
+
+pub fn EndpointId.to_bytes(k: EndpointId) -> [u8; 32] { k.raw }
+
+/// Reads the 64-digit hex form `Show` prints, or unpadded RFC 4648 base32 in either case.
+pub fn EndpointId.parse(text: str) -> EndpointId fails { KeyError } {
+    EndpointId.from_bytes(decode_key_text(text)?)?
+}
+
+pub fn EndpointId.to_z32(k: EndpointId) -> str {
+    let out = std.bytes.Bytes.with_capacity(52)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for b in k.raw {
+        acc = ((acc << 8) | b.to_u64()) & 0xfff
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push_byte(Z32[(acc >> bits) & 31])
+        }
+    }
+    if bits > 0 { out.push_byte(Z32[(acc << (5 - bits)) & 31]) }
+    out.into_str_lossy()
+}
+
+pub fn EndpointId.from_z32(text: str) -> EndpointId fails { KeyError } {
+    if text.len() != 52 { fail .BadLength }
+    let out: Vec<u8> = Vec.with_capacity(KEY_LEN)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for i in 0..text.len() {
+        let digit = z32_digit(text.byte(i)) ?? 32
+        if digit > 31 { fail .BadEncoding }
+        acc = ((acc << 5) | digit) & 0xfff
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    // Leftover bits must be zero, or two spellings would name one key.
+    if (acc & ((1 << bits) - 1)) != 0 { fail .BadEncoding }
+    EndpointId.from_bytes(out)?
+}
+
+priv fn z32_digit(c: u8) -> Option<u64> {
+    for i in 0..32 {
+        if Z32[i] == c { return .Some(i) }
+    }
+    .None
+}
+
+/// The first five bytes in hex: enough to tell peers apart in a log line.
+pub fn EndpointId.short(k: EndpointId) -> str { std.enc.hex_str(k.raw[0..5]) }
+
+impl std.Show for EndpointId {
+    fn show(k: EndpointId, mut out: str) { out.push(std.enc.hex_32(k.raw)) }
+}
+
+pub fn EndpointId.verify(k: EndpointId, message: [u8], signature: Signature) -> bool {
+    std.crypto.ed25519_verify_bytes(k.raw, message, signature.raw) is .Valid
+}
+
+pub fn Signature.from_bytes(bytes: [u8]) -> Signature fails { KeyError } {
+    if bytes.len() != SIGNATURE_LEN { fail .BadLength }
+    let raw: [u8; 64] = [0; 64]
+    for i in 0..SIGNATURE_LEN { raw[i] = bytes[i] }
+    Signature { raw }
+}
+
+impl std.Show for Signature {
+    fn show(s: Signature, mut out: str) { out.push(std.enc.hex_str(s.raw)) }
+}
+
+/// An endpoint's private identity.
+///
+/// Linear on purpose: a key cannot be copied by accident or dropped without `wipe`, so its bytes
+/// never outlive their owner. Code that only signs borrows it.
+pub linear struct SecretKey {
+    priv seed: std.crypto.Secret<[u8; 32]>
+    priv id: EndpointId
+}
+
+pub fn SecretKey.generate() -> SecretKey needs { std.sys.Random } fails { std.os.Errno } {
+    SecretKey.own(std.crypto.Secret.ed25519_keygen()?)
+}
+
+pub fn SecretKey.from_bytes(seed: [u8; 32]) -> SecretKey {
+    SecretKey.own(std.crypto.Secret.new(seed))
+}
+
+priv fn SecretKey.own(move seed: std.crypto.Secret<[u8; 32]>) -> SecretKey {
+    let id = EndpointId { raw: seed.ed25519_public() }
+    SecretKey { seed: move seed, id }
+}
+
+pub fn SecretKey.parse(text: str) -> SecretKey fails { KeyError } {
+    let bytes = decode_key_text(text)?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..KEY_LEN { seed[i] = bytes[i] }
+    SecretKey.from_bytes(seed)
+}
+
+pub fn SecretKey.public(k: SecretKey) -> EndpointId { k.id }
+
+pub fn SecretKey.sign(k: SecretKey, message: [u8]) -> Signature {
+    Signature { raw: k.seed.ed25519_sign_bytes(message) }
+}
+
+/// The one way to read the raw seed, for writing a key to disk. The caller owns wiping the copy.
+pub fn SecretKey.expose_bytes(k: SecretKey) -> [u8] from { k } { k.seed.expose_bytes() }
+
+/// A second owner of the same identity, for a subsystem that outlives this borrow.
+pub fn SecretKey.duplicate(k: SecretKey) -> SecretKey {
+    let seed: [u8; 32] = [0; 32]
+    let bytes = k.seed.expose_bytes()
+    for i in 0..KEY_LEN { seed[i] = bytes[i] }
+    SecretKey { seed: std.crypto.Secret.from_mut(mut seed), id: k.id }
+}
+
+pub fn SecretKey.wipe(move k: SecretKey) {
+    let SecretKey { seed, id: _ } = move k
+    std.crypto.Secret.wipe(move seed)
+}
+
+impl std.Show for SecretKey {
+    fn show(k: SecretKey, mut out: str) { out.push("SecretKey(${k.id.short()}..)") }
+}
+
+/// Length decides the alphabet: 64 characters are hex, 52 are base32.
+priv fn decode_key_text(text: str) -> Vec<u8> fails { KeyError } {
+    if text.len() == 64 {
+        if !std.enc.is_lower_hex(text) { fail .BadEncoding }
+        return std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => fail .BadEncoding }
+    }
+    if text.len() != 52 { fail .BadLength }
+    let upper = std.text.ascii_upper_str(text)
+    std.enc.base32_decode_vec(upper, .StandardNoPad) catch { std.Malformed { .. } => fail .BadEncoding }
+}

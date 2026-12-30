@@ -1,0 +1,109 @@
+namespace iroh.base
+
+// Just enough arithmetic modulo p = 2^255 - 19 to answer one question: do these 32 bytes name a
+// point on edwards25519? Inputs are public keys, so nothing here needs to be constant time.
+//
+// An element is sixteen 16-bit limbs, least significant first, held in u64 so that a full
+// schoolbook product (16 * 2^32 * 38) never comes near overflow.
+
+@derive(Copy)
+priv struct Fe { limbs: [u64; 16] }
+
+const FE_ONE: Fe = Fe { limbs: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+/// The curve constant d of -x^2 + y^2 = 1 + d x^2 y^2.
+const FE_D: Fe = Fe {
+    limbs: [
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+        0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+    ]
+}
+
+/// Brings limbs back to 16 bits; what leaves the top re-enters at the bottom as 2^256 = 38.
+priv fn fe_carry(mut a: Fe) {
+    for _ in 0..3 {
+        let carry: u64 = 0
+        for i in 0..16 {
+            let sum: u64 = a.limbs[i] + carry
+            a.limbs[i] = sum & 0xffff
+            carry = sum >> 16
+        }
+        a.limbs[0] += carry * 38
+    }
+}
+
+priv fn fe_add(a: Fe, b: Fe) -> Fe {
+    let out = a
+    for i in 0..16 { out.limbs[i] += b.limbs[i] }
+    fe_carry(mut out)
+    out
+}
+
+/// a - b, computed as a + (4p - b) so limbs stay non-negative. 4p = 2^257 - 76.
+priv fn fe_sub(a: Fe, b: Fe) -> Fe {
+    let out = a
+    for i in 0..16 {
+        let lift: u64 = if i == 0 { 0x1ffb4 } else { 0x1fffe }
+        out.limbs[i] += lift - b.limbs[i]
+    }
+    fe_carry(mut out)
+    out
+}
+
+priv fn fe_mul(a: Fe, b: Fe) -> Fe {
+    let wide: [u64; 32] = [0; 32]
+    for i in 0..16 {
+        for j in 0..16 { wide[i + j] += a.limbs[i] * b.limbs[j] }
+    }
+    let out = FE_ONE
+    for i in 0..16 { out.limbs[i] = wide[i] + wide[i + 16] * 38 }
+    fe_carry(mut out)
+    out
+}
+
+/// Fully reduced, so that equal elements have equal limbs.
+priv fn fe_canonical(a: Fe) -> Fe {
+    let out = a
+    fe_carry(mut out)
+    // At most two subtractions of p separate a carried value from its canonical form.
+    for _ in 0..2 {
+        let trial = out
+        let borrow: u64 = 0
+        for i in 0..16 {
+            let p: u64 = if i == 0 { 0xffed } else if i == 15 { 0x7fff } else { 0xffff }
+            let diff: u64 = trial.limbs[i] + 0x10000 - p - borrow
+            trial.limbs[i] = diff & 0xffff
+            borrow = 1 - (diff >> 16)
+        }
+        if borrow == 0 { out = trial }
+    }
+    out
+}
+
+/// Euler's criterion: a^((p-1)/2) is 1 for squares, 0 for zero and -1 otherwise.
+priv fn fe_is_square(a: Fe) -> bool {
+    // (p - 1) / 2 = 2^254 - 10: bits 253..=4 are set, then 0110.
+    let acc = FE_ONE
+    for step in 0..254 {
+        let bit: u64 = 253 - step
+        acc = fe_mul(acc, acc)
+        if bit >= 4 || bit == 2 || bit == 1 { acc = fe_mul(acc, a) }
+    }
+    let r = fe_canonical(acc)
+    for i in 1..16 {
+        if r.limbs[i] != 0 { return false }
+    }
+    r.limbs[0] <= 1
+}
+
+/// Whether `bytes` is the compressed form of a point on edwards25519.
+///
+/// Solving the curve equation for x gives x^2 = (y^2 - 1) / (d y^2 + 1), and a quotient is a
+/// square exactly when the product of its halves is, which spares an inversion.
+pub fn is_curve_point(bytes: [u8; 32]) -> bool {
+    let y = FE_ONE
+    for i in 0..16 { y.limbs[i] = std.bytes.load_u16_le(bytes, i * 2).to_u64() }
+    y.limbs[15] = y.limbs[15] & 0x7fff
+    let yy = fe_mul(y, y)
+    fe_is_square(fe_mul(fe_sub(yy, FE_ONE), fe_add(fe_mul(FE_D, yy), FE_ONE)))
+}
