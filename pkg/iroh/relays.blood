@@ -101,15 +101,7 @@ priv fn dial_while_open(endpoint: u64, p: RelayPlan) -> Result<iroh.relay.Sessio
         Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
-    let errand = new_errand()
-    scope {
-        let token = std.tasks.scope_token()
-        let watcher = fork { if closes_during(endpoint, errand) { token.cancel() } }
-        let made = try dial_relay(endpoint, p)
-        end_errand(endpoint, errand)
-        watcher.join_ok()
-        move made
-    }
+    while_open(endpoint) { try dial_relay(endpoint, p) }
 }
 
 priv fn dial_relay(endpoint: u64, p: RelayPlan) -> iroh.relay.Session
@@ -140,9 +132,20 @@ fn key_of(endpoint: u64) -> iroh.base.SecretKey needs { Iroh } {
     }
 }
 
-// To cancel something when the endpoint closes, watch over it from another task of the same scope.
+/// Runs `body`, and cancels whatever it waits for if the endpoint closes meanwhile.
+@inline
+fn while_open<R: ?Discard>(endpoint: u64, body: || -> R) -> R needs { Iroh, std.tasks.Tasks, std.sys.Poll } {
+    let errand = new_errand()
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { if closes_during(endpoint, errand) { token.cancel() } }
+        defer watcher.join_ok()
+        defer end_errand(endpoint, errand)
+        body()
+    }
+}
 
-fn new_errand() -> u64 needs { Iroh } {
+priv fn new_errand() -> u64 needs { Iroh } {
     let errand: u64 = 0
     Iroh.with { mut s =>
         errand = s.fresh()
@@ -151,7 +154,7 @@ fn new_errand() -> u64 needs { Iroh } {
     errand
 }
 
-fn end_errand(endpoint: u64, errand: u64) needs { Iroh } {
+priv fn end_errand(endpoint: u64, errand: u64) needs { Iroh } {
     Iroh.with { mut s =>
         let _ = s.errands.remove(errand)
         s.ring(endpoint, .Endpoint)
@@ -159,7 +162,7 @@ fn end_errand(endpoint: u64, errand: u64) needs { Iroh } {
 }
 
 /// Waits for the end of the errand, or of the endpoint. Answers whether it was the latter.
-fn closes_during(endpoint: u64, errand: u64) -> bool needs { Iroh, std.sys.Poll } {
+priv fn closes_during(endpoint: u64, errand: u64) -> bool needs { Iroh, std.sys.Poll } {
     let closed = false
     let waited = try wait_until(endpoint, .Endpoint, .None) { mut s =>
         closed = !s.is_open(endpoint)

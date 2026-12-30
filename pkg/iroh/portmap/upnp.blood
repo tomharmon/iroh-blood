@@ -1,0 +1,125 @@
+namespace iroh.portmap
+
+// The texts of UPnP: finding a router, reading what it offers, and asking it for a port. No I/O in
+// here.
+
+priv const GATEWAY: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+
+/// What to send to every device of the network to find the router.
+fn search_text() -> str {
+    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: $GATEWAY\r\n\r\n"
+}
+
+/// Where the device that answered describes itself. Only an address of its own will do, or anyone in
+/// the network could make us send requests anywhere.
+fn description_url(answer: [u8], from: std.sys.SocketAddr) -> Option<(std.sys.SocketAddr, str)> {
+    let .Some(head) = iroh.net.HttpHead.read(answer) catch { iroh.net.BadHttp {} => .None } else { return .None }
+    let .Some(location) = head.field("location") else { return .None }
+    let url = std.url.parse(location) catch { std.Malformed { .. } => return .None }
+    if url.scheme != "http" { return .None }
+    let at = std.sys.SocketAddr.parse_ip(url.host, url.port ?? 80) catch { std.Malformed { .. } => return .None }
+    if at.ip() != from.ip() { return .None }
+    let query = if url.query is .Some(q) { "?$q" } else { "" }
+    .Some((at, "${url.path}$query"))
+}
+
+/// The part of a router that forwards ports.
+@derive(Eq)
+struct Service {
+    kind: str
+    control: str
+}
+
+/// Finds that part in a device's description.
+fn find_service(description: str) -> Option<Service> {
+    let kind = ""
+    let control = ""
+    let best: Option<Service> = .None
+    each_element(description) { e =>
+        match e {
+            .Start(name) => if name == "service" {
+                kind = ""
+                control = ""
+            }
+            .Text { name, value } => {
+                if name == "serviceType" { kind = value.clone() }
+                if name == "controlURL" { control = value.clone() }
+            }
+            .End(name) => {
+                let forwards = kind.contains(":WANIPConnection:") || kind.contains(":WANPPPConnection:")
+                if name == "service" && forwards && !control.is_empty() && best.is_none() {
+                    best = .Some(Service { kind: kind.clone(), control: path_of(control) })
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The path of a control URL, which may come with or without the rest.
+priv fn path_of(control: str) -> str {
+    if control.starts_with("/") { return control.clone() }
+    let url = std.url.parse(control) catch { std.Malformed { .. } => return "/$control" }
+    url.path.clone()
+}
+
+priv enum Element {
+    Start(str)
+    End(str)
+    /// The text of an element that holds nothing else.
+    Text { name: str, value: str }
+}
+
+/// Goes through a document, as far as it is well-formed.
+priv fn each_element(text: str, take: |Element| -> ()) {
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    let open = ""
+    let value = ""
+    loop {
+        let step = s.next() catch { _ => return }
+        let .Token { token: t } = step else { return }
+        let name = std.text.from_utf8_slice(t.local(s.buffer())) ?? ""
+        match t.kind {
+            .StartTag => {
+                open = name.clone()
+                value = ""
+                take(.Start(name))
+            }
+            .Text => value.push(xml.decode(t.content(s.buffer())))
+            .Cdata => value.push(std.text.from_utf8_slice(t.content(s.buffer())) ?? "")
+            .EndTag => {
+                if name == open { take(.Text { name: name.clone(), value: value.trim().clone() }) }
+                open = ""
+                take(.End(name))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An HTTP request that has the service do something.
+fn call(service: Service, host: std.sys.SocketAddr, action: str, arguments: Vec<(str, str)>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:$action xmlns:u=\"")
+    xml.escape_attr(mut body, service.kind)
+    body.push_str("\">")
+    for a in arguments {
+        body.push_str("<${a.0}>")
+        xml.escape_text(mut body, a.1)
+        body.push_str("</${a.0}>")
+    }
+    body.push_str("</u:$action></s:Body></s:Envelope>\r\n")
+    let head = "POST ${service.control} HTTP/1.1\r\nHost: ${host.text()}\r\nConnection: close\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: ${body.len()}\r\nSOAPAction: \"${service.kind}#$action\"\r\n\r\n"
+    let all = std.bytes.of_str(head)
+    all.append_cloned(body.into_vec())
+    all
+}
+
+/// The text of the first element called `name` in a reply.
+fn answer_of(reply: str, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    each_element(reply) { e => if e is .Text { name: n, value } { if n == name && out.is_none() { out = .Some(value.clone()) } } }
+    out
+}

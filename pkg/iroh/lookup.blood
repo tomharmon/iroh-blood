@@ -97,16 +97,13 @@ priv fn search(e: Endpoint, id: iroh.base.EndpointId, found: std.sync.Channel<Lo
         if seat.known.lookup(id) is .Some(info) { let _ = found.try_send(Located { info: info.clone(), source: "memory", updated_at: .None }) }
     } }
     let errors = std.sync.Channel.unbounded<str>()
-    let errand = new_errand()
-    scope {
-        let token = std.tasks.scope_token()
-        let watcher = fork { if closes_during(endpoint, errand) { token.cancel() } }
-        defer watcher.join_ok()
-        defer end_errand(endpoint, errand)
-        let crew = new_crew()
-        defer crew.dismiss()
-        for i in 0..lookups.len() {
-            crew.tasks.push_linear(fork { if (try ask(e, id, lookups[i], dial, found)) is .Err(why) { let _ = errors.try_send(why.what) } })
+    while_open(endpoint) {
+        scope {
+            let crew = new_crew()
+            defer crew.dismiss()
+            for i in 0..lookups.len() {
+                crew.tasks.push_linear(fork { if (try ask(e, id, lookups[i], dial, found)) is .Err(why) { let _ = errors.try_send(why.what) } })
+            }
         }
     }
     errors.into_vec()
@@ -224,15 +221,8 @@ priv fn put_while_open(endpoint: u64, o: PkarrOptions, info: iroh.dns.EndpointIn
     let .Ok(packet) = signed else { return false }
     let .Some(at) = site_and_path(o.url) else { return false }
     let path = "${at.1}/${info.id.to_z32()}"
-    let errand = new_errand()
-    scope {
-        let token = std.tasks.scope_token()
-        let watcher = fork { if closes_during(endpoint, errand) { token.cancel() } }
-        defer watcher.join_ok()
-        defer end_errand(endpoint, errand)
-        let got = try request(at.0, "PUT", path, [], packet.to_relay_payload(), dial, iroh.net.after_ms(PKARR_MS))
-        if got is .Ok(reply) { reply.0.head.status() / 100 == 2 } else { false }
-    }
+    let got = while_open(endpoint) { try request(at.0, "PUT", path, [], packet.to_relay_payload(), dial, iroh.net.after_ms(PKARR_MS)) }
+    if got is .Ok(reply) { reply.0.head.status() / 100 == 2 } else { false }
 }
 
 fn unix_us() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000).to_u64() }

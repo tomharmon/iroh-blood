@@ -136,6 +136,7 @@ fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base
             .Dns(_) => false
         }
     }
+    let wants_port = seat.options.portmap && !seat.bound.is_empty()
     s.nodes.insert(id, move node)
     s.seats.insert(id, move seat)
     s.keys.push_linear(move key)
@@ -144,6 +145,7 @@ fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base
     s.socket_owners.push(id)
     s.job(.Drive(id))
     s.job(.Survey(id))
+    if wants_port { s.job(.Portmap(id)) }
     for i in 0..publishing.len() { if publishing[i] { s.job(.Publish { endpoint: id, which: i }) } }
     id
 }

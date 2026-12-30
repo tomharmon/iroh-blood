@@ -1,0 +1,11 @@
+Package {
+    name: "iroh.portmap"
+    version: "0.1.0"
+    caps: [.Fs, .Net]
+    deps: [
+        Dep { name: "iroh.net", caps: [.Fs, .Net] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "xml", source: .Blood }
+    ]
+    test_caps: [.Fs, .Net, .Clock, .Random, .Scheduler]
+}

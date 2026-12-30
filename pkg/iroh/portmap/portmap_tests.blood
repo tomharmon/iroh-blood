@@ -1,0 +1,169 @@
+namespace iroh.portmap
+
+priv const ME: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+
+test "requests look as the RFCs have them" {
+    assert pmp_address() == [0u8, 0].to_vec()
+    assert pmp_map(0x1234, 0x5678, 7200) == [0u8, 1, 0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x1c, 0x20].to_vec()
+    let hello = pcp_announce(ME)
+    assert hello.len() == 24 && hello[0] == 2 && hello[1] == 0
+    assert hello.slice(18, 24) == [0xffu8, 0xff, 127, 0, 0, 1].to_vec()
+    let map = pcp_map([9; 12], ME, 0x1234, .Some(Outside { ip: ME, port: 0x5678 }), 7200)
+    assert map.len() == 60 && map[1] == 1 && map[24] == 9 && map[36] == 17
+    assert map.slice(40, 44) == [0x12u8, 0x34, 0x56, 0x78].to_vec()
+}
+
+test "answers are read back, and noise is not" {
+    assert read_router([0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 5]) == .Some(.PmpAddress(std.sys.Ipv4Addr.from_octets([203, 0, 113, 5])))
+    assert read_router([0, 129, 0, 0, 0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x1c, 0x20])
+        == .Some(.PmpMapped { port: 0x1234, outside: 0x5678, lifetime: 7200 })
+    assert read_router([0, 129, 0, 2, 0, 0, 0, 1]) == .Some(.Refused { code: 2 })
+    assert read_router(pmp_address()) == .None
+    assert read_router(pcp_announce(ME)) == .None
+    let word = pcp_answer(pcp_map([9; 12], ME, 0x1234, .None, 60), 4711)
+    assert read_router(word) == .Some(.PcpMapped { nonce: [9; 12], port: 0x1234, at: Outside { ip: ME, port: 4711 }, lifetime: 60 })
+    for n in 0..word.len() { let _ = read_router(word.slice(0, n)) }
+}
+
+/// What a PCP server answers to `request`, giving out the port `outside`.
+fn pcp_answer(request: Vec<u8>, outside: u16) -> Vec<u8> {
+    let out = request.clone()
+    out[1] = out[1] | 0x80
+    out[3] = 0
+    if out.len() == 60 {
+        out[42] = (outside >> 8).to_u8()
+        out[43] = (outside & 0xff).to_u8()
+        for i in 0..4 { out[56 + i] = ME.octets()[i] }
+    }
+    out
+}
+
+test "a router's description leads to the service that forwards ports" {
+    let text = """
+<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0"><device><friendlyName>Tom &amp; Jerry</friendlyName><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/l3f</controlURL></service></serviceList>
+<deviceList><device><serviceList><service>
+  <serviceType> urn:schemas-upnp-org:service:WANIPConnection:1 </serviceType>
+  <serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId><controlURL>http://192.168.1.1:5000/ctl/IPConn</controlURL>
+</service></serviceList></device></deviceList></device></root>
+"""
+    assert find_service(text) == .Some(Service { kind: "urn:schemas-upnp-org:service:WANIPConnection:1", control: "/ctl/IPConn" })
+    assert find_service("<root><service>") == .None
+    assert find_service("not xml at all") == .None
+}
+
+test "only the device that answered is believed about where it is" {
+    let from = std.sys.SocketAddr.parse("192.168.1.1:1900")?
+    let good = std.bytes.of_str("HTTP/1.1 200 OK\r\nST: x\r\nLocation: http://192.168.1.1:5000/desc.xml\r\n\r\n")
+    assert description_url(good, from) == .Some((std.sys.SocketAddr.parse("192.168.1.1:5000")?, "/desc.xml"))
+    let sly = std.bytes.of_str("HTTP/1.1 200 OK\r\nLocation: http://10.0.0.1/desc.xml\r\n\r\n")
+    assert description_url(sly, from) == .None
+}
+
+test "routers are looked for where they usually are" {
+    let text = likely_routers(std.sys.Ipv4Addr.parse("192.168.7.20")?).map { r => r.text() }
+    assert text == ["192.168.7.1", "192.168.7.254"].to_vec()
+}
+
+// A router on this machine.
+
+enum Speaks { Pcp, NatPmp, Upnp }
+
+/// Answers `count` datagrams as a router that speaks one protocol would.
+fn play_router(udp: iroh.net.Udp, speaks: Speaks, http_port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = udp.watch(mut slot)?
+    loop {
+        let got = std.bytes.Bytes.new()
+        let .Some(from) = udp.receive(mut got) else {
+            let _ = std.sync.wait_any(mut slot, [src], .None) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => return }
+            continue
+        }
+        let request = got.into_vec()
+        match speaks {
+            .Pcp => if request[0] == 2 { let _ = udp.send(from, pcp_answer(request, 4711)) }
+            .NatPmp => if request[0] == 0 {
+                let _ = udp.send(from, if request[1] == 0 { [0u8, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 5].to_vec() } else {
+                    [0u8, 129, 0, 0, 0, 0, 0, 1, request[4], request[5], 0x12, 0x67, 0, 0, 0, 60].to_vec()
+                })
+            }
+            .Upnp => if request[0] == 'M' {
+                let _ = udp.send(from, std.bytes.of_str("HTTP/1.1 200 OK\r\nST: $GATEWAY\r\nLOCATION: http://127.0.0.1:$http_port/root.xml\r\n\r\n"))
+            }
+        }
+    }
+}
+
+/// The part of a UPnP router that speaks HTTP. It knows only permanent mappings, and port 7000 is taken.
+fn play_upnp(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError, iroh.net.StreamError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+    loop {
+        let _ = std.sync.wait_any(mut slot, [src], .None) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => return }
+        let .Ok(fd) = move try std.sys.Net.accept_nonblocking(listener) else { continue }
+        let stream = iroh.net.Stream.plain(move fd)?
+        let deadline = iroh.net.after_ms(2_000)
+        let got = std.bytes.Bytes.new()
+        let request = ""
+        loop {
+            stream = stream.receive_some(mut got, deadline)?
+            let head = iroh.net.HttpHead.read(got) catch { iroh.net.BadHttp {} => .None }
+            let .Some(h) = head else { continue }
+            if got.len() < h.len + (std.num.parse_u64(h.field("content-length") ?? "0") ?? 0) { continue }
+            request = std.text.from_utf8_slice(got.view_of()) ?? ""
+            break
+        }
+        let (status, body) = upnp_reply(request)
+        stream = stream.send_all(std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n\r\n$body"), deadline)?
+        stream.close()
+    }
+}
+
+fn upnp_reply(request: str) -> (str, str) {
+    if request.starts_with("GET /root.xml ") {
+        return ("200 OK", "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>ctl</controlURL></service></root>")
+    }
+    if !request.starts_with("POST /ctl ") { return ("404 Not Found", "") }
+    if request.contains("#GetExternalIPAddress\"") {
+        return ("200 OK", "<s:Envelope><s:Body><u:R><NewExternalIPAddress>203.0.113.9</NewExternalIPAddress></u:R></s:Body></s:Envelope>")
+    }
+    if request.contains("#DeletePortMapping\"") { return ("200 OK", "") }
+    let code = if request.contains("<NewExternalPort>7000<") { "718" } else if !request.contains("<NewLeaseDuration>0<") { "725" } else { "" }
+    if code.is_empty() { ("200 OK", "") } else { ("500 Oops", "<s:Fault><errorCode>$code</errorCode></s:Fault>") }
+}
+
+/// Runs a router and asks it for a port.
+fn try_router(speaks: Speaks) -> Mapping
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { std.sys.IoError, PortmapError }
+{
+    let udp = iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
+    defer udp.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let http_port = std.sys.Net.local_port(listener)?
+    let places = Places { interfaces: [ME], routers: [ME], control_port: udp.port(), call_out_to: std.sys.SocketAddr.localhost(udp.port()) }
+    scope {
+        let token = std.tasks.scope_token()
+        let router = fork { play_router(udp, speaks, http_port) ?? () }
+        defer router.join_ok()
+        let web = fork { play_upnp(listener) ?? () }
+        defer web.join_ok()
+        defer token.cancel()
+        acquire(places, 7000, .None)?
+    }
+}
+
+test "every kind of router gives us a port" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let pcp = try_router(.Pcp)?
+        assert pcp.protocol() == "PCP" && pcp.outside == Outside { ip: ME, port: 4711 } && pcp.lifetime == 7200
+        let pmp = try_router(.NatPmp)?
+        assert pmp.protocol() == "NAT-PMP" && pmp.outside.ip.text() == "203.0.113.5" && pmp.outside.port == 0x1267
+        let upnp = try_router(.Upnp)?
+        assert upnp.protocol() == "UPnP" && upnp.outside.ip.text() == "203.0.113.9" && upnp.outside.port != 7000
+    }
+}

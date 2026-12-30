@@ -1,0 +1,87 @@
+namespace iroh
+
+// The task that keeps a port of the home router forwarded to an endpoint.
+
+/// How long to leave routers alone after none gave us a port.
+priv const RETRY_MS: u64 = 600_000
+
+/// Keeps a port forwarded until the endpoint closes, then gives it back.
+fn keep_port(endpoint: u64) needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let perch = Perch.at(endpoint, .Portmapper)
+    let held: Option<iroh.portmap.Mapping> = .None
+    let wish: Option<iroh.portmap.Outside> = .None
+    let asked_for: Option<PortWish> = .None
+    let next_at: u64 = 0
+    loop {
+        let now: Option<PortWish> = .None
+        Iroh.with { mut s => now = s.port_wish(endpoint) }
+        let .Some(w) = now else { break }
+        if asked_for != .Some(w) {
+            // Another port, or another network, where the old mapping is of no use.
+            if held is .Some(m) { m.release() }
+            held = .None
+            asked_for = .Some(w)
+            next_at = 0
+        }
+        if iroh.net.now_ns() >= next_at {
+            let places = iroh.portmap.Places { interfaces: private_ips() }
+            if places.interfaces.is_empty() { held = .None } else {
+                held = ask_routers(endpoint, places, w.port, wish)
+                Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, _ => n.metrics.portmap_attempts += 1 } } }
+            }
+            if held is .Some(m) {
+                wish = .Some(m.outside)
+                // Renew in good time.
+                next_at = iroh.net.after_ms(std.num.max(m.lifetime.to_u64() * 500, 10_000))
+            } else { next_at = iroh.net.after_ms(RETRY_MS) }
+            let outside: Option<iroh.base.IpPort> = if held is .Some(m) {
+                .Some(iroh.base.IpPort.new(std.sys.SocketAddr.v4(m.outside.ip, m.outside.port)))
+            } else { .None }
+            Iroh.with { mut s => s.forwarded(endpoint, outside) }
+        }
+        if !perch.wait([], .Some(next_at)) { break }
+    }
+    perch.leave()
+    if held is .Some(m) { m.release() }
+}
+
+priv fn ask_routers(endpoint: u64, places: iroh.portmap.Places, port: u16, wish: Option<iroh.portmap.Outside>) -> Option<iroh.portmap.Mapping>
+    needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
+{
+    let got = while_open(endpoint) { try iroh.portmap.acquire(places, port, wish) }
+    if got is .Ok(m) { .Some(m.clone()) } else { .None }
+}
+
+/// Which port to have forwarded.
+@derive(Copy, Eq)
+priv struct PortWish {
+    port: u16
+    /// Counts the networks we have been in.
+    network: u64
+}
+
+/// `.None` once the endpoint is closed, or if it has no port that a router could forward to.
+priv fn State.port_wish(s: State, endpoint: u64) -> Option<PortWish> {
+    let .Some(n) = s.nodes.get_view(endpoint) else { return .None }
+    let .Some(seat) = s.seats.get_view(endpoint) else { return .None }
+    if n.is_closing { return .None }
+    for b in seat.bound { if !b.is_v6() && !b.is_loopback() { return .Some(PortWish { port: b.port(), network: n.network }) } }
+    .None
+}
+
+/// Notes what the router forwards to us now.
+priv fn State.forwarded(mut s: State, endpoint: u64, outside: Option<iroh.base.IpPort>) {
+    let is_new = false
+    let _ = s.seats.modify(endpoint) { mut seat =>
+        is_new = seat.portmapped != outside
+        seat.portmapped = outside
+    }
+    if !is_new { return }
+    let _ = s.on_node(endpoint) { mut n, _ => n.metrics.portmap_updates += 1 }
+    s.ring(endpoint, .Surveyor)
+}
+
+/// Our addresses in networks that need a router to be reached from outside.
+priv fn private_ips() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    (std.sys.Net.local_addrs() ?? []).filter { ip => iroh.base.IpPort.new(std.sys.SocketAddr.v4(ip, 0)).is_private() }
+}

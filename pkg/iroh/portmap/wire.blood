@@ -1,0 +1,94 @@
+namespace iroh.portmap
+
+// The datagrams of PCP (RFC 6887) and of its predecessor NAT-PMP (RFC 6886). Routers answer both at
+// the same port, and tell them apart by the first byte.
+
+const ROUTER_PORT: u16 = 5351
+
+priv const PMP: u8 = 0
+priv const PCP: u8 = 2
+priv const ANSWER: u8 = 0x80
+priv const UDP: u8 = 17
+
+/// Asks a router whether it speaks PCP.
+fn pcp_announce(me: std.sys.Ipv4Addr) -> Vec<u8> { pcp_head(0, 0, me).into_vec() }
+
+priv fn pcp_head(opcode: u8, lifetime: u32, me: std.sys.Ipv4Addr) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(60)
+    out.push_bytes([PCP, opcode, 0, 0])
+    out.push_u32_be(lifetime)
+    push_mapped(mut out, me)
+    out
+}
+
+/// PCP writes IPv4 addresses as IPv6.
+priv fn push_mapped(mut out: std.bytes.Bytes, ip: std.sys.Ipv4Addr) {
+    out.push_u64_be(0)
+    out.push_u32_be(0xffff)
+    out.push_u32_be(ip.bits())
+}
+
+/// Asks for a port. A lifetime of 0 gives it back.
+fn pcp_map(nonce: [u8; 12], me: std.sys.Ipv4Addr, port: u16, wish: Option<Outside>, lifetime: u32) -> Vec<u8> {
+    let out = pcp_head(1, lifetime, me)
+    out.push_bytes(nonce)
+    out.push_bytes([UDP, 0, 0, 0])
+    out.push_u16_be(port)
+    let w = wish ?? Outside { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    out.push_u16_be(w.port)
+    push_mapped(mut out, w.ip)
+    out.into_vec()
+}
+
+/// Asks a router for its public address, by NAT-PMP.
+fn pmp_address() -> Vec<u8> { [PMP, 0] }
+
+fn pmp_map(port: u16, wish: u16, lifetime: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_bytes([PMP, 1, 0, 0])
+    out.push_u16_be(port)
+    out.push_u16_be(wish)
+    out.push_u32_be(lifetime)
+    out.into_vec()
+}
+
+/// What a router answers.
+@derive(Copy, Eq, Show)
+enum RouterWord {
+    /// It speaks PCP.
+    PcpHere
+    PcpMapped { nonce: [u8; 12], port: u16, at: Outside, lifetime: u32 }
+    PmpAddress(std.sys.Ipv4Addr)
+    PmpMapped { port: u16, outside: u16, lifetime: u32 }
+    /// It will not, for the reason given by this code.
+    Refused { code: u16 }
+}
+
+/// `.None` for anything that is not such an answer.
+fn read_router(bytes: [u8]) -> Option<RouterWord> {
+    if bytes.len() < 4 || bytes[1] & ANSWER == 0 { return .None }
+    let opcode = bytes[1] & 0x7f
+    if bytes[0] == PMP {
+        let code = std.bytes.load_u16_be(bytes, 2)
+        if code != 0 { return .Some(.Refused { code }) }
+        if opcode == 0 && bytes.len() >= 12 { return .Some(.PmpAddress(ip_at(bytes, 8))) }
+        if opcode == 1 && bytes.len() >= 16 {
+            return .Some(.PmpMapped {
+                port: std.bytes.load_u16_be(bytes, 8), outside: std.bytes.load_u16_be(bytes, 10), lifetime: std.bytes.load_u32_be(bytes, 12)
+            })
+        }
+        return .None
+    }
+    if bytes[0] != PCP || bytes.len() < 24 { return .None }
+    if bytes[3] != 0 { return .Some(.Refused { code: bytes[3].to_u16() }) }
+    if opcode == 0 { return .Some(.PcpHere) }
+    if opcode != 1 || bytes.len() < 60 || bytes[36] != UDP { return .None }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = bytes[24 + i] }
+    // The outside address must be IPv4 in IPv6 clothes.
+    if std.bytes.load_u64_be(bytes, 44) != 0 || std.bytes.load_u32_be(bytes, 52) != 0xffff { return .None }
+    let at = Outside { ip: ip_at(bytes, 56), port: std.bytes.load_u16_be(bytes, 42) }
+    .Some(.PcpMapped { nonce, port: std.bytes.load_u16_be(bytes, 40), at, lifetime: std.bytes.load_u32_be(bytes, 4) })
+}
+
+priv fn ip_at(bytes: [u8], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, at)) }

@@ -1,0 +1,317 @@
+namespace iroh.portmap
+
+// Having the router of a home network forward a UDP port to us, so that others can reach us from
+// outside.
+
+/// Where a forwarded port can be reached from outside.
+@derive(Copy, Eq, Show)
+pub struct Outside {
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+}
+
+/// The way in which a router was asked.
+priv enum Way {
+    Pcp { nonce: [u8; 12] }
+    NatPmp
+    Upnp { at: std.sys.SocketAddr, service: Service }
+}
+
+/// A port that the router forwards to us for a while.
+pub struct Mapping {
+    pub outside: Outside
+    /// For how many seconds from the time it was made.
+    pub lifetime: u32
+    priv me: std.sys.Ipv4Addr
+    priv port: u16
+    /// Where to say that we need it no more.
+    priv router: std.sys.SocketAddr
+    priv way: Way
+}
+
+/// "PCP", "NAT-PMP" or "UPnP".
+pub fn Mapping.protocol(m: Mapping) -> str {
+    match m.way {
+        .Pcp { .. } => "PCP"
+        .NatPmp => "NAT-PMP"
+        .Upnp { .. } => "UPnP"
+    }
+}
+
+@derive(Eq)
+pub enum PortmapError {
+    /// No router answered that forwards ports.
+    NoRouter
+    /// There is one, but it did not do it.
+    Refused(str)
+}
+
+impl Show for PortmapError {
+    fn show(e: PortmapError, mut out: str) {
+        match e {
+            .NoRouter => out.push("no router that forwards ports")
+            .Refused(why) => out.push("the router refused: $why")
+        }
+    }
+}
+
+/// Where to look for a router.
+pub struct Places {
+    /// Our own addresses, one for each network we are in.
+    pub interfaces: Vec<std.sys.Ipv4Addr>
+    /// Routers to ask besides those where one would expect them.
+    pub routers: Vec<std.sys.Ipv4Addr> = []
+    /// Where the routers listen for PCP and NAT-PMP, and where to call out for UPnP.
+    pub control_port: u16 = ROUTER_PORT
+    pub call_out_to: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
+}
+
+/// How long to wait for anyone to answer, and how much longer for someone better once there is one.
+priv const SEARCH_MS: u64 = 1_500
+priv const BETTER_MS: u64 = 250
+priv const ANSWER_MS: u64 = 1_000
+priv const HTTP_MS: u64 = 3_000
+/// How long to ask for a port, in seconds.
+priv const LEASE: u32 = 7_200
+
+/// A router that has answered.
+priv struct Router {
+    me: std.sys.Ipv4Addr
+    at: std.sys.SocketAddr
+    offer: Offer
+}
+
+priv enum Offer {
+    /// UPnP, with where the device describes itself.
+    Upnp { port: u16, path: str }
+    NatPmp { outside: std.sys.Ipv4Addr }
+    Pcp
+}
+
+/// Has a router forward a port to `port` of ours, the one of `wish` if it can. This takes a few seconds
+/// at most.
+pub fn acquire(places: Places, port: u16, wish: Option<Outside>) -> Mapping
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { PortmapError }
+{
+    let failure = PortmapError.NoRouter
+    for r in find_routers(places) {
+        let made = match r.offer {
+            .Pcp => try map_pcp(r, port, wish)
+            .NatPmp { outside } => try map_pmp(r, outside, port, wish)
+            .Upnp { port: http_port, path } => try map_upnp(r, r.at.with_port(http_port), path, port, wish)
+        }
+        match made {
+            .Ok(m) => return m.clone()
+            .Err(e) => { failure = e.clone() }
+        }
+    }
+    fail failure
+}
+
+/// Gives a port back. Nothing is lost if this gets lost, since mappings expire.
+pub fn Mapping.release(m: Mapping) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match m.way {
+        .Pcp { nonce } => tell(m.me, m.router, pcp_map(nonce, m.me, m.port, .None, 0))
+        .NatPmp => tell(m.me, m.router, pmp_map(m.port, 0, 0))
+        .Upnp { at, service } => {
+            let arguments = [("NewRemoteHost", ""), ("NewExternalPort", "${m.outside.port}"), ("NewProtocol", "UDP")].to_vec()
+            let _ = try soap(service, at, "DeletePortMapping", arguments)
+        }
+    }
+}
+
+priv fn tell(me: std.sys.Ipv4Addr, to: std.sys.SocketAddr, datagram: Vec<u8>) needs { std.sys.Net } {
+    match move try iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
+        .Err(_) => {}
+        .Ok(udp) => {
+            let _ = udp.send(to, datagram)
+            udp.close()
+        }
+    }
+}
+
+// Finding a router.
+
+/// The addresses that routers of a network usually have, going by one of ours in it.
+fn likely_routers(me: std.sys.Ipv4Addr) -> Vec<std.sys.Ipv4Addr> {
+    let net = me.bits() & 0xffff_ff00
+    [std.sys.Ipv4Addr.from_bits(net | 1), std.sys.Ipv4Addr.from_bits(net | 254)].to_vec().filter { r => r != me }
+}
+
+/// Asks around in every network at once, and answers the first offer of each kind, best first.
+priv fn find_routers(places: Places) -> Vec<Router> needs { std.sys.Net, std.sys.Poll } {
+    let sockets = Vec.new_linear<iroh.net.Udp>()
+    defer sockets.drain_with { move u => u.close() }
+    let mine: Vec<std.sys.Ipv4Addr> = []
+    for me in places.interfaces {
+        match move try iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
+            .Err(_) => {}
+            .Ok(udp) => {
+                let routers = likely_routers(me)
+                for r in places.routers { if !routers.contains(r) { routers.push(r) } }
+                for r in routers {
+                    let at = std.sys.SocketAddr.v4(r, places.control_port)
+                    let _ = udp.send(at, pcp_announce(me))
+                    let _ = udp.send(at, pmp_address())
+                }
+                let _ = udp.send(places.call_out_to, std.bytes.of_str(search_text()))
+                sockets.push_linear(move udp)
+                mine.push(me)
+            }
+        }
+    }
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let sources: Vec<std.sync.WaitSource> = []
+    for i in 0..sockets.len_linear() { if (try sockets.view_linear()[i].watch(mut slot)) is .Ok(src) { sources.push(src) } }
+    let found: Vec<Router> = []
+    let give_up = iroh.net.after_ms(SEARCH_MS)
+    loop {
+        for i in 0..sockets.len_linear() {
+            loop {
+                let got = std.bytes.Bytes.new()
+                let .Some(from) = sockets.view_linear()[i].receive(mut got) else { break }
+                let .Some(offer) = offer_in(got, from, places.control_port) else { continue }
+                if found.is_empty() { give_up = std.num.min(give_up, iroh.net.after_ms(BETTER_MS)) }
+                if !found.any({ r => r.offer.rank() == offer.rank() }) { found.push(Router { me: mine[i], at: from, offer }) }
+            }
+        }
+        if found.any({ r => r.offer is .Pcp }) { break }
+        if iroh.net.now_ns() >= give_up || sources.is_empty() { break }
+        let _ = std.sync.wait_any(mut slot, sources, .Some(give_up)) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => break }
+    }
+    std.sort.sort_by_key(mut found) { r => r.offer.rank() }
+    found
+}
+
+priv fn offer_in(got: std.bytes.Bytes, from: std.sys.SocketAddr, control_port: u16) -> Option<Offer> {
+    if from.port() == control_port { if read_router(got) is .Some(word) {
+        return match word {
+            .PcpHere => .Some(.Pcp)
+            .PmpAddress(outside) => .Some(.NatPmp { outside })
+            _ => .None
+        }
+    } }
+    if description_url(got, from) is .Some(d) { .Some(.Upnp { port: d.0.port(), path: d.1.clone() }) } else { .None }
+}
+
+/// Which protocol to try first. The newer the simpler.
+priv fn Offer.rank(o: Offer) -> u64 {
+    match o {
+        .Pcp => 0
+        .NatPmp { .. } => 1
+        .Upnp { .. } => 2
+    }
+}
+
+// Asking it.
+
+/// Sends a request until something that `wanted` accepts comes back.
+priv fn ask<R>(r: Router, datagram: Vec<u8>, wanted: |RouterWord| -> Option<R>) -> R needs { std.sys.Net, std.sys.Poll } fails { PortmapError } {
+    let udp = iroh.net.Udp.bind(std.sys.SocketAddr.v4(r.me, 0)) catch { std.sys.IoError { .. } => fail .NoRouter }
+    defer udp.close()
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = udp.watch(mut slot) catch { std.sys.IoError { .. } => fail .NoRouter }
+    let give_up = iroh.net.after_ms(ANSWER_MS)
+    // The first may get lost.
+    for pause_ms in [250u64, 500, 1_000] {
+        let _ = udp.send(r.at, datagram)
+        let until = std.num.min(iroh.net.after_ms(pause_ms), give_up)
+        while iroh.net.now_ns() < until {
+            let got = std.bytes.Bytes.new()
+            if udp.receive(mut got) is .Some(from) {
+                if from != r.at { continue }
+                let .Some(word) = read_router(got) else { continue }
+                if word is .Refused { code } { fail .Refused("code $code") }
+                if wanted(word) is .Some(out) { return out }
+                continue
+            }
+            let _ = std.sync.wait_any(mut slot, [src], .Some(until)) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => fail .NoRouter }
+        }
+    }
+    fail .Refused("no answer")
+}
+
+priv fn map_pcp(r: Router, port: u16, wish: Option<Outside>) -> Mapping
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { PortmapError }
+{
+    let raw = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => fail .Refused("no randomness") }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = raw[i] }
+    let got = ask(r, pcp_map(nonce, r.me, port, wish, LEASE)) { w =>
+        if w is .PcpMapped { nonce: n, port: p, at, lifetime } { if n == nonce && p == port { return .Some((at, lifetime)) } }
+        .None
+    }?
+    if got.0.port == 0 { fail .Refused("no port") }
+    Mapping { outside: got.0, lifetime: got.1, me: r.me, port, router: r.at, way: .Pcp { nonce } }
+}
+
+priv fn map_pmp(r: Router, outside: std.sys.Ipv4Addr, port: u16, wish: Option<Outside>) -> Mapping
+    needs { std.sys.Net, std.sys.Poll } fails { PortmapError }
+{
+    let wanted: u16 = if wish is .Some(w) { w.port } else { 0 }
+    let got = ask(r, pmp_map(port, wanted, LEASE)) { w =>
+        if w is .PmpMapped { port: p, outside: o, lifetime } { if p == port { return .Some((o, lifetime)) } }
+        .None
+    }?
+    if got.0 == 0 { fail .Refused("no port") }
+    Mapping { outside: Outside { ip: outside, port: got.0 }, lifetime: got.1, me: r.me, port, router: r.at, way: .NatPmp }
+}
+
+/// Error codes of `AddPortMapping`.
+priv const ONLY_PERMANENT: str = "725"
+priv const TAKEN: str = "718"
+priv const PORT_TRIES: u64 = 8
+
+priv fn map_upnp(r: Router, at: std.sys.SocketAddr, path: str, port: u16, wish: Option<Outside>) -> Mapping
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { PortmapError }
+{
+    let request = "GET $path HTTP/1.1\r\nHost: ${at.text()}\r\nConnection: close\r\n\r\n"
+    let description = http(at, std.bytes.of_str(request))?
+    let .Some(service) = find_service(description.1) else { fail .Refused("it forwards no ports") }
+    let told = soap(service, at, "GetExternalIPAddress", [])?
+    let .Some(text) = answer_of(told.1, "NewExternalIPAddress") else { fail .Refused("it has no public address") }
+    let ip = std.sys.Ipv4Addr.parse(text) catch { std.Malformed { .. } => fail .Refused("it has no public address") }
+    // Try the port we had, then our own, then any.
+    let candidates: Vec<u16> = []
+    if wish is .Some(w) { candidates.push(w.port) }
+    if !candidates.contains(port) { candidates.push(port) }
+    let raw = std.sys.Random.bytes(PORT_TRIES * 2) ?? []
+    for i in 0..raw.len() / 2 { candidates.push(1024 + std.bytes.load_u16_be(raw, i * 2) % 64_000) }
+    let lease = LEASE
+    let last = ""
+    for outside in candidates {
+        // Some routers know only mappings without an end.
+        for _ in 0..2 {
+            let got = soap(service, at, "AddPortMapping", [
+                ("NewRemoteHost", ""), ("NewExternalPort", "$outside"), ("NewProtocol", "UDP"), ("NewInternalPort", "$port")
+                ("NewInternalClient", r.me.text()), ("NewEnabled", "1"), ("NewPortMappingDescription", "iroh"), ("NewLeaseDuration", "$lease")
+            ])?
+            if got.0 == 200 {
+                return Mapping {
+                    outside: Outside { ip, port: outside }, lifetime: LEASE, me: r.me, port, router: r.at
+                    way: .Upnp { at, service: service.clone() }
+                }
+            }
+            last = answer_of(got.1, "errorCode") ?? "${got.0}"
+            if last == ONLY_PERMANENT && lease > 0 { lease = 0 } else { break }
+        }
+        if last != TAKEN { break }
+    }
+    fail .Refused("error $last")
+}
+
+priv fn soap(service: Service, at: std.sys.SocketAddr, action: str, arguments: Vec<(str, str)>) -> (u16, str)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PortmapError }
+{
+    http(at, call(service, at, action, arguments))?
+}
+
+/// Answers the status and the body.
+priv fn http(at: std.sys.SocketAddr, request: Vec<u8>) -> (u16, str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PortmapError } {
+    let deadline = iroh.net.after_ms(HTTP_MS)
+    let stream = iroh.net.dial([at], deadline) catch { _ => fail .NoRouter }
+    let reply = iroh.net.exchange(move stream, request, 262_144, deadline) catch { _ => fail .Refused("bad HTTP") }
+    (reply.head.status(), std.text.from_utf8(reply.body.clone()) ?? "")
+}

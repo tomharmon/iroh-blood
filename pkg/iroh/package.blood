@@ -8,6 +8,7 @@ Package {
         Dep { name: "iroh.net", caps: [.Fs, .Net] }
         Dep { name: "iroh.dns", caps: [.Fs, .Net] }
         Dep { name: "iroh.relay", caps: [.Fs, .Net] }
+        Dep { name: "iroh.portmap", caps: [.Fs, .Net] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     test_caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env]

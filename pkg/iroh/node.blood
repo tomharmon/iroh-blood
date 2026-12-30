@@ -938,6 +938,7 @@ priv fn Node.punch(mut n: Node, now: u64, id: iroh.base.EndpointId) {
 /// Reacts to the device having moved to another network. If `is_major`, our addresses may be gone.
 fn Node.network_changed(mut n: Node, now: u64, is_major: bool) {
     n.network += 1
+    n.tell(.Portmapper)
     for url in n.lines.keys_view().to_vec() { n.tell(.Relay(url.clone())) }
     let custom: Set<u64> = Set.new()
     n.places.places.for_each { number, place => if place is .Custom(_) { let _ = custom.insert(number) } }
