@@ -927,7 +927,7 @@ priv fn send_server_flight(mut t: Tls, answer: ServerShare, early: bool, key: ir
     let hello = server_hello(t, t.entropy.hello, answer.group, .Some(answer.share.clone()))
     send(mut t, .Initial, hello)
     t.key_group = .Some(answer.group)
-    enter_handshake(mut t, answer.secret.clone())
+    enter_handshake(mut t, answer.secret)
 
     let alpn = t.alpn.clone()
     let params = t.params.clone()

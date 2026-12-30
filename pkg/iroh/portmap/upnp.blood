@@ -78,7 +78,7 @@ priv fn each_element(text: str, take: |Element| -> ()) {
     let open = ""
     let value = ""
     loop {
-        let step = s.next() catch { _ => return }
+        let .Ok(step) = try s.next() else { return }
         let .Token { token: t } = step else { return }
         let name = std.text.from_utf8_slice(t.local(s.buffer())) ?? ""
         match t.kind {

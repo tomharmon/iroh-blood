@@ -3,6 +3,7 @@ namespace iroh
 // The UDP sockets of an endpoint.
 
 /// A socket to bind.
+@derive(Copy)
 pub struct Bind {
     pub addr: iroh.base.IpPort
     /// The network this socket serves, as the number of leading bits of `addr` that make it up.

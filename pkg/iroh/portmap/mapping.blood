@@ -313,5 +313,5 @@ priv fn http(at: std.sys.SocketAddr, request: Vec<u8>) -> (u16, str) needs { std
     let deadline = iroh.net.after_ms(HTTP_MS)
     let stream = iroh.net.dial([at], deadline) catch { _ => fail .NoRouter }
     let reply = iroh.net.exchange(move stream, request, 262_144, deadline) catch { _ => fail .Refused("bad HTTP") }
-    (reply.head.status(), std.text.from_utf8(reply.body.clone()) ?? "")
+    (reply.head.status(), std.text.from_utf8_slice(reply.body) ?? "")
 }
