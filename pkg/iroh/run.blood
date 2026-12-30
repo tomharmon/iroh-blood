@@ -4,7 +4,8 @@ namespace iroh
 // that moves its datagrams.
 
 /// Runs `body`, within which endpoints work. Before it returns, whatever is still open is closed and
-/// every task has ended.
+/// every task has ended. What fails in `body` fails in the function around the call, so no `?` is needed
+/// on `run` itself.
 @inline
 pub fn run<R>(body: || -> R fails E) -> R
     needs {
