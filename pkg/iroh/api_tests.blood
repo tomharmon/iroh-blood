@@ -267,3 +267,18 @@ test "forty connections at once" {
         }
     }
 }
+
+test "an endpoint with nothing to do does nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let e = Endpoint.bind(loopback_options("none"))?
+            let _ = doze(e.number, 100)
+            let perch = Perch.at(e.number, .Endpoint)
+            let until = iroh.net.after_ms(400)
+            let wakes: u64 = 0
+            while iroh.net.now_ns() < until && perch.wait([], .Some(until)) { wakes += 1 }
+            perch.leave()
+            must(wakes < 10, "woken $wakes times")
+        }
+    }
+}
