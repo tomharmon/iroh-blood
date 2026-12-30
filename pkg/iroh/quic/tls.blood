@@ -805,10 +805,9 @@ priv fn send_server_flight(mut t: Tls, peer_share: Vec<u8>, early: bool, key: ir
                 nest16(mut e) { mut l => nest8(mut l) { mut a => a.push_bytes(alpn) } }
             }
             extension(mut b, EXT_TRANSPORT_PARAMS) { mut e => e.push_bytes(params) }
-            if !resumed {
-                extension(mut b, EXT_CLIENT_CERT_TYPE) { mut e => e.push_byte(RAW_PUBLIC_KEY) }
-                extension(mut b, EXT_SERVER_CERT_TYPE) { mut e => e.push_byte(RAW_PUBLIC_KEY) }
-            }
+            // Pointless when resuming, but rustls insists on them even then.
+            extension(mut b, EXT_CLIENT_CERT_TYPE) { mut e => e.push_byte(RAW_PUBLIC_KEY) }
+            extension(mut b, EXT_SERVER_CERT_TYPE) { mut e => e.push_byte(RAW_PUBLIC_KEY) }
             if early { extension(mut b, EXT_EARLY_DATA) { mut _ => } }
         }
     }
