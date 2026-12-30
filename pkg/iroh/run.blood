@@ -82,7 +82,7 @@ priv const BATCH: u64 = 64
 priv const FAREWELL_US: u64 = 3_000_000
 
 /// Moves an endpoint's datagrams between its sockets and its node until it is closed.
-priv fn drive(endpoint: u64) needs { Iroh, std.sys.Net, std.sys.Poll } {
+priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
     let handover = std.sync.Channel.unbounded<Sockets>()
     defer handover.close_drain { move s => s.close() }
     Iroh.with { mut s => if s.take_sockets(endpoint) is .Some(x) { if handover.try_send(move x) is .Err(e) { match move e {
@@ -98,6 +98,7 @@ priv fn drive(endpoint: u64) needs { Iroh, std.sys.Net, std.sys.Poll } {
         let is_done = true
         let renew = false
         let wake_at: Option<u64> = .None
+        let key_log: Vec<str> = []
         Iroh.with { mut s =>
             let turn = s.turn(endpoint, arrived)
             departing = turn.departing.clone()
@@ -105,7 +106,9 @@ priv fn drive(endpoint: u64) needs { Iroh, std.sys.Net, std.sys.Poll } {
             is_done = turn.is_done
             renew = turn.renew
             wake_at = turn.wake_at
+            key_log = turn.key_log.clone()
         }
+        for line in key_log { Hooks.log_key(line) }
         for d in departing { let _ = sockets.send(d.0, d.1) }
         if is_done { break }
         if renew {
@@ -135,11 +138,12 @@ struct Turn {
     /// The sockets need replacing.
     renew: bool
     wake_at: Option<u64>
+    key_log: Vec<str>
 }
 
 /// Hands an endpoint what arrived, and lets it do whatever is due.
 fn State.turn(mut s: State, endpoint: u64, arrived: Vec<(iroh.base.IpPort, Vec<u8>)>) -> Turn {
-    let out = Turn { departing: [], is_busy: false, is_done: true, renew: false, wake_at: .None }
+    let out = Turn { departing: [], is_busy: false, is_done: true, renew: false, wake_at: .None, key_log: [] }
     let .Some(i) = s.nodes.index_of_opt(endpoint) else { return out }
     let .Some(key) = s.key(endpoint) else { return out }
     let now = now_us()
@@ -149,6 +153,7 @@ fn State.turn(mut s: State, endpoint: u64, arrived: Vec<(iroh.base.IpPort, Vec<u
         out.is_busy = n.pump(now, BATCH)
         while n.udp.pop_front() is .Some(d) { out.departing.push((d.0, d.1.clone())) }
         out.wake_at = n.next_timeout()
+        out.key_log = std.mem.take(mut n.key_log)
         out.is_done = n.is_closing && n.is_idle()
     }
     key.wipe()

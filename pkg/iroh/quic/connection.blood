@@ -51,6 +51,8 @@ impl Show for CloseReason {
 pub enum Event {
     /// The handshake is done: `peer` is proven and data flows freely.
     Connected
+    /// A line for a key log, if the settings ask for them. Whoever has it can read the connection.
+    KeyLog(str)
     /// Check this proof of who the server is, then `Endpoint.approve` the connection or close it.
     Judge(ServerProof)
     /// The server refused our early data. Every stream opened so far is gone.

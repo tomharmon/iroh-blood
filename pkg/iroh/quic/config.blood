@@ -45,6 +45,8 @@ pub struct QuicConfig {
     pub learn_addresses: bool = false
     /// Whether a client's address may change under a running connection.
     pub allow_migration: bool = true
+    /// Give away the connection's keys by `Event.KeyLog`, for debugging.
+    pub log_keys: bool = false
 }
 
 /// How many handshake bytes may wait for a gap to fill.

@@ -554,6 +554,10 @@ fn Connection.pump_tls(mut c: Connection, now: u64) fails { TransportError } {
 priv fn Connection.install_keys(mut c: Connection, level: Level, suite: Suite, read: Option<Vec<u8>>, write: Option<Vec<u8>>)
     fails { TransportError }
 {
+    if c.config.log_keys {
+        let is_client = c.side == .Client
+        for line in c.tls.key_log(level, if is_client { write } else { read }, if is_client { read } else { write }) { c.events.push(.KeyLog(line.clone())) }
+    }
     if level == .ZeroRtt {
         let secret = if read is .Some(r) { r.clone() } else if write is .Some(w) { w.clone() } else { return }
         c.early = .Some(direction_keys(suite, secret)?)

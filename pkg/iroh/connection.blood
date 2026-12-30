@@ -411,7 +411,7 @@ pub fn SendStream.reset(w: SendStream, code: u64) needs { Iroh } {
 }
 
 /// Waits until the other side has everything of a finished stream, or wants no more of it. Answers the
-/// code in the second case.
+/// code in the second case. After a `reset` it waits for the other side to know of that.
 pub fn SendStream.wait_done(w: SendStream) -> Option<u64> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let c = w.connection
     let code: Option<u64> = .None

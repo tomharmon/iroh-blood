@@ -1,0 +1,269 @@
+namespace iroh
+
+// What an application sees, one feature at a time, over real sockets on this machine.
+
+/// What the hooks below saw and were told to do.
+struct Diary {
+    asked: Vec<iroh.base.EndpointId> = []
+    met: u64 = 0
+    keys: Vec<str> = []
+    published: Vec<iroh.dns.EndpointInfo> = []
+    turn_away: bool = false
+    never_dial: bool = false
+}
+
+layer Hooks.Diarist(diary: std.sync.Shared<std.sync.Mutex<Diary>>): Hooks {
+    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool {
+        let ok = true
+        diary.with_mutex { mut d => ok = !d.never_dial }
+        ok
+    }
+    fn after_handshake(_c: Connection) -> Option<Rejection> {
+        let out: Option<Rejection> = .None
+        diary.with_mutex { mut d =>
+            d.met += 1
+            if d.turn_away { out = .Some(Rejection { code: 77, reason: b"not today".to_vec() }) }
+        }
+        out
+    }
+    fn find(_e: Endpoint, id: iroh.base.EndpointId, found: |iroh.dns.EndpointInfo| -> ()) {
+        let known: Vec<iroh.dns.EndpointInfo> = []
+        diary.with_mutex { mut d =>
+            d.asked.push(id)
+            known = d.published.clone()
+        }
+        for info in known { if info.id == id { found(info) } }
+    }
+    fn publish(_e: Endpoint, info: iroh.dns.EndpointInfo) { diary.with_mutex { mut d => d.published.push(info.clone()) } }
+    fn log_key(line: str) { diary.with_mutex { mut d => d.keys.push(line.clone()) } }
+}
+
+test "a second connection starts without waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            let to = local_addr(server)
+            scope {
+                let serving = fork { server.serve_incoming { i =>
+                    if (try i.start(.None)) is .Ok(a) {
+                        // Early data is there before we know from whom.
+                        echo(a.early())
+                    }
+                } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let how = ConnectOptions { alpns: [b"echo".to_vec()] }
+                let first = client.dial(to, how)?
+                assert first.early().is_none()
+                let c = first.wait()?
+                assert c.wait_handshake()?
+                let (s, r) = c.open_bi()?
+                s.write(b"one")?
+                s.finish()?
+                assert r.read_to_end(10)? == b"one".to_vec()
+                c.close(0, [])
+                let second = client.dial(to, how)?
+                let .Some(early) = second.early() else {
+                    assert false
+                    return
+                }
+                let (s2, r2) = early.open_bi()?
+                s2.write(b"two")?
+                s2.finish()?
+                assert r2.read_to_end(10)? == b"two".to_vec()
+                assert early.wait_handshake()?
+                assert second.wait()?.remote_id() == .Some(server.id())
+            }
+        }
+    }
+}
+
+test "datagrams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("dg"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            scope {
+                let serving = fork { server.serve { c =>
+                    while (try c.read_datagram()) is .Ok(d) { c.send_datagram(d) ?? () }
+                } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(local_addr(server), b"dg")?
+                let most = c.max_datagram() ?? 0
+                assert most > 1000
+                assert (try c.send_datagram(Vec.filled<u8>(70_000, 1).view_of())) is .Err(.TooLarge)
+                for i in 0..50 {
+                    c.send_datagram_wait(b"$i")?
+                    assert c.read_datagram()? == b"$i".to_vec()
+                }
+                assert c.rtt().is_some()
+                assert c.paths().len() >= 1
+            }
+            let deaf = Endpoint.bind(Options { quic: iroh.quic.QuicConfig { datagram_receive_buffer: .None }, ..loopback_options("dg") })?
+            scope {
+                let serving = fork { deaf.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer deaf.close() ?? ()
+                let c = client.connect(local_addr(deaf), b"dg")?
+                assert c.max_datagram().is_none()
+                assert (try c.send_datagram(b"x")) is .Err(.Unsupported)
+            }
+        }
+    }
+}
+
+test "streams are reset, stopped and closed under one's hands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("odd"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            scope {
+                let serving = fork { server.serve { c =>
+                    // One stream that we stop, one that we reset, one with too much on it.
+                    if (try c.accept_uni()) is .Ok(r) {
+                        let _ = r.read(1) ?? .None
+                        r.stop(5)
+                    }
+                    if (try c.open_uni()) is .Ok(s) {
+                        s.write(b"abc") ?? ()
+                        s.reset(6)
+                    }
+                    if (try c.open_uni()) is .Ok(s) {
+                        s.write(b"abcdef") ?? ()
+                        s.finish() ?? ()
+                        let _ = s.wait_done() ?? .None
+                    }
+                    c.close(9, b"enough")
+                } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(local_addr(server), b"odd")?
+                if client.secret_key() is .Some(k) {
+                    let id = k.public()
+                    k.wipe()
+                    assert id == client.id()
+                } else { assert false }
+                let up = c.open_uni()?
+                up.write(b"hello")?
+                assert up.wait_done()? == .Some(5)
+                assert (try up.write(b"more")) is .Err(.Stopped(5))
+                let cut = c.accept_uni()?
+                assert (try cut.read_to_end(100)) is .Err(.Reset(6))
+                let long = c.accept_uni()?
+                assert (try long.read_exact(3)) == .Ok(b"abc".to_vec())
+                assert (try long.read_to_end(2)) is .Err(.TooLong)
+                let end = try c.accept_bi()
+                assert end is .Err(.Lost(.Remote { code: 9, reason: _ }))
+                assert (try c.open_uni()) is .Err(.Lost(_))
+            }
+        }
+    }
+}
+
+test "the server picks whom to let in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(Options { alpns: [b"no".to_vec(), b"prove".to_vec(), b"hush".to_vec()], ..loopback_options("no") })?
+            let quick = iroh.quic.QuicConfig { idle_timeout: .Some(400_000), keep_alive: .None }
+            let client = Endpoint.bind(Options { quic: quick, ..loopback_options("none") })?
+            let to = local_addr(server)
+            scope {
+                let serving = fork { server.serve_some({ v =>
+                    let first = (v.alpns ?? [[]])[0]
+                    if first == b"no".to_vec() { .Refuse } else if first == b"hush".to_vec() { .Ignore } else if v.is_validated { .Accept } else { .Retry }
+                }) { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                assert (try client.connect(to, b"no")) is .Err(.Failed(.RemoteTransport { code: _, reason: _ }))
+                assert (try client.connect(to, b"hush")) is .Err(.Failed(.TimedOut))
+                assert client.connect(to, b"prove")?.alpn() == b"prove".to_vec()
+                assert (try client.connect(to, b"other")) is .Err(.Failed(_))
+                assert (try client.connect(to, [])) is .Err(.NoProtocol)
+                assert (try client.connect(iroh.base.EndpointAddr.new(client.id()), b"no")) is .Err(.Oneself)
+                server.set_alpns([b"other".to_vec()])
+                assert client.connect(to, b"other")?.alpn() == b"other".to_vec()
+            }
+            client.close()?
+            assert client.is_closed()
+            assert (try client.connect(to, b"no")) is .Err(.EndpointClosed)
+            assert client.accept()? is .None
+        }
+    }
+}
+
+test "hooks see connections, find endpoints and get the keys" {
+    provide { std.sys.Host } {
+        let diary = std.sync.Shared.new_mutex(Diary {})
+        defer std.sync.Shared.release_mutex(move diary)
+        provide { std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Diarist(diary) } {
+            run() {
+                let server = Endpoint.bind(Options { lookups: [.Hooks], ..loopback_options("echo") })?
+                let client = Endpoint.bind(Options { lookups: [.Hooks], quic: iroh.quic.QuicConfig { log_keys: true }, ..loopback_options("none") })?
+                let by_name = iroh.base.EndpointAddr.new(server.id())
+                scope {
+                    let serving = fork { server.serve { c => echo(c) } }
+                    defer serving.join_ok()
+                    defer server.close() ?? ()
+                    let is_out = false
+                    for _ in 0..200 {
+                        diary.with_mutex { mut d => is_out = d.published.any { i => i.id == server.id() } }
+                        if is_out { break }
+                        let _ = doze(client.number, 10)
+                    }
+                    assert is_out
+                    let c = client.connect(by_name, b"echo")?
+                    assert c.remote_id() == .Some(server.id())
+                    let _ = doze(client.number, 20)
+                    let keys: Vec<str> = []
+                    let met: u64 = 0
+                    diary.with_mutex { mut d =>
+                        keys = d.keys.clone()
+                        met = d.met
+                    }
+                    assert met == 2
+                    assert keys.len() == 4
+                    assert keys.any { k => k.starts_with("CLIENT_HANDSHAKE_TRAFFIC_SECRET ") }
+                    assert keys.any { k => k.starts_with("SERVER_TRAFFIC_SECRET_0 ") }
+                    // A label, 32 random bytes, and a secret of 32 bytes.
+                    for k in keys {
+                        let words = k.split(" ")
+                        assert words.len() == 3 && words[1].len() == 64 && words[2].len() == 64
+                    }
+                    diary.with_mutex { mut d => d.turn_away = true }
+                    assert (try client.connect(by_name, b"echo")) is .Err(.Rejected)
+                    diary.with_mutex { mut d => d.never_dial = true }
+                    assert (try client.connect(by_name, b"echo")) is .Err(.Rejected)
+                }
+            }
+        }
+    }
+}
+
+test "forty connections at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            let to = local_addr(server)
+            scope {
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                std.tasks.for_n_unordered(40, 40) { i =>
+                    let got: Vec<u8> = []
+                    if (try client.connect(to, b"echo")) is .Ok(c) {
+                        if (try c.open_bi()) is .Ok(pair) {
+                            pair.0.write(b"$i") ?? ()
+                            pair.0.finish() ?? ()
+                            got = pair.1.read_to_end(100) ?? []
+                        }
+                        c.close(0, [])
+                    }
+                    must(got == b"$i".to_vec(), "connection $i")
+                }
+            }
+        }
+    }
+}

@@ -138,6 +138,7 @@ struct NodeOptions {
     has_ip: bool = true
     has_relays: bool = true
     custom: Vec<u64> = []
+    remembered_servers: u64 = 256
 }
 
 struct Node {
@@ -166,6 +167,8 @@ struct Node {
     errands: Vec<Errand>
     /// How often the network has changed.
     network: u64
+    /// Lines for a key log.
+    key_log: Vec<str>
     is_closing: bool
     metrics: Metrics
 }
@@ -189,11 +192,11 @@ fn Node.new(o: NodeOptions) -> Node {
     let custom: Map<u64, std.VecDeque<(iroh.base.CustomAddr, Vec<u8>)>> = Map.new()
     for t in o.custom { custom.insert(t, std.VecDeque.new()) }
     Node {
-        id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed })
+        id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed, remembered_servers: o.remembered_servers })
         places: Places.new(), remotes: Map.new(), links: Map.new(), soundings: Map.new(), direct: [], home: .None, lines: Map.new()
         policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
         udp: std.VecDeque.new(), custom: move custom, custom_addrs: Map.new(), visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
-        network: 0, is_closing: false, metrics: Metrics {}
+        network: 0, key_log: [], is_closing: false, metrics: Metrics {}
     }
 }
 
@@ -576,6 +579,10 @@ priv fn Node.on_event(mut n: Node, now: u64, id: iroh.quic.ConnId, event: iroh.q
         }
         .Judge(_) => { let _ = n.quic.with(id) { mut c => c.close(now, 0, []) } }
         .EarlyDataRefused => n.tell(.Whole(raw))
+        .KeyLog(line) => {
+            n.key_log.push(line.clone())
+            n.tell(.Driver)
+        }
         .Stream(e) => match e {
             .Opened(_) | .Available(_) => n.tell(.Connection(raw))
             .Readable(s) | .Writable(s) | .Finished(s) => n.tell(.Stream { connection: raw, id: s })

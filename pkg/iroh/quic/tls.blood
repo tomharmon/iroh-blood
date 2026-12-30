@@ -106,6 +106,8 @@ pub struct Tls {
     priv client_secret: Vec<u8>
     priv server_secret: Vec<u8>
     priv exporter: Vec<u8>
+    /// What the client's hello began with. Key logs go by it.
+    priv client_random: Vec<u8>
     priv expected: Option<Whom>
     /// The certificates of a `Whom.Host`.
     priv chain: Vec<Vec<u8>>
@@ -135,6 +137,7 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
         client_secret: []
         server_secret: []
         exporter: []
+        client_random: []
         expected: .None
         chain: []
         peer: .None
@@ -173,6 +176,21 @@ pub fn Tls.is_connected(t: Tls) -> bool { t.step == .Connected }
 
 /// The identity of the other side. Proven only once the handshake is connected.
 pub fn Tls.peer(t: Tls) -> Option<iroh.base.EndpointId> { t.peer }
+
+/// Lines for a key log in the format of NSS, by which tools like Wireshark can read the connection.
+fn Tls.key_log(t: Tls, level: Level, client: Option<Vec<u8>>, server: Option<Vec<u8>>) -> Vec<str> {
+    let names = match level {
+        .ZeroRtt => ("CLIENT_EARLY_TRAFFIC_SECRET", "")
+        .Handshake => ("CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET")
+        .OneRtt => ("CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0")
+        .Initial => return []
+    }
+    let out: Vec<str> = []
+    let random = std.enc.hex_str(t.client_random)
+    if client is .Some(s) { out.push("${names.0} $random ${std.enc.hex_str(s)}") }
+    if server is .Some(s) { out.push("${names.1} $random ${std.enc.hex_str(s)}") }
+    out
+}
 
 /// The negotiated protocol; empty until known.
 pub fn Tls.protocol(t: Tls) -> Vec<u8> { t.alpn.clone() }
@@ -244,6 +262,7 @@ priv fn binder_for(suite: Suite, psk: [u8], partial_hello: [u8]) -> Vec<u8> {
 priv fn send_client_hello(mut t: Tls, now_ms: u64) {
     let share = std.crypto.x25519_public(t.entropy.key_share)
     let random = t.entropy.hello
+    t.client_random = random.to_vec()
     let alpns = t.alpns.clone()
     let params = t.params.clone()
     let ticket = t.ticket.clone()
@@ -697,7 +716,7 @@ priv fn on_client_hello(
     let retried = t.step == .AwaitRetriedClientHello
     let r = std.bytes.Reader.new(message.view_of()[4..message.len()])
     let _ = take16(mut r)?
-    let _ = take_bytes(mut r, 32)?
+    t.client_random = take_bytes(mut r, 32)?
     if !take_vec8(mut r)?.is_empty() {
         fail tls_error(ALERT_ILLEGAL_PARAMETER, "QUIC forbids the TLS compatibility mode")
     }

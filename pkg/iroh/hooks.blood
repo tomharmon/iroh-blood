@@ -23,6 +23,9 @@ pub shareable service Hooks default Hooks.Open {
     fn find(_e: Endpoint, _id: iroh.base.EndpointId, _found: |iroh.dns.EndpointInfo| -> ()) fails { Unfindable } {}
     /// Makes our addresses known, for endpoints with `Lookup.Hooks`. Called whenever they change.
     fn publish(_e: Endpoint, _info: iroh.dns.EndpointInfo) {}
+    /// Takes lines for a key log, for connections with `QuicConfig.log_keys`. Append them to a file for
+    /// Wireshark and the like. Whoever gets hold of them can read everything that was said.
+    fn log_key(_line: str) {}
 }
 
 /// Lets everything pass, and finds nothing.

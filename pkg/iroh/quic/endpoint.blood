@@ -9,6 +9,8 @@ pub struct EndpointOptions {
     pub alpns: Vec<Vec<u8>>
     /// Fresh randomness; every key and connection of the endpoint grows from it.
     pub seed: [u8; 32]
+    /// Of how many servers to remember what makes connecting again faster.
+    pub remembered_servers: u64 = 256
 }
 
 /// Names a connection of an endpoint. Never reused.
@@ -51,8 +53,7 @@ priv const MAX_KEPT: u64 = 16
 /// An attempt nobody decided on is forgotten; the client has long given up.
 priv const MAX_WAIT: u64 = 30_000_000
 
-/// Servers whose tickets are remembered, and how many each.
-priv const REMEMBERED_SERVERS: u64 = 256
+/// How many tickets of a server to remember.
 priv const TICKETS_PER_SERVER: u64 = 8
 
 /// Connections that are over but can still be read from.
@@ -88,6 +89,7 @@ pub struct Endpoint {
     /// Answers that belong to no connection.
     priv replies: std.VecDeque<Transmit>
     priv last_reset: u64
+    priv remembered_servers: u64
     priv keepsakes: std.OrderedMap<iroh.base.EndpointId, Keepsakes>
     priv events: Vec<EndpointEvent>
 }
@@ -102,7 +104,7 @@ pub fn Endpoint.new(o: EndpointOptions) -> Endpoint {
         connections: Map.new(), attic: std.OrderedMap.new(), next_id: 0, routes: Map.new(), starts: Map.new(), start_of: Map.new(), resets: Map.new()
         waiting: Map.new(), waiting_at: Map.new(), ready: std.VecDeque.new(), is_ready: Set.new()
         timers: std.BTreeMap.new(), timer_of: Map.new(), replies: std.VecDeque.new(), last_reset: 0
-        keepsakes: std.OrderedMap.new(), events: []
+        remembered_servers: o.remembered_servers, keepsakes: std.OrderedMap.new(), events: []
     }
 }
 
@@ -222,7 +224,7 @@ priv fn Endpoint.keep(mut e: Endpoint, server: iroh.base.EndpointId, ticket: Opt
     }
     if token is .Some(t) { kept.token = t.clone() }
     e.keepsakes.insert(server, move kept)
-    while e.keepsakes.len() > REMEMBERED_SERVERS {
+    while e.keepsakes.len() > e.remembered_servers {
         let oldest = e.keepsakes.key_at(0) catch { NotFound => break }
         let _ = e.keepsakes.remove(oldest)
     }

@@ -84,6 +84,8 @@ pub struct Options {
     pub probe_captive_portal: bool = true
     /// Numbers of the transports that the application itself provides, by way of `Transport`.
     pub transports: Vec<u64> = []
+    /// Of how many endpoints to remember what lets us connect to them again without a round trip.
+    pub remembered_servers: u64 = 256
     /// How to pick the path to use among those that are open.
     pub path_policy: PathPolicy = PathPolicy {}
 }
