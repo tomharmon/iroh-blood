@@ -39,7 +39,7 @@ priv struct SessionState {
     psk: Vec<u8>
     peer: iroh.base.EndpointId
     alpn: Vec<u8>
-    server_params: Vec<u8>
+    terms: Vec<u8>
     age_add: u32
     issued_ms: u64
 }
@@ -70,7 +70,7 @@ priv fn seal_ticket(vault: TicketVault, nonce: [u8; 12], s: SessionState) -> Vec
     plain.push_bytes(s.peer.to_bytes())
     nest8(mut plain) { mut b => b.push_bytes(s.psk) }
     nest8(mut plain) { mut b => b.push_bytes(s.alpn) }
-    nest16(mut plain) { mut b => b.push_bytes(s.server_params) }
+    nest16(mut plain) { mut b => b.push_bytes(s.terms) }
     let out = std.bytes.Bytes.new()
     out.push_bytes(nonce)
     std.crypto.chacha20_poly1305_seal(vault.key, nonce, b"iroh ticket", plain, mut out) catch {
@@ -102,8 +102,8 @@ priv fn read_session_state(plain: [u8]) -> SessionState fails { TlsError } {
     let peer = iroh.base.EndpointId.from_bytes(id) catch { _ => fail bad_message("ticket peer") }
     let psk = take_vec8(mut r)?
     let alpn = take_vec8(mut r)?
-    let server_params = take_vec16(mut r)?
-    SessionState { suite, psk: move psk, peer, alpn: move alpn, server_params: move server_params, age_add, issued_ms }
+    let terms = take_vec16(mut r)?
+    SessionState { suite, psk: move psk, peer, alpn: move alpn, terms: move terms, age_add, issued_ms }
 }
 
 /// Spends a ticket for early data. True at most once per ticket: early data is the one part of a

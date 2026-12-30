@@ -1,0 +1,231 @@
+namespace iroh.quic
+
+// Packet headers: reading them off a datagram, and sealing outgoing packets.
+
+/// QUIC version 1, the only one iroh speaks.
+pub const VERSION_1: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum PacketKind { Initial, ZeroRtt, Handshake, Retry, OneRtt, VersionNegotiation }
+
+pub fn PacketKind.level(k: PacketKind) -> Option<Level> {
+    match k {
+        .Initial => .Some(.Initial)
+        .ZeroRtt => .Some(.ZeroRtt)
+        .Handshake => .Some(.Handshake)
+        .OneRtt => .Some(.OneRtt)
+        .Retry | .VersionNegotiation => .None
+    }
+}
+
+/// The readable part of a packet whose number is still hidden.
+pub struct PacketHead {
+    pub kind: PacketKind
+    pub version: u32
+    pub dcid: Cid
+    /// Empty for short headers, which carry none.
+    pub scid: Cid
+    /// The address token of an Initial, or of a Retry.
+    pub token: Vec<u8>
+    /// Where the packet begins in its datagram.
+    pub start: u64
+    /// Where its hidden packet number begins.
+    pub number_at: u64
+    /// One past its last byte.
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadHeader {
+    /// Not QUIC, or cut short.
+    Malformed
+    /// Well formed, but in a version we do not speak.
+    UnsupportedVersion { dcid: Cid, scid: Cid, version: u32 }
+}
+
+/// Reads the packet that starts at `start`. Several may share one datagram; the next one begins
+/// at the `end` of this one.
+pub fn read_head(datagram: [u8], start: u64) -> PacketHead fails { BadHeader } {
+    let r = std.bytes.Reader.new(datagram)
+    if r.seek(start) is .None { fail .Malformed }
+    let .Some(first) = r.u8() else { fail .Malformed }
+    let size = datagram.len()
+    if first & 0x80 == 0 {
+        let .Some(id) = r.take(LOCAL_CID_LEN) else { fail .Malformed }
+        return PacketHead {
+            kind: .OneRtt, version: VERSION_1, dcid: Cid.new(id), scid: Cid.empty(), token: [], start, number_at: r.pos(), end: size
+        }
+    }
+    let .Some(version) = r.u32_be() else { fail .Malformed }
+    let .Some(dcid) = read_cid(mut r) else { fail .Malformed }
+    let .Some(scid) = read_cid(mut r) else { fail .Malformed }
+    if version == 0 {
+        return PacketHead { kind: .VersionNegotiation, version, dcid, scid, token: [], start, number_at: r.pos(), end: size }
+    }
+    if version != VERSION_1 { fail .UnsupportedVersion { dcid, scid, version } }
+    let kind: PacketKind = match (first >> 4) & 3 {
+        0 => .Initial
+        1 => .ZeroRtt
+        2 => .Handshake
+        _ => .Retry
+    }
+    if kind == .Retry {
+        // Everything up to the integrity tag is the token.
+        if r.remaining() < TAG_LEN { fail .Malformed }
+        let token = datagram[r.pos()..size - TAG_LEN].to_vec()
+        return PacketHead { kind, version, dcid, scid, token: move token, start, number_at: size - TAG_LEN, end: size }
+    }
+    let token: Vec<u8> = []
+    if kind == .Initial {
+        let len = read_varint(mut r) catch { Truncated {} => fail .Malformed }
+        let .Some(bytes) = r.take(len) else { fail .Malformed }
+        token = bytes.to_vec()
+    }
+    let len = read_varint(mut r) catch { Truncated {} => fail .Malformed }
+    if len > r.remaining() { fail .Malformed }
+    let number_at = r.pos()
+    PacketHead { kind, version, dcid, scid, token: move token, start, number_at, end: number_at + len }
+}
+
+/// A packet with its header protection removed.
+priv struct Unmasked {
+    first: u8
+    /// The packet number as sent: only its low bytes.
+    short_number: u64
+    number_len: u64
+    /// The header as authenticated.
+    header: std.bytes.Bytes
+}
+
+/// Uncovers the packet number, or `.None` if the packet is too short to hold a sample.
+priv fn unmask(datagram: [u8], head: PacketHead, key: HeaderKey) -> Option<Unmasked> {
+    let sample_at = head.number_at + 4
+    if sample_at + 16 > head.end { return .None }
+    let mask = key.mask(datagram[sample_at..sample_at + 16])
+    let first = datagram[head.start] ^ (mask[0] & (if head.kind == .OneRtt { 0x1f } else { 0x0f }))
+    let number_len = (first & 3).to_u64() + 1
+    let header = std.bytes.Bytes.with_capacity(head.number_at - head.start + number_len)
+    header.push_bytes(datagram[head.start..head.number_at])
+    header.set(0, first)
+    let short: u64 = 0
+    for i in 0..number_len {
+        let b = datagram[head.number_at + i] ^ mask[1 + i]
+        header.push_byte(b)
+        short = (short << 8) | b.to_u64()
+    }
+    .Some(Unmasked { first, short_number: short, number_len, header: move header })
+}
+
+/// Rebuilds a full packet number from its low bytes: the candidate nearest to the one expected
+/// next (RFC 9000 appendix A.3).
+pub fn expand_number(next: u64, short: u64, len: u64) -> u64 requires len >= 1 && len <= 4 {
+    let window: u64 = 1u64 << (len * 8)
+    let half = window / 2
+    let candidate = (next & ~(window - 1)) | short
+    if candidate + half <= next && candidate + window <= VARINT_MAX { return candidate + window }
+    if candidate > next + half && candidate >= window { return candidate - window }
+    candidate
+}
+
+/// Bytes needed so the receiver can tell `number` apart from anything since `acked`.
+priv fn number_len(number: u64, acked: Option<u64>) -> u64 {
+    let unacked = if acked is .Some(a) { number - a } else { number + 1 }
+    if unacked < 1 << 7 { 1 } else if unacked < 1 << 15 { 2 } else if unacked < 1 << 23 { 3 } else { 4 }
+}
+
+/// What goes in front of an outgoing packet.
+priv struct OutHead {
+    level: Level
+    dcid: Cid
+    scid: Cid
+    token: Vec<u8>
+    number: u64
+    acked: Option<u64>
+    key_phase: bool
+    path: u32
+}
+
+/// Bytes a packet adds around its frames.
+priv fn overhead(h: OutHead) -> u64 {
+    let n = number_len(h.number, h.acked)
+    if h.level == .OneRtt { return 1 + h.dcid.len() + n + TAG_LEN }
+    let token = if h.level == .Initial { varint_len(h.token.len()) + h.token.len() } else { 0 }
+    7 + h.dcid.len() + h.scid.len() + token + 2 + n + TAG_LEN
+}
+
+/// Appends a sealed packet holding `frames` to `out`, padding it to at least `min_len` bytes.
+priv fn seal_packet(h: OutHead, frames: std.bytes.Bytes, min_len: u64, keys: DirectionKeys, mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadError }
+{
+    let start = out.len()
+    let n = number_len(h.number, h.acked)
+    // Header protection samples 16 bytes from four past the packet number's start.
+    let want = std.num.max(4 - n, if min_len > overhead(h) { min_len - overhead(h) } else { 0 })
+    let body = frames.clone()
+    if body.len() < want { body.resize(want, 0) }
+    let bits: u8 = 0x40 | (n - 1).to_u8()
+    match h.level {
+        .OneRtt => {
+            out.push_byte(bits | (if h.key_phase { 0x04 } else { 0 }))
+            out.push_bytes(h.dcid.to_vec())
+        }
+        _ => {
+            let kind: u8 = match h.level { .Initial => 0x00, .ZeroRtt => 0x10, _ => 0x20 }
+            out.push_byte(0x80 | bits | kind)
+            out.push_u32_be(VERSION_1)
+            push_cid(mut out, h.dcid)
+            push_cid(mut out, h.scid)
+            if h.level == .Initial {
+                push_varint(mut out, h.token.len())
+                out.push_bytes(h.token)
+            }
+            // Always the two-byte form, so the overhead is known before the length is.
+            out.push_u16_be(0x4000 | (n + body.len() + TAG_LEN).to_u16())
+        }
+    }
+    let number_at = out.len()
+    for i in 0..n { out.push_byte(((h.number >> ((n - 1 - i) * 8)) & 0xff).to_u8()) }
+    let header = out.view_of()[start..out.len()].to_vec()
+    keys.packet.seal(h.path, h.number, header, body, mut out)?
+    let mask = keys.header.mask(out.view_of()[number_at + 4..number_at + 20])
+    out.set(start, out.byte(start) ^ (mask[0] & (if h.level == .OneRtt { 0x1f } else { 0x0f })))
+    for i in 0..n { out.set(number_at + i, out.byte(number_at + i) ^ mask[1 + i]) }
+}
+
+/// Tells a client which versions we speak.
+pub fn version_negotiation(dcid: Cid, scid: Cid) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(0xc0)
+    out.push_u32_be(0)
+    push_cid(mut out, dcid)
+    push_cid(mut out, scid)
+    // A reserved version first, so clients learn to skip ones they do not know.
+    out.push_u32_be(0x0a1a_2a3a)
+    out.push_u32_be(VERSION_1)
+    out.into_vec()
+}
+
+/// Asks a client to come back with `token`, proving it owns its address.
+pub fn retry_packet(original_dcid: Cid, dcid: Cid, scid: Cid, token: [u8]) -> Vec<u8> fails { std.crypto.AeadError } {
+    let out = std.bytes.Bytes.with_capacity(64 + token.len())
+    out.push_byte(0xf0)
+    out.push_u32_be(VERSION_1)
+    push_cid(mut out, dcid)
+    push_cid(mut out, scid)
+    out.push_bytes(token)
+    let tag = retry_tag(original_dcid.to_vec(), out)?
+    out.push_bytes(tag)
+    out.into_vec()
+}
+
+/// A stateless reset: random bytes shaped like a packet, ending in the token that proves we once
+/// knew the connection. Always shorter than the packet it answers, so two endpoints that have
+/// both forgotten a connection cannot volley resets for ever.
+pub fn stateless_reset(random: [u8], token: ResetToken, answering: u64) -> Option<Vec<u8>> {
+    if answering < 22 { return .None }
+    let len = std.num.min(random.len(), std.num.min(answering - 1, 60) - 16)
+    let out = random[0..len].to_vec()
+    out[0] = (out[0] & 0x3f) | 0x40
+    for b in token.raw { out.push(b) }
+    .Some(move out)
+}

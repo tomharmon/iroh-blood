@@ -1,0 +1,93 @@
+namespace iroh.quic
+
+/// Why QUIC itself closes a connection (RFC 9000 section 20.1, plus the multipath draft).
+@derive(Copy, Eq, Show)
+pub enum TransportCode {
+    NoError
+    Internal
+    ConnectionRefused
+    FlowControl
+    StreamLimit
+    StreamState
+    FinalSize
+    FrameEncoding
+    TransportParameter
+    ConnectionIdLimit
+    ProtocolViolation
+    InvalidToken
+    Application
+    CryptoBufferExceeded
+    KeyUpdate
+    AeadLimitReached
+    NoViablePath
+    /// A TLS alert.
+    Crypto(u8)
+    Other(u64)
+}
+
+pub fn TransportCode.to_u64(c: TransportCode) -> u64 {
+    match c {
+        .NoError => 0
+        .Internal => 1
+        .ConnectionRefused => 2
+        .FlowControl => 3
+        .StreamLimit => 4
+        .StreamState => 5
+        .FinalSize => 6
+        .FrameEncoding => 7
+        .TransportParameter => 8
+        .ConnectionIdLimit => 9
+        .ProtocolViolation => 10
+        .InvalidToken => 11
+        .Application => 12
+        .CryptoBufferExceeded => 13
+        .KeyUpdate => 14
+        .AeadLimitReached => 15
+        .NoViablePath => 16
+        .Crypto(alert) => 0x100 + alert.to_u64()
+        .Other(raw) => raw
+    }
+}
+
+pub fn TransportCode.from_u64(raw: u64) -> TransportCode {
+    match raw {
+        0 => .NoError
+        1 => .Internal
+        2 => .ConnectionRefused
+        3 => .FlowControl
+        4 => .StreamLimit
+        5 => .StreamState
+        6 => .FinalSize
+        7 => .FrameEncoding
+        8 => .TransportParameter
+        9 => .ConnectionIdLimit
+        10 => .ProtocolViolation
+        11 => .InvalidToken
+        12 => .Application
+        13 => .CryptoBufferExceeded
+        14 => .KeyUpdate
+        15 => .AeadLimitReached
+        16 => .NoViablePath
+        x if x >= 0x100 && x < 0x200 => .Crypto((x - 0x100).to_u8())
+        x => .Other(x)
+    }
+}
+
+/// Error codes that close one path and leave the connection up.
+pub const PATH_ABANDONED_BY_APP: u64 = 0x3e
+pub const PATH_RESOURCE_LIMIT: u64 = 0x3e75
+pub const PATH_UNSTABLE: u64 = 0x3e76
+pub const PATH_NO_CID: u64 = 0x3e77
+
+/// The peer broke the protocol, or we cannot go on. Either way the connection ends.
+@derive(Eq, Show)
+pub struct TransportError {
+    pub code: TransportCode
+    pub why: str
+}
+
+pub fn TransportError.new(code: TransportCode, why: str) -> TransportError {
+    TransportError { code, why: why.clone() }
+}
+
+priv fn violation(why: str) -> TransportError { TransportError.new(.ProtocolViolation, why) }

@@ -1,0 +1,70 @@
+namespace iroh.quic
+
+pub const MAX_CID_LEN: u64 = 20
+
+/// The length of every connection ID this endpoint hands out. Short headers do not say how long
+/// their ID is, so the endpoint must know.
+pub const LOCAL_CID_LEN: u64 = 8
+
+/// A connection ID: up to 20 bytes that route a packet to its connection.
+@derive(Copy, Eq, Hash)
+pub struct Cid {
+    priv len: u8
+    priv raw: [u8; 20]
+}
+
+pub fn Cid.new(bytes: [u8]) -> Cid requires bytes.len <= 20 {
+    let raw: [u8; 20] = [0; 20]
+    for i in 0..bytes.len() { raw[i] = bytes[i] }
+    Cid { len: bytes.len().to_u8(), raw }
+}
+
+pub fn Cid.empty() -> Cid { Cid { len: 0, raw: [0; 20] } }
+
+pub fn Cid.len(c: Cid) -> u64 { c.len.to_u64() }
+
+pub fn Cid.to_vec(c: Cid) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(c.len())
+    for i in 0..c.len() { out.push(c.raw[i]) }
+    out
+}
+
+impl Show for Cid {
+    fn show(c: Cid, mut out: str) { out.push(std.enc.hex_str(c.to_vec())) }
+}
+
+/// Writes the ID behind its length, as long headers and transport frames carry it.
+priv fn push_cid(mut out: std.bytes.Bytes, c: Cid) {
+    out.push_byte(c.len)
+    out.push_bytes(c.to_vec())
+}
+
+priv fn read_cid(mut r: std.bytes.Reader) -> Option<Cid> {
+    let .Some(len) = r.u8() else { return .None }
+    if len.to_u64() > MAX_CID_LEN { return .None }
+    let .Some(bytes) = r.take(len.to_u64()) else { return .None }
+    .Some(Cid.new(bytes))
+}
+
+/// The proof behind a stateless reset: a value only the ID's issuer could know.
+@derive(Copy, Eq, Hash)
+pub struct ResetToken { pub raw: [u8; 16] }
+
+impl Show for ResetToken {
+    fn show(t: ResetToken, mut out: str) { out.push("reset token") }
+}
+
+/// Derives the token for one of our IDs, so none needs storing.
+pub fn ResetToken.for_cid(key: [u8; 32], cid: Cid) -> ResetToken {
+    let mac = std.crypto.hmac_sha256(key, cid.to_vec())
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = mac[i] }
+    ResetToken { raw }
+}
+
+priv fn read_reset_token(mut r: std.bytes.Reader) -> Option<ResetToken> {
+    let .Some(bytes) = r.take(16) else { return .None }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = bytes[i] }
+    .Some(ResetToken { raw })
+}

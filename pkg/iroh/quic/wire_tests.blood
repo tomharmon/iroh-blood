@@ -1,0 +1,211 @@
+namespace iroh.quic
+
+priv fn frame_bytes(f: Frame) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    f.encode(mut out)
+    out.into_vec()
+}
+
+priv fn v4() -> iroh.base.IpPort { iroh.base.IpPort.new(std.sys.SocketAddr.localhost(4433)) }
+
+priv fn v6() -> iroh.base.IpPort { iroh.base.IpPort.new(std.sys.SocketAddr.localhost_v6(4433)) }
+
+priv fn token16() -> ResetToken { ResetToken { raw: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] } }
+
+priv fn one_of_each() -> Vec<Frame> {
+    let ecn = EcnCounts { ect0: 1, ect1: 2, ce: 300 }
+    let cid = Cid.new([9, 8, 7, 6, 5, 4, 3, 2])
+    [
+        .Ping
+        .Ack(AckFrame { path: .None, delay: 77, spans: [Span { first: 90, last: 100 }, Span { first: 5, last: 80 }, Span { first: 0, last: 0 }], ecn: .None })
+        .Ack(AckFrame { path: .Some(3), delay: 77, spans: [Span { first: 7, last: 7 }], ecn: .Some(ecn) })
+        .ResetStream { id: 4, code: 70000, final_size: 12 }
+        .StopSending { id: 4, code: 9 }
+        .Crypto { offset: 1200, data: b"hello".to_vec() }
+        .NewToken(b"token".to_vec())
+        .Stream { id: 8, offset: 0, fin: true, data: [] }
+        .Stream { id: 8, offset: 65536, fin: false, data: b"data".to_vec() }
+        .MaxData(1 << 40)
+        .MaxStreamData { id: 1, max: 5 }
+        .MaxStreams { dir: .Bi, max: 100 }
+        .MaxStreams { dir: .Uni, max: 101 }
+        .DataBlocked(6)
+        .StreamDataBlocked { id: 2, at: 6 }
+        .StreamsBlocked { dir: .Uni, at: 3 }
+        .NewCid(NewCidFrame { path: .None, seq: 2, retire_before: 1, cid, token: token16() })
+        .NewCid(NewCidFrame { path: .Some(1), seq: 2, retire_before: 1, cid, token: token16() })
+        .RetireCid { path: .None, seq: 1 }
+        .RetireCid { path: .Some(2), seq: 1 }
+        .PathChallenge(0xdead_beef_0123_4567)
+        .PathResponse(1)
+        .Close { code: 10, frame: 0, reason: b"bye".to_vec() }
+        .AppClose { code: 10, reason: b"bye".to_vec() }
+        .HandshakeDone
+        .ImmediateAck
+        .Datagram(b"dgram".to_vec())
+        .AckFrequency { seq: 1, threshold: 2, max_delay_us: 3000, reordering: 4 }
+        .ObservedAddr { seq: 1, addr: v4() }
+        .ObservedAddr { seq: 2, addr: v6() }
+        .PathAbandon { path: 1, code: PATH_ABANDONED_BY_APP }
+        .PathStatus { path: 1, seq: 2, backup: true }
+        .PathStatus { path: 1, seq: 3, backup: false }
+        .MaxPathId(12)
+        .PathsBlocked(12)
+        .PathCidsBlocked { path: 1, next_seq: 4 }
+        .AddAddress { seq: 1, addr: v4() }
+        .AddAddress { seq: 2, addr: v6() }
+        .RemoveAddress { seq: 1 }
+        .ReachOut { round: 1, addr: v4() }
+        .ReachOut { round: 1, addr: v6() }
+    ]
+}
+
+test "every frame survives the wire, alone and packed together" {
+    let all = std.bytes.Bytes.new()
+    for f in one_of_each() {
+        let bytes = frame_bytes(f)
+        all.push_bytes(bytes)
+        let back = read_frames(bytes, .OneRtt)?
+        assert(back.len() == 1)
+        assert(frame_bytes(back[0]) == bytes)
+        // Cut anywhere, it is an error and never a trap.
+        for cut in 1..bytes.len() {
+            let outcome = try { read_frames(bytes.view_of()[0..cut], .OneRtt)? }
+            assert(outcome.is_err())
+        }
+    }
+    let again = std.bytes.Bytes.new()
+    for f in read_frames(all, .OneRtt)? { f.encode(mut again) }
+    assert(again.view_of().to_vec() == all.view_of().to_vec())
+}
+
+test "extension frames use the draft's exact bytes" {
+    assert(std.enc.hex_str(frame_bytes(.AddAddress { seq: 1, addr: v4() })) == "803d7f90017f0000011151")
+    assert(std.enc.hex_str(frame_bytes(.PathAbandon { path: 1, code: 0 })) == "7e750100")
+    assert(std.enc.hex_str(frame_bytes(.ObservedAddr { seq: 0, addr: v4() })) == "809f81a6007f0000011151")
+}
+
+test "acknowledging packets below zero is refused" {
+    // Largest 5, first run of 7.
+    let outcome = try { read_frames([0x02, 5, 0, 0, 6], .OneRtt)? }
+    assert(outcome.is_err())
+    // A second run that would start below zero.
+    let second = try { read_frames([0x02, 5, 0, 1, 1, 3, 2], .OneRtt)? }
+    assert(second.is_err())
+}
+
+test "levels carry only their own frames" {
+    let stream = frame_bytes(.Stream { id: 0, offset: 0, fin: false, data: b"x".to_vec() })
+    assert((try { read_frames(stream, .ZeroRtt)? }).is_ok())
+    assert((try { read_frames(stream, .Handshake)? }).is_err())
+    let crypto = frame_bytes(.Crypto { offset: 0, data: b"x".to_vec() })
+    assert((try { read_frames(crypto, .Initial)? }).is_ok())
+    assert((try { read_frames(crypto, .ZeroRtt)? }).is_err())
+}
+
+priv fn full_params() -> TransportParams {
+    TransportParams {
+        idle_timeout_ms: 30000, max_data: 1 << 30, streams_bidi: 100, no_migration: true, max_datagram: .Some(65535)
+        min_ack_delay_us: .Some(1000), reports_addresses: true, wants_addresses: true, max_path_id: .Some(12)
+        nat_addresses: .Some(32), initial_scid: .Some(Cid.new([1, 2, 3])), original_dcid: .Some(Cid.new([4, 5]))
+        reset_token: .Some(token16())
+    }
+}
+
+test "transport parameters survive the wire" {
+    let sent = full_params()
+    let got = TransportParams.decode(.Server, sent.encode())?
+    assert(got.encode() == sent.encode())
+    assert(got.max_path_id == .Some(12))
+    assert(got.nat_addresses == .Some(32))
+    assert(got.reports_addresses && got.wants_addresses)
+    // Connection-specific values do not reach the terms a ticket is bound to.
+    let other = full_params()
+    other.initial_scid = .Some(Cid.new([7]))
+    other.reset_token = .None
+    assert(other.terms() == sent.terms())
+    other.max_data = 5
+    assert(other.terms() != sent.terms())
+}
+
+test "bad transport parameters are refused" {
+    let from_client = try { TransportParams.decode(.Client, full_params().encode())? }
+    assert(from_client.is_err())
+    for bad in ["0x0a0115", "0x030241ff", "0x0101050101 05", "0x04024005 00", "0x0105"] {
+        let hex = bad.replace("0x", "").replace(" ", "")
+        let bytes = unhex(hex)?
+        let outcome = try { TransportParams.decode(.Server, bytes)? }
+        assert(outcome.is_err())
+    }
+    // An unknown parameter is skipped.
+    let unknown = unhex("1b02ffff")?
+    assert((try { TransportParams.decode(.Server, unknown)? }).is_ok())
+}
+
+test "packet numbers expand to the nearest candidate" {
+    // RFC 9000 appendix A.3.
+    assert(expand_number(0xa82f30eb, 0x9b32, 2) == 0xa82f9b32)
+    assert(expand_number(0, 0, 1) == 0)
+    assert(expand_number(256, 255, 1) == 255)
+    assert(expand_number(255, 0, 1) == 256)
+}
+
+test "packets of every kind seal, coalesce and open" {
+    let secret = initial_secret(b"some id!", true)
+    let keys = DirectionKeys.derive(.Aes128Gcm, secret)?
+    let dcid = Cid.new([1, 2, 3, 4, 5, 6, 7, 8])
+    let scid = Cid.new([8, 7, 6])
+    let datagram = std.bytes.Bytes.new()
+    let frames = std.bytes.Bytes.new()
+    frames.push_byte(1)
+    let number: u64 = 0x12345
+    for level in [Level.Initial, Level.ZeroRtt, Level.Handshake, Level.OneRtt] {
+        let head = OutHead { level, dcid, scid, token: b"tok".to_vec(), number, acked: .Some(0x12000), key_phase: true, path: 2 }
+        let before = datagram.len()
+        seal_packet(head, frames, 0, keys, mut datagram)?
+        let grown = datagram.len() - before
+        assert(grown == overhead(head) + std.num.max(1, 4 - number_len(number, .Some(0x12000))))
+    }
+    let at: u64 = 0
+    let kinds: Vec<PacketKind> = []
+    while at < datagram.len() {
+        let head = read_head(datagram, at)?
+        assert(head.dcid == dcid)
+        kinds.push(head.kind)
+        let .Some(open) = unmask(datagram, head, keys.header) else { return assert(false) }
+        let full = expand_number(0x12340, open.short_number, open.number_len)
+        assert(full == number)
+        let plain = std.bytes.Bytes.new()
+        keys.packet.open(2, full, open.header, datagram.view_of()[at + open.header.len()..head.end], mut plain)?
+        assert(plain.byte(0) == 1)
+        if head.kind == .Initial { assert(head.token == b"tok".to_vec() && head.scid == scid) }
+        if head.kind == .OneRtt { assert(open.first & 0x04 != 0) }
+        at = head.end
+    }
+    assert(kinds == [PacketKind.Initial, PacketKind.ZeroRtt, PacketKind.Handshake, PacketKind.OneRtt])
+}
+
+test "an unknown version is reported with the IDs needed to answer it" {
+    let datagram = unhex("c0ff00001d021122013300")?
+    let seen = false
+    let _ = read_head(datagram, 0) catch {
+        BadHeader.UnsupportedVersion { dcid, scid, version } => {
+            seen = version == 0xff00001d && dcid == Cid.new([0x11, 0x22]) && scid == Cid.new([0x33])
+            return assert(seen)
+        }
+        BadHeader.Malformed => return assert(false)
+    }
+    assert(false)
+}
+
+test "random bytes never trap the parsers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let len = rng.below(60)
+        let junk: Vec<u8> = []
+        for _ in 0..len { junk.push((rng.next() & 0xff).to_u8()) }
+        let _ = try { read_head(junk, 0)? }
+        let _ = try { read_frames(junk, .OneRtt)? }
+        let _ = try { TransportParams.decode(.Server, junk)? }
+    }
+}

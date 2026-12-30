@@ -1,0 +1,394 @@
+namespace iroh.quic
+
+// QUIC frames, including the extensions iroh relies on: datagrams, ACK frequency, address
+// discovery, multipath, and iroh's own NAT traversal.
+
+/// Which way data flows on a stream.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Dir { Bi, Uni }
+
+/// An inclusive run of packet numbers.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub first: u64
+    pub last: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EcnCounts {
+    pub ect0: u64
+    pub ect1: u64
+    pub ce: u64
+}
+
+pub struct AckFrame {
+    /// The path acknowledged, on connections that use multipath.
+    pub path: Option<u32>
+    /// In units the sender's ACK delay exponent scales.
+    pub delay: u64
+    /// Newest first, never empty.
+    pub spans: Vec<Span>
+    pub ecn: Option<EcnCounts>
+}
+
+pub struct NewCidFrame {
+    pub path: Option<u32>
+    pub seq: u64
+    pub retire_before: u64
+    pub cid: Cid
+    pub token: ResetToken
+}
+
+pub enum Frame {
+    Padding
+    Ping
+    Ack(AckFrame)
+    ResetStream { id: u64, code: u64, final_size: u64 }
+    StopSending { id: u64, code: u64 }
+    Crypto { offset: u64, data: Vec<u8> }
+    NewToken(Vec<u8>)
+    Stream { id: u64, offset: u64, fin: bool, data: Vec<u8> }
+    MaxData(u64)
+    MaxStreamData { id: u64, max: u64 }
+    MaxStreams { dir: Dir, max: u64 }
+    DataBlocked(u64)
+    StreamDataBlocked { id: u64, at: u64 }
+    StreamsBlocked { dir: Dir, at: u64 }
+    NewCid(NewCidFrame)
+    RetireCid { path: Option<u32>, seq: u64 }
+    PathChallenge(u64)
+    PathResponse(u64)
+    /// QUIC closes the connection.
+    Close { code: u64, frame: u64, reason: Vec<u8> }
+    /// The application closes the connection.
+    AppClose { code: u64, reason: Vec<u8> }
+    HandshakeDone
+    Datagram(Vec<u8>)
+    ImmediateAck
+    AckFrequency { seq: u64, threshold: u64, max_delay_us: u64, reordering: u64 }
+    /// The address the peer sees us send from.
+    ObservedAddr { seq: u64, addr: iroh.base.IpPort }
+    PathAbandon { path: u32, code: u64 }
+    PathStatus { path: u32, seq: u64, backup: bool }
+    MaxPathId(u32)
+    PathsBlocked(u32)
+    PathCidsBlocked { path: u32, next_seq: u64 }
+    /// An address the server can be reached at.
+    AddAddress { seq: u64, addr: iroh.base.IpPort }
+    RemoveAddress { seq: u64 }
+    /// The client asks the server to probe this address, opening the way for it.
+    ReachOut { round: u64, addr: iroh.base.IpPort }
+}
+
+priv const F_OBSERVED: u64 = 0x9f81a6
+priv const F_ADD_ADDRESS: u64 = 0x3d7f90
+priv const F_REACH_OUT: u64 = 0x3d7f92
+priv const F_REMOVE_ADDRESS: u64 = 0x3d7f94
+
+/// Whether the peer must acknowledge a packet for carrying this frame.
+pub fn Frame.is_ack_eliciting(f: Frame) -> bool {
+    !(f is .Padding | .Ack(_) | .Close { .. } | .AppClose { .. })
+}
+
+/// Whether a packet of only such frames merely probes a path (RFC 9000 section 9.1).
+pub fn Frame.is_probing(f: Frame) -> bool {
+    f is .Padding | .PathChallenge(_) | .PathResponse(_) | .NewCid(_) | .ObservedAddr { .. }
+}
+
+/// Which frames each encryption level may carry (RFC 9000 section 12.4).
+priv fn Frame.allowed_at(f: Frame, level: Level) -> bool {
+    match level {
+        .OneRtt => true
+        .ZeroRtt => {
+            !(f is .Ack(_) | .Crypto { .. } | .NewToken(_) | .PathResponse(_) | .RetireCid { .. } | .HandshakeDone)
+        }
+        _ => f is .Padding | .Ping | .Ack(_) | .Crypto { .. } | .Close { .. }
+    }
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, kind: u64, fields: [u64]) {
+    push_varint(mut out, kind)
+    for v in fields { push_varint(mut out, v) }
+}
+
+priv fn push_ip_port(mut out: std.bytes.Bytes, addr: iroh.base.IpPort) {
+    match addr.socket_addr() {
+        .V4 { ip, port } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        }
+        .V6 { ip, port, scope_id } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        }
+    }
+}
+
+/// Address frames come in pairs of types, the odd one for IPv6.
+priv fn push_addr_frame(mut out: std.bytes.Bytes, kind: u64, seq: u64, addr: iroh.base.IpPort) {
+    push_varint(mut out, if addr.is_v6() { kind + 1 } else { kind })
+    push_varint(mut out, seq)
+    push_ip_port(mut out, addr)
+}
+
+priv fn push_ack(mut out: std.bytes.Bytes, a: AckFrame) {
+    let ecn: u64 = if a.ecn is .Some(_) { 1 } else { 0 }
+    if a.path is .Some(path) {
+        push_varint(mut out, 0x3e + ecn)
+        push_varint(mut out, path.to_u64())
+    } else {
+        push_varint(mut out, 0x02 + ecn)
+    }
+    let newest = a.spans[0]
+    push_varint(mut out, newest.last)
+    push_varint(mut out, a.delay)
+    push_varint(mut out, a.spans.len() - 1)
+    push_varint(mut out, newest.last - newest.first)
+    for i in 1..a.spans.len() {
+        push_varint(mut out, a.spans[i - 1].first - a.spans[i].last - 2)
+        push_varint(mut out, a.spans[i].last - a.spans[i].first)
+    }
+    if a.ecn is .Some(e) {
+        push_varint(mut out, e.ect0)
+        push_varint(mut out, e.ect1)
+        push_varint(mut out, e.ce)
+    }
+}
+
+pub fn Frame.encode(f: Frame, mut out: std.bytes.Bytes) {
+    match f {
+        .Padding => out.push_byte(0)
+        .Ping => out.push_byte(1)
+        .Ack(a) => push_ack(mut out, a)
+        .ResetStream { id, code, final_size } => push_fields(mut out, 0x04, [id, code, final_size])
+        .StopSending { id, code } => push_fields(mut out, 0x05, [id, code])
+        .Crypto { offset, data } => {
+            push_fields(mut out, 0x06, [offset, data.len()])
+            out.push_bytes(data)
+        }
+        .NewToken(token) => {
+            push_fields(mut out, 0x07, [token.len()])
+            out.push_bytes(token)
+        }
+        .Stream { id, offset, fin, data } => {
+            push_stream_header(mut out, id, offset, data.len(), fin)
+            out.push_bytes(data)
+        }
+        .MaxData(v) => push_fields(mut out, 0x10, [v])
+        .MaxStreamData { id, max } => push_fields(mut out, 0x11, [id, max])
+        .MaxStreams { dir, max } => push_fields(mut out, if dir == .Bi { 0x12 } else { 0x13 }, [max])
+        .DataBlocked(v) => push_fields(mut out, 0x14, [v])
+        .StreamDataBlocked { id, at } => push_fields(mut out, 0x15, [id, at])
+        .StreamsBlocked { dir, at } => push_fields(mut out, if dir == .Bi { 0x16 } else { 0x17 }, [at])
+        .NewCid(n) => {
+            if n.path is .Some(path) {
+                push_fields(mut out, 0x3e78, [path.to_u64(), n.seq, n.retire_before])
+            } else {
+                push_fields(mut out, 0x18, [n.seq, n.retire_before])
+            }
+            push_cid(mut out, n.cid)
+            out.push_bytes(n.token.raw)
+        }
+        .RetireCid { path, seq } => {
+            if path is .Some(p) {
+                push_fields(mut out, 0x3e79, [p.to_u64(), seq])
+            } else {
+                push_fields(mut out, 0x19, [seq])
+            }
+        }
+        .PathChallenge(token) => {
+            out.push_byte(0x1a)
+            out.push_u64_be(token)
+        }
+        .PathResponse(token) => {
+            out.push_byte(0x1b)
+            out.push_u64_be(token)
+        }
+        .Close { code, frame, reason } => {
+            push_fields(mut out, 0x1c, [code, frame, reason.len()])
+            out.push_bytes(reason)
+        }
+        .AppClose { code, reason } => {
+            push_fields(mut out, 0x1d, [code, reason.len()])
+            out.push_bytes(reason)
+        }
+        .HandshakeDone => out.push_byte(0x1e)
+        .ImmediateAck => out.push_byte(0x1f)
+        .Datagram(data) => {
+            push_fields(mut out, 0x31, [data.len()])
+            out.push_bytes(data)
+        }
+        .AckFrequency { seq, threshold, max_delay_us, reordering } => {
+            push_fields(mut out, 0xaf, [seq, threshold, max_delay_us, reordering])
+        }
+        .ObservedAddr { seq, addr } => push_addr_frame(mut out, F_OBSERVED, seq, addr)
+        .PathAbandon { path, code } => push_fields(mut out, 0x3e75, [path.to_u64(), code])
+        .PathStatus { path, seq, backup } => push_fields(mut out, if backup { 0x3e76 } else { 0x3e77 }, [path.to_u64(), seq])
+        .MaxPathId(path) => push_fields(mut out, 0x3e7a, [path.to_u64()])
+        .PathsBlocked(path) => push_fields(mut out, 0x3e7b, [path.to_u64()])
+        .PathCidsBlocked { path, next_seq } => push_fields(mut out, 0x3e7c, [path.to_u64(), next_seq])
+        .AddAddress { seq, addr } => push_addr_frame(mut out, F_ADD_ADDRESS, seq, addr)
+        .RemoveAddress { seq } => push_fields(mut out, F_REMOVE_ADDRESS, [seq])
+        .ReachOut { round, addr } => push_addr_frame(mut out, F_REACH_OUT, round, addr)
+    }
+}
+
+/// The part of a STREAM frame in front of its data. The length is always written, so any frame
+/// may follow.
+priv fn push_stream_header(mut out: std.bytes.Bytes, id: u64, offset: u64, len: u64, fin: bool) {
+    let kind: u64 = 0x0a
+    if fin { kind += 1 }
+    if offset > 0 { kind += 4 }
+    push_varint(mut out, kind)
+    push_varint(mut out, id)
+    if offset > 0 { push_varint(mut out, offset) }
+    push_varint(mut out, len)
+}
+
+priv fn stream_header_len(id: u64, offset: u64, len: u64) -> u64 {
+    1 + varint_len(id) + (if offset > 0 { varint_len(offset) } else { 0 }) + varint_len(len)
+}
+
+/// Reads every frame in a packet that arrived at `level`.
+pub fn read_frames(payload: [u8], level: Level) -> Vec<Frame> fails { TransportError } {
+    if payload.is_empty() { fail violation("packet without frames") }
+    let r = std.bytes.Reader.new(payload)
+    let out: Vec<Frame> = []
+    while !r.is_empty() {
+        // Padding comes in long runs; one frame stands for them all.
+        if r.peek_u8() == .Some(0) {
+            while r.peek_u8() == .Some(0) { let _ = r.u8() }
+            out.push(.Padding)
+            continue
+        }
+        let frame = read_frame(mut r)?
+        if !frame.allowed_at(level) { fail violation("frame not allowed in $level packets") }
+        out.push(move frame)
+    }
+    out
+}
+
+priv fn truncated() -> TransportError { TransportError.new(.FrameEncoding, "frame ends early") }
+
+priv fn field(mut r: std.bytes.Reader) -> u64 fails { TransportError } {
+    read_varint(mut r) catch { Truncated {} => fail truncated() }
+}
+
+priv fn path_field(mut r: std.bytes.Reader) -> u32 fails { TransportError } {
+    let v = field(mut r)?
+    if v > 0xffff_ffff { fail TransportError.new(.FrameEncoding, "path ID too large") }
+    v.to_u32()
+}
+
+priv fn blob(mut r: std.bytes.Reader) -> Vec<u8> fails { TransportError } {
+    let len = field(mut r)?
+    let .Some(bytes) = r.take(len) else { fail truncated() }
+    bytes.to_vec()
+}
+
+priv fn rest(mut r: std.bytes.Reader) -> Vec<u8> fails { TransportError } {
+    let .Some(bytes) = r.take(r.remaining()) else { fail truncated() }
+    bytes.to_vec()
+}
+
+priv fn token64(mut r: std.bytes.Reader) -> u64 fails { TransportError } {
+    let .Some(v) = r.u64_be() else { fail truncated() }
+    v
+}
+
+priv fn addr_field(mut r: std.bytes.Reader, v6: bool) -> iroh.base.IpPort fails { TransportError } {
+    let .Some(seen) = r.take(if v6 { 16 } else { 4 }) else { fail truncated() }
+    let ip = seen.to_vec()
+    let .Some(port) = r.u16_be() else { fail truncated() }
+    if !v6 {
+        return iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(ip, 0)), port))
+    }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = ip[i] }
+    iroh.base.IpPort.new(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(raw), port))
+}
+
+priv fn read_ack(mut r: std.bytes.Reader, path: Option<u32>, ecn: bool) -> AckFrame fails { TransportError } {
+    let bad = "acknowledges packets below zero"
+    let last = field(mut r)?
+    let delay = field(mut r)?
+    let more = field(mut r)?
+    let len = field(mut r)?
+    if len > last { fail TransportError.new(.FrameEncoding, bad) }
+    let spans: Vec<Span> = [Span { first: last - len, last }]
+    for _ in 0..more {
+        let gap = field(mut r)?
+        let run = field(mut r)?
+        let above = spans[spans.len() - 1].first
+        if gap + 2 + run > above { fail TransportError.new(.FrameEncoding, bad) }
+        spans.push(Span { first: above - gap - 2 - run, last: above - gap - 2 })
+    }
+    let counts: Option<EcnCounts> = .None
+    if ecn { counts = .Some(EcnCounts { ect0: field(mut r)?, ect1: field(mut r)?, ce: field(mut r)? }) }
+    AckFrame { path, delay, spans: move spans, ecn: counts }
+}
+
+priv fn read_new_cid(mut r: std.bytes.Reader, path: Option<u32>) -> NewCidFrame fails { TransportError } {
+    let seq = field(mut r)?
+    let retire_before = field(mut r)?
+    if retire_before > seq { fail TransportError.new(.FrameEncoding, "retires IDs newer than the one it issues") }
+    let .Some(cid) = read_cid(mut r) else { fail TransportError.new(.FrameEncoding, "malformed connection ID") }
+    if cid.len() == 0 { fail TransportError.new(.FrameEncoding, "issues an empty connection ID") }
+    let .Some(token) = read_reset_token(mut r) else { fail truncated() }
+    NewCidFrame { path, seq, retire_before, cid, token }
+}
+
+priv fn read_frame(mut r: std.bytes.Reader) -> Frame fails { TransportError } {
+    let kind = field(mut r)?
+    match kind {
+        0x01 => .Ping
+        0x02 | 0x03 => .Ack(read_ack(mut r, .None, kind == 0x03)?)
+        0x04 => .ResetStream { id: field(mut r)?, code: field(mut r)?, final_size: field(mut r)? }
+        0x05 => .StopSending { id: field(mut r)?, code: field(mut r)? }
+        0x06 => .Crypto { offset: field(mut r)?, data: blob(mut r)? }
+        0x07 => .NewToken(blob(mut r)?)
+        k if k >= 0x08 && k <= 0x0f => {
+            let id = field(mut r)?
+            let offset: u64 = if k & 4 != 0 { field(mut r)? } else { 0 }
+            let data = if k & 2 != 0 { blob(mut r)? } else { rest(mut r)? }
+            if offset + data.len() > VARINT_MAX { fail TransportError.new(.FrameEncoding, "stream too long") }
+            .Stream { id, offset, fin: k & 1 != 0, data: move data }
+        }
+        0x10 => .MaxData(field(mut r)?)
+        0x11 => .MaxStreamData { id: field(mut r)?, max: field(mut r)? }
+        0x12 | 0x13 => .MaxStreams { dir: if kind == 0x12 { .Bi } else { .Uni }, max: field(mut r)? }
+        0x14 => .DataBlocked(field(mut r)?)
+        0x15 => .StreamDataBlocked { id: field(mut r)?, at: field(mut r)? }
+        0x16 | 0x17 => .StreamsBlocked { dir: if kind == 0x16 { .Bi } else { .Uni }, at: field(mut r)? }
+        0x18 => .NewCid(read_new_cid(mut r, .None)?)
+        0x19 => .RetireCid { path: .None, seq: field(mut r)? }
+        0x1a => .PathChallenge(token64(mut r)?)
+        0x1b => .PathResponse(token64(mut r)?)
+        0x1c => .Close { code: field(mut r)?, frame: field(mut r)?, reason: blob(mut r)? }
+        0x1d => .AppClose { code: field(mut r)?, reason: blob(mut r)? }
+        0x1e => .HandshakeDone
+        0x1f => .ImmediateAck
+        0x30 => .Datagram(rest(mut r)?)
+        0x31 => .Datagram(blob(mut r)?)
+        0x3e | 0x3f => {
+            let path = path_field(mut r)?
+            .Ack(read_ack(mut r, .Some(path), kind == 0x3f)?)
+        }
+        0xaf => .AckFrequency { seq: field(mut r)?, threshold: field(mut r)?, max_delay_us: field(mut r)?, reordering: field(mut r)? }
+        0x3e75 => .PathAbandon { path: path_field(mut r)?, code: field(mut r)? }
+        0x3e76 | 0x3e77 => .PathStatus { path: path_field(mut r)?, seq: field(mut r)?, backup: kind == 0x3e76 }
+        0x3e78 => {
+            let path = path_field(mut r)?
+            .NewCid(read_new_cid(mut r, .Some(path))?)
+        }
+        0x3e79 => .RetireCid { path: .Some(path_field(mut r)?), seq: field(mut r)? }
+        0x3e7a => .MaxPathId(path_field(mut r)?)
+        0x3e7b => .PathsBlocked(path_field(mut r)?)
+        0x3e7c => .PathCidsBlocked { path: path_field(mut r)?, next_seq: field(mut r)? }
+        0x9f81a6 | 0x9f81a7 => .ObservedAddr { seq: field(mut r)?, addr: addr_field(mut r, kind == 0x9f81a7)? }
+        0x3d7f90 | 0x3d7f91 => .AddAddress { seq: field(mut r)?, addr: addr_field(mut r, kind == 0x3d7f91)? }
+        0x3d7f92 | 0x3d7f93 => .ReachOut { round: field(mut r)?, addr: addr_field(mut r, kind == 0x3d7f93)? }
+        0x3d7f94 => .RemoveAddress { seq: field(mut r)? }
+        _ => fail TransportError.new(.FrameEncoding, "unknown frame type $kind")
+    }
+}

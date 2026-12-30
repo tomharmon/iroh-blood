@@ -84,13 +84,14 @@ priv struct Setup {
     ticket: Option<Ticket>
     salt: u8
     now: u64
+    terms: str
     /// Flip a bit in the nth flight that crosses the wire.
     corrupt: Option<u64>
 }
 
 priv fn Setup.plain() -> Setup {
     Setup {
-        dial: SERVER_SEED, client_alpns: ["b", "a"], server_alpns: ["a", "b"], ticket: .None, salt: 40, now: NOW, corrupt: .None
+        dial: SERVER_SEED, client_alpns: ["b", "a"], server_alpns: ["a", "b"], ticket: .None, salt: 40, now: NOW, terms: "v1", corrupt: .None
     }
 }
 
@@ -110,7 +111,7 @@ priv fn drive(
         server: seeded_id(s.dial), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()
     }, move entropy(s.salt), s.now)
     let server = Tls.server(ServerOptions {
-        alpns: words(s.server_alpns), params: b"server params".to_vec()
+        alpns: words(s.server_alpns), params: b"server params".to_vec(), terms: std.bytes.of_str(s.terms)
     }, move entropy(s.salt + 100))
     let at_client = Heard.new()
     let at_server = Heard.new()
@@ -242,6 +243,17 @@ test "tickets from a stranger or from long ago fall back to a full handshake" {
     assert(late.at_client.early == .None)
 }
 
+test "early data is refused when the server's terms changed" {
+    let vault = TicketVault.new(block32(7))
+    let first = run(Setup.plain(), mut vault)?
+    let again = Setup.plain()
+    again.ticket = first.at_client.ticket.clone()
+    again.terms = "v2"
+    let s = run(again, mut vault)?
+    assert(s.client.was_resumed())
+    assert(s.at_client.early == .Some(false))
+}
+
 test "early data is refused when the protocol would change" {
     let vault = TicketVault.new(block32(7))
     let first = run(Setup.plain(), mut vault)?
@@ -261,7 +273,7 @@ test "messages may arrive in any chunking" {
     let client = Tls.client(ClientOptions {
         server: seeded_id(SERVER_SEED), alpns: words(["a"]), params: [], ticket: .None
     }, move entropy(1), NOW)
-    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
+    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [], terms: [] }, move entropy(2))
     let heard = Heard.new()
     heard.collect(mut client)
     let outcome = try {
@@ -292,8 +304,8 @@ test "a client without a usable key share is asked once for another" {
     for i in 0..odd.len() - 4 {
         if odd[i] == 0 && odd[i + 1] == 0x1d && odd[i + 2] == 0 && odd[i + 3] == 32 { odd[i + 1] = 0x17 }
     }
-    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
-    let stubborn = Tls.server(ServerOptions { alpns: words(["a"]), params: [] }, move entropy(2))
+    let server = Tls.server(ServerOptions { alpns: words(["a"]), params: [], terms: [] }, move entropy(2))
+    let stubborn = Tls.server(ServerOptions { alpns: words(["a"]), params: [], terms: [] }, move entropy(2))
     let outcome = try {
         server.read(.Initial, odd, sk, mut vault, NOW)?
         stubborn.read(.Initial, odd, sk, mut vault, NOW)?

@@ -47,6 +47,8 @@ pub struct ServerOptions {
     /// Protocols in order of preference.
     pub alpns: Vec<Vec<u8>>
     pub params: Vec<u8>
+    /// What early data may rely on. A ticket stops carrying early data once this changes.
+    pub terms: Vec<u8>
 }
 
 @derive(Copy, Eq, Show)
@@ -85,6 +87,7 @@ pub struct Tls {
     priv alpns: Vec<Vec<u8>>
     priv alpn: Vec<u8>
     priv params: Vec<u8>
+    priv terms: Vec<u8>
     priv peer_params: Vec<u8>
     priv ticket: Option<Ticket>
     priv outputs: Vec<TlsOutput>
@@ -110,6 +113,7 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
         alpns: alpns.clone()
         alpn: []
         params: params.clone()
+        terms: []
         peer_params: []
         ticket: .None
         outputs: []
@@ -128,7 +132,9 @@ pub fn Tls.client(options: ClientOptions, move entropy: TlsEntropy, now_ms: u64)
 }
 
 pub fn Tls.server(options: ServerOptions, move entropy: TlsEntropy) -> Tls {
-    blank_tls(.Server, .AwaitClientHello, move entropy, options.alpns, options.params)
+    let t = blank_tls(.Server, .AwaitClientHello, move entropy, options.alpns, options.params)
+    t.terms = options.terms.clone()
+    t
 }
 
 pub fn Tls.take_outputs(mut t: Tls) -> Vec<TlsOutput> { std.mem.take(mut t.outputs) }
@@ -545,7 +551,7 @@ priv fn send_ticket(mut t: Tls, vault: TicketVault, now_ms: u64) fails { TlsErro
         psk: resumption_psk(t, nonce)
         peer
         alpn: t.alpn.clone()
-        server_params: t.params.clone()
+        terms: t.terms.clone()
         age_add
         issued_ms: now_ms
     }
@@ -737,7 +743,7 @@ priv fn choose_session(
     // Early data was sent under the old session's terms, so they must be today's terms too.
     let early = find_extension(extensions, EXT_EARLY_DATA).is_some()
         && state.alpn == t.alpn
-        && state.server_params == t.params
+        && state.terms == t.terms
     .Some(Offer { state: move state, identity: move identity, early })
 }
 
