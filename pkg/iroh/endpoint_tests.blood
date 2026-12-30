@@ -26,7 +26,7 @@ fn echo_stream(send: SendStream, recv: RecvStream) needs { Iroh, std.sys.Poll } 
 enum StreamTrouble { Read(ReadError), Write(WriteError) }
 
 test "two endpoints talk over loopback" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -48,7 +48,7 @@ test "two endpoints talk over loopback" {
 }
 
 test "many streams at once, and one long one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?

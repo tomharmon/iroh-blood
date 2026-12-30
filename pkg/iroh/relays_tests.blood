@@ -1,0 +1,49 @@
+namespace iroh
+
+// Endpoints that find each other by way of a relay on this machine.
+
+/// Runs `body` while a relay serves at `url`.
+@inline
+fn with_relay(body: |iroh.base.RelayUrl| -> () fails E)
+    needs { iroh.relay.Switchboard, iroh.relay.Gate, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
+    fails { E, std.sys.IoError, iroh.base.BadRelayUrl }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let url = iroh.base.RelayUrl.parse("http://127.0.0.1:$port")?
+    let options = iroh.relay.ServerOptions { urls: [url.clone()] }
+    scope {
+        let token = std.tasks.scope_token()
+        let serving = fork { iroh.relay.serve(listener, options) ?? () }
+        defer serving.join_ok()
+        defer token.cancel()
+        body(url)?
+    }
+}
+
+test "endpoints without sockets talk over a relay" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open, iroh.relay.Switchboard.Live
+        iroh.relay.Gate.Open
+    } {
+        with_relay { url =>
+            run() {
+                let server = Endpoint.bind(Options { alpns: [b"echo".to_vec()], binds: [], relays: .Only(iroh.relay.RelayMap.empty()), ..direct_options() })?
+                let client = Endpoint.bind(Options { binds: [], relays: .Only(iroh.relay.RelayMap.empty()), ..direct_options() })?
+                Iroh.with { mut s => { let _ = s.on_node(server.number) { mut n, now => n.set_home(now, .Some(url.clone())) } } }
+                scope {
+                    let serving = fork { server.serve { c => echo(c) } }
+                    defer serving.join_ok()
+                    defer server.close() ?? ()
+                    let c = client.connect(iroh.base.EndpointAddr.new(server.id()).with_relay(url.clone()), b"echo")?
+                    let (send, recv) = c.open_bi()?
+                    send.write(Vec.filled(1_000_000, 7u8))?
+                    send.finish()?
+                    assert recv.read_to_end(2_000_000)?.len() == 1_000_000
+                    assert c.paths().len() == 1 && c.paths()[0].addr.is_relay()
+                }
+            }
+        }?
+    }
+}

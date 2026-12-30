@@ -119,9 +119,11 @@ priv struct RelayLine {
     seen: Set<iroh.base.EndpointId>
     /// When something last went out.
     used_at: u64
+    status: RelayStatus
 }
 
 struct Letter {
+    at: u64
     to: iroh.base.EndpointId
     bytes: Vec<u8>
 }
@@ -159,6 +161,8 @@ struct Node {
     alarms: std.BTreeMap<(u64, iroh.base.EndpointId), bool>
     news: Vec<Topic>
     errands: Vec<Errand>
+    /// How often the network has changed.
+    network: u64
     is_closing: bool
     metrics: Metrics
 }
@@ -186,7 +190,7 @@ fn Node.new(o: NodeOptions) -> Node {
         places: Places.new(), remotes: Map.new(), links: Map.new(), direct: [], home: .None, lines: Map.new()
         policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
         udp: std.VecDeque.new(), custom: move custom, visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
-        is_closing: false, metrics: Metrics {}
+        network: 0, is_closing: false, metrics: Metrics {}
     }
 }
 
@@ -319,7 +323,7 @@ priv fn Node.post(mut n: Node, now: u64, url: iroh.base.RelayUrl, to: iroh.base.
     let _ = n.lines.modify(via) { mut l =>
         l.used_at = now
         is_full = l.letters.len() >= MAX_QUEUED
-        if !is_full { l.letters.push_back(Letter { to, bytes: bytes.clone() }) }
+        if !is_full { l.letters.push_back(Letter { at: now, to, bytes: bytes.clone() }) }
     }
     if is_full { n.metrics.dropped_queue_full += 1 } else {
         n.metrics.sent_relay += 1
@@ -331,11 +335,26 @@ priv fn Node.post(mut n: Node, now: u64, url: iroh.base.RelayUrl, to: iroh.base.
 /// Has a relay connected, if it is not yet.
 fn Node.open_line(mut n: Node, now: u64, url: iroh.base.RelayUrl) {
     if n.lines.contains(url) { return }
-    n.lines.insert(url.clone(), RelayLine { letters: std.VecDeque.new(), seen: Set.new(), used_at: now })
+    n.lines.insert(url.clone(), RelayLine { letters: std.VecDeque.new(), seen: Set.new(), used_at: now, status: .Connecting })
     n.ask(.Relay(url.clone()))
 }
 
 fn Node.close_line(mut n: Node, url: iroh.base.RelayUrl) { let _ = n.lines.remove(url) }
+
+/// Notes how things stand with a relay.
+fn Node.relay_is(mut n: Node, now: u64, url: iroh.base.RelayUrl, status: RelayStatus) {
+    let was_up = false
+    let known = n.lines.modify(url) { mut l =>
+        was_up = l.status == .Connected
+        l.status = status.clone()
+        // Who is there now is anyone's guess.
+        if l.status != .Connected { l.seen.clear() }
+    }
+    if !known { return }
+    if status == .Connected { n.metrics.relay_connects += 1 }
+    if status is .Down(_) { if was_up { n.metrics.relay_disconnects += 1 } else { n.metrics.relay_connect_failures += 1 } }
+    n.tell(.Endpoint)
+}
 
 /// Takes up to `max` letters that wait for the relay.
 fn Node.take_letters(mut n: Node, url: iroh.base.RelayUrl, max: u64) -> Vec<Letter> {
@@ -912,6 +931,8 @@ priv fn Node.punch(mut n: Node, now: u64, id: iroh.base.EndpointId) {
 
 /// Reacts to the device having moved to another network. If `is_major`, our addresses may be gone.
 fn Node.network_changed(mut n: Node, now: u64, is_major: bool) {
+    n.network += 1
+    for url in n.lines.keys_view().to_vec() { n.tell(.Relay(url.clone())) }
     let custom: Set<u64> = Set.new()
     n.places.places.for_each { number, place => if place is .Custom(_) { let _ = custom.insert(number) } }
     for id in n.quic.ids() {

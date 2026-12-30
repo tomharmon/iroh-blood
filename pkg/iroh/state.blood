@@ -68,6 +68,8 @@ pub struct State {
     priv bells: iroh.net.Bells
     priv waiting: Map<Spot, Vec<u64>>
     priv spots: Map<u64, Spot>
+    /// Things under way that end when their endpoint closes.
+    errands: Set<u64>
     jobs: std.VecDeque<Job>
     /// How many of them no task was started for yet.
     new_jobs: u64
@@ -79,7 +81,7 @@ fn new_state() -> State {
     State {
         next: 1, nodes: Map.new(), seats: Map.new(), keys: Vec.new_linear<iroh.base.SecretKey>(), key_owners: []
         sockets: Vec.new_linear<Sockets>(), socket_owners: [], bells: iroh.net.Bells.new(), waiting: Map.new(), spots: Map.new()
-        jobs: std.VecDeque.new(), new_jobs: 0, is_over: false
+        errands: Set.new(), jobs: std.VecDeque.new(), new_jobs: 0, is_over: false
     }
 }
 

@@ -1,0 +1,291 @@
+namespace iroh
+
+// The tasks that keep an endpoint connected to its relays, one for each relay.
+
+/// How things stand with a relay.
+@derive(Eq)
+pub enum RelayStatus {
+    Connecting
+    Connected
+    /// It did not work out, or no longer. We keep trying, ever less often.
+    Down(iroh.relay.RelayError)
+}
+
+/// A relay we are connected to, or trying to be.
+pub struct RelayView {
+    pub url: iroh.base.RelayUrl
+    pub status: RelayStatus
+}
+
+/// All times in nanoseconds of `iroh.net.now_ns`.
+priv const DIAL_MS: u64 = 10_000
+priv const PING_NS: u64 = 15_000_000_000
+/// A relay other than our home that nothing was sent to for so long is let go. In microseconds.
+priv const IDLE_US: u64 = 60_000_000
+/// Datagrams that waited this long for a connection are of no use to anyone. In microseconds.
+priv const STALE_US: u64 = 3_000_000
+priv const FIRST_REST_MS: u64 = 10
+priv const LONGEST_REST_MS: u64 = 16_000
+/// Datagrams to put into one message, and to take from the queue at once.
+priv const PER_MESSAGE: u64 = 16
+priv const PER_TURN: u64 = 64
+
+/// Stays connected to a relay for as long as the endpoint has a use for it.
+fn keep_relay(endpoint: u64, url: iroh.base.RelayUrl)
+    needs {
+        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+    }
+{
+    let rest = FIRST_REST_MS
+    let perch = Perch.at(endpoint, .Relay(url.clone()))
+    loop {
+        let plan: Option<RelayPlan> = .None
+        Iroh.with { mut s => plan = s.relay_plan(endpoint, url) }
+        let .Some(p) = plan else { break }
+        let failure: Option<iroh.relay.RelayError> = .None
+        match move dial_while_open(endpoint, p) {
+            .Err(e) => { failure = .Some(e.clone()) }
+            .Ok(session) => {
+                Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, now => n.relay_is(now, url, .Connected) } } }
+                let end = talk(endpoint, url, mut session, mut perch)
+                session.close()
+                if end.failure.is_none() { break }
+                if end.was_good { rest = FIRST_REST_MS }
+                failure = end.failure.clone()
+            }
+        }
+        if failure is .Some(why) {
+            Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, now => n.relay_is(now, url, .Down(why.clone())) } } }
+        }
+        if !doze(endpoint, jittered(rest)) { break }
+        rest = std.num.min(rest * 2, LONGEST_REST_MS)
+    }
+    perch.leave()
+    Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, _ => n.close_line(url) } } }
+}
+
+/// Between half and all of `ms`, so that not everyone returns to a relay at the same time.
+fn jittered(ms: u64) -> u64 needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(1) catch { std.os.Errno { .. } => return ms }
+    ms / 2 + ms * raw[0].to_u64() / 510
+}
+
+/// Lets `ms` pass. False if the endpoint closes meanwhile.
+fn doze(endpoint: u64, ms: u64) -> bool needs { Iroh, std.sys.Poll } {
+    let is_over = wait_until(endpoint, .Endpoint, .Some(iroh.net.after_ms(ms))) { mut s => !s.is_open(endpoint) } catch { Interrupted {} => true }
+    !is_over
+}
+
+/// What it takes to connect to a relay.
+priv struct RelayPlan {
+    link: iroh.relay.LinkOptions
+    how: iroh.dns.DialOptions
+}
+
+/// `.None` if the endpoint needs the relay no more.
+fn State.relay_plan(mut s: State, endpoint: u64, url: iroh.base.RelayUrl) -> Option<RelayPlan> {
+    let .Some(n) = s.nodes.get_view(endpoint) else { return .None }
+    if n.is_closing || !n.wants_line(now_us(), url) { return .None }
+    let .Some(seat) = s.seats.get_view(endpoint) else { return .None }
+    let relay = seat.relays.get(url) ?? iroh.relay.RelayConfig.new(url)
+    .Some(RelayPlan { link: iroh.relay.LinkOptions { relay, min_version: seat.options.min_relay_version }, how: seat.options.dial.clone() })
+}
+
+/// Whether the endpoint is still in business.
+fn State.is_open(s: State, endpoint: u64) -> bool { if s.nodes.get_view(endpoint) is .Some(n) { !n.is_closing } else { false } }
+
+/// Connects to a relay, unless the endpoint closes meanwhile.
+priv fn dial_while_open(endpoint: u64, p: RelayPlan) -> Result<iroh.relay.Session, iroh.relay.RelayError>
+    needs {
+        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+    }
+{
+    let errand = new_errand()
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { if closes_during(endpoint, errand) { token.cancel() } }
+        let made = try dial_relay(endpoint, p)
+        end_errand(endpoint, errand)
+        watcher.join_ok()
+        move made
+    }
+}
+
+priv fn dial_relay(endpoint: u64, p: RelayPlan) -> iroh.relay.Session
+    needs {
+        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+    } fails { iroh.relay.RelayError }
+{
+    let key = key_of(endpoint)
+    let made = try iroh.relay.connect(p.link, key, p.how, iroh.net.after_ms(DIAL_MS))
+    key.wipe()
+    match move made {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+/// A copy of the endpoint's key, or a worthless one if the endpoint is gone.
+fn key_of(endpoint: u64) -> iroh.base.SecretKey needs { Iroh } {
+    let handover = std.sync.Channel.unbounded<iroh.base.SecretKey>()
+    Iroh.with { mut s => if s.key(endpoint) is .Some(k) { if handover.try_send(move k) is .Err(e) { match move e {
+        .Full { item } | .Closed { item } => item.wipe()
+    } } } }
+    let got = handover.try_recv()
+    handover.close_drain { move k => k.wipe() }
+    match move got {
+        .Ok(k) => k
+        .Err(_) => iroh.base.SecretKey.from_bytes([0; 32])
+    }
+}
+
+// To cancel something when the endpoint closes, watch over it from another task of the same scope.
+
+fn new_errand() -> u64 needs { Iroh } {
+    let errand: u64 = 0
+    Iroh.with { mut s =>
+        errand = s.fresh()
+        let _ = s.errands.insert(errand)
+    }
+    errand
+}
+
+fn end_errand(endpoint: u64, errand: u64) needs { Iroh } {
+    Iroh.with { mut s =>
+        let _ = s.errands.remove(errand)
+        s.ring(endpoint, .Endpoint)
+    }
+}
+
+/// Waits for the end of the errand, or of the endpoint. Answers whether it was the latter.
+fn closes_during(endpoint: u64, errand: u64) -> bool needs { Iroh, std.sys.Poll } {
+    let closed = false
+    let waited = try wait_until(endpoint, .Endpoint, .None) { mut s =>
+        closed = !s.is_open(endpoint)
+        closed || !s.errands.contains(errand)
+    }
+    closed && waited.is_ok()
+}
+
+/// How a relay connection ended. No failure means that we no longer need it.
+priv struct TalkEnd {
+    was_good: bool
+    failure: Option<iroh.relay.RelayError>
+}
+
+/// Passes datagrams both ways until the connection fails or is of no more use.
+priv fn talk(endpoint: u64, url: iroh.base.RelayUrl, mut session: iroh.relay.Session, mut perch: Perch) -> TalkEnd
+    needs { Iroh, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
+{
+    let key = key_of(endpoint)
+    defer key.wipe()
+    let pings = iroh.relay.PingTracker.new()
+    let ping_at = iroh.net.now_ns()
+    let network: u64 = 0
+    let was_good = false
+    let heard: Vec<iroh.relay.FromRelay> = []
+    loop {
+        let turn = RelayTurn { letters: [], is_needed: false, network: 0, idle_at: .None }
+        let room: u64 = if session.is_congested() { 0 } else { PER_TURN }
+        Iroh.with { mut s => turn = s.relay_turn(endpoint, url, heard, room, key) }
+        if !turn.is_needed { return TalkEnd { was_good, failure: .None } }
+        for m in heard {
+            match m {
+                .Ping(data) => session.send(.Pong(data))
+                .Pong(data) => {
+                    pings.received(iroh.net.now_ns(), data)
+                    was_good = true
+                }
+                _ => {}
+            }
+        }
+        send_letters(mut session, turn.letters)
+        let now = iroh.net.now_ns()
+        // Anything heard shows that the other side is alive. After a change of network, we had better ask.
+        if !heard.is_empty() { ping_at = now + PING_NS }
+        if turn.network != network {
+            network = turn.network
+            ping_at = now
+        }
+        if pings.deadline() is .Some(t) { if now >= t { return TalkEnd { was_good, failure: .Some(.Stream(.TimedOut)) } } }
+        if now >= ping_at {
+            let data: [u8; 8] = [0; 8]
+            let raw = std.sys.Random.bytes(8) ?? []
+            for i in 0..raw.len() { data[i] = raw[i] }
+            pings.sent(now, data)
+            session.send(.Ping(data))
+            ping_at = now + PING_NS
+        }
+        heard.clear()
+        let more = session.step(key, mut heard) catch { e => return TalkEnd { was_good, failure: .Some(e.clone()) } }
+        if more || !heard.is_empty() || (turn.letters.len() == PER_TURN && !session.is_congested()) { continue }
+        let wake_at = earlier(earlier(.Some(ping_at), pings.deadline()), turn.idle_at) ?? ping_at
+        let src = session.watch(mut perch.slot) catch { e => return TalkEnd { was_good, failure: .Some(.Stream(.Io(e))) } }
+        let go_on = perch.wait([src], .Some(wake_at))
+        let _ = perch.slot.remove(src) ?? false
+        if !go_on { return TalkEnd { was_good, failure: .None } }
+    }
+}
+
+/// Sends letters, those that belong together in one message.
+priv fn send_letters(mut session: iroh.relay.Session, letters: Vec<Letter>) {
+    let at: u64 = 0
+    while at < letters.len() {
+        let size = letters[at].bytes.len()
+        let end = at + 1
+        // All but the last must be of equal size, and that no larger.
+        while end < letters.len() && end - at < PER_MESSAGE && letters[end].to == letters[at].to
+            && letters[end - 1].bytes.len() == size && letters[end].bytes.len() <= size
+        { end += 1 }
+        let bytes = std.bytes.Bytes.with_capacity(size * (end - at))
+        for i in at..end { bytes.push_bytes(letters[i].bytes) }
+        let segment: u16 = if end - at > 1 { size.to_u16() } else { 0 }
+        session.send(.Datagrams { to: letters[at].to, datagrams: iroh.relay.Datagrams { segment, bytes: bytes.into_vec() } })
+        at = end
+    }
+}
+
+struct RelayTurn {
+    letters: Vec<Letter>
+    is_needed: bool
+    /// Counts the changes of network.
+    network: u64
+    /// When to ask again whether we are needed.
+    idle_at: Option<u64>
+}
+
+/// Hands an endpoint what a relay brought, and takes what is to go there.
+fn State.relay_turn(
+    mut s: State, endpoint: u64, url: iroh.base.RelayUrl, heard: Vec<iroh.relay.FromRelay>, room: u64, key: iroh.base.SecretKey
+) -> RelayTurn {
+    let out = RelayTurn { letters: [], is_needed: false, network: 0, idle_at: .None }
+    let got_data = false
+    let _ = s.on_node(endpoint) { mut n, now =>
+        for m in heard {
+            match m {
+                .Datagrams { from, datagrams } => {
+                    let place = Place.Relay { url: url.clone(), id: from }
+                    datagrams.each { d => n.receive(now, place, d, key) }
+                    got_data = true
+                }
+                .Gone(id) => n.relay_lost(url, id)
+                _ => {}
+            }
+        }
+        // While closing, the last words must still get out.
+        out.is_needed = n.is_closing || n.wants_line(now, url)
+        out.letters = n.take_letters(url, room)
+        out.letters.retain { l => l.at + STALE_US > now }
+        out.network = n.network
+        if n.home != .Some(url.clone()) { if n.line_used(url) is .Some(t) { out.idle_at = .Some((t + IDLE_US) * 1_000) } }
+    }
+    // The endpoint's own task sees to what follows from it.
+    if got_data { s.ring(endpoint, .Driver) }
+    out
+}
+
+/// Whether a relay is worth being connected to.
+fn Node.wants_line(n: Node, now: u64, url: iroh.base.RelayUrl) -> bool {
+    if n.home == .Some(url.clone()) { return true }
+    if n.line_used(url) is .Some(t) { now < t + IDLE_US } else { false }
+}
