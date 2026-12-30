@@ -1,0 +1,159 @@
+namespace iroh.relay
+
+// Websockets, RFC 6455, as far as binary messages need them. Written out here because the `http`
+// package, which has them too, would demand the right to start processes.
+
+@derive(Copy, Eq, Show)
+struct BadSocket {}
+
+/// Either end of an open websocket, apart from the bytes of its connection.
+struct Socket {
+    /// Received and not yet understood; everything before `at` is done with.
+    priv received: std.bytes.Bytes
+    priv at: u64
+    /// The fragments so far of a message that comes in several.
+    priv partial: Option<std.bytes.Bytes>
+    priv outgoing: std.bytes.Bytes
+    /// Clients mask what they send, and servers do not.
+    priv is_client: bool
+    priv masks: std.rand.Rng
+    priv is_closed: bool
+}
+
+fn Socket.client(seed: u64) -> Socket { new_socket(true, seed) }
+
+fn Socket.server() -> Socket { new_socket(false, 0) }
+
+priv fn new_socket(is_client: bool, seed: u64) -> Socket {
+    Socket { received: std.bytes.Bytes.new(), at: 0, partial: .None, outgoing: std.bytes.Bytes.new(), is_client, masks: std.rand.seeded(seed), is_closed: false }
+}
+
+priv const CONTINUATION: u8 = 0
+priv const BINARY: u8 = 2
+priv const CLOSE: u8 = 8
+priv const SOCKET_PING: u8 = 9
+priv const SOCKET_PONG: u8 = 10
+
+/// Whether the other side has closed the socket.
+fn Socket.is_closed(s: Socket) -> bool { s.is_closed }
+
+/// What is to be sent on the connection; the caller clears it as it goes out.
+fn Socket.outgoing(mut s: Socket) -> std.bytes.Bytes { std.mem.replace(mut s.outgoing, std.bytes.Bytes.new()) }
+
+fn Socket.has_outgoing(s: Socket) -> bool { !s.outgoing.is_empty() }
+
+/// Queues text that goes before the first message, such as an HTTP head.
+fn Socket.push_text(mut s: Socket, text: str) { s.outgoing.push_str(text) }
+
+/// Queues one binary message.
+fn Socket.send(mut s: Socket, message: [u8]) { s.push(BINARY, message) }
+
+fn Socket.close(mut s: Socket) { s.push(CLOSE, b"\x03\xe8") }
+
+priv fn Socket.push(mut s: Socket, opcode: u8, payload: [u8]) {
+    let is_masked: u8 = if s.is_client { 0x80 } else { 0 }
+    s.outgoing.push_byte(0x80 | opcode)
+    let len = payload.len()
+    if len < 126 { s.outgoing.push_byte(is_masked | len.to_u8()) } else if len < 65_536 {
+        s.outgoing.push_byte(is_masked | 126)
+        s.outgoing.push_u16_be(len.to_u16())
+    } else {
+        s.outgoing.push_byte(is_masked | 127)
+        s.outgoing.push_u64_be(len)
+    }
+    let mask: u32 = 0
+    if s.is_client {
+        mask = (s.masks.next() & 0xffff_ffff).to_u32()
+        s.outgoing.push_u32_le(mask)
+    }
+    push_masked(mut s.outgoing, payload, mask)
+}
+
+/// Appends `payload` with the little-endian `mask` applied to every four bytes.
+priv fn push_masked(mut out: std.bytes.Bytes, payload: [u8], mask: u32) {
+    if mask == 0 {
+        out.push_bytes(payload)
+        return
+    }
+    let wide = mask.to_u64() | (mask.to_u64() << 32)
+    let at: u64 = 0
+    while at + 8 <= payload.len() {
+        out.push_u64_le(std.bytes.load_u64_le(payload, at) ^ wide)
+        at += 8
+    }
+    while at < payload.len() {
+        out.push_byte(payload[at] ^ ((wide >> ((at & 7) * 8)) & 0xff).to_u8())
+        at += 1
+    }
+}
+
+/// Takes bytes from the connection and appends the messages they complete to `messages`.
+fn Socket.receive(mut s: Socket, bytes: [u8], mut messages: Vec<Vec<u8>>) fails { BadSocket } {
+    s.received.push_bytes(bytes)
+    while !s.is_closed && s.receive_frame(mut messages)? {}
+    if s.at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.received.view_of()[s.at..s.received.len()])
+        s.received = move rest
+        s.at = 0
+    }
+}
+
+/// Takes one frame, or answers false if it is not all there.
+priv fn Socket.receive_frame(mut s: Socket, mut messages: Vec<Vec<u8>>) -> bool fails { BadSocket } {
+    let bytes = s.received.view_of()[s.at..s.received.len()]
+    if bytes.len() < 2 { return false }
+    let is_final = bytes[0] & 0x80 != 0
+    let opcode = bytes[0] & 0x0f
+    let is_masked = bytes[1] & 0x80 != 0
+    // Servers want everything masked, clients nothing. No extensions are ever agreed on.
+    if bytes[0] & 0x70 != 0 || is_masked == s.is_client { fail BadSocket {} }
+    let len = (bytes[1] & 0x7f).to_u64()
+    let head: u64 = 2
+    if len == 126 {
+        if bytes.len() < 4 { return false }
+        len = std.bytes.load_u16_be(bytes, 2).to_u64()
+        head = 4
+    } else if len == 127 {
+        if bytes.len() < 10 { return false }
+        len = std.bytes.load_u64_be(bytes, 2)
+        head = 10
+    }
+    if len > MAX_FRAME_BYTES || (opcode >= CLOSE && (len > 125 || !is_final)) { fail BadSocket {} }
+    let mask: u32 = 0
+    if is_masked {
+        if bytes.len() < head + 4 { return false }
+        mask = std.bytes.load_u32_le(bytes, head)
+        head += 4
+    }
+    if bytes.len() < head + len { return false }
+    let payload = std.bytes.Bytes.with_capacity(len)
+    push_masked(mut payload, bytes[head..head + len], mask)
+    s.at += head + len
+    match opcode {
+        BINARY => {
+            if s.partial.is_some() { fail BadSocket {} }
+            if is_final { messages.push(payload.into_vec()) } else { s.partial = .Some(move payload) }
+        }
+        CONTINUATION => {
+            let .Some(whole) = std.mem.replace(mut s.partial, .None) else { fail BadSocket {} }
+            if whole.len() + len > MAX_FRAME_BYTES { fail BadSocket {} }
+            whole.push_bytes(payload)
+            if is_final { messages.push(whole.into_vec()) } else { s.partial = .Some(move whole) }
+        }
+        SOCKET_PING => s.push(SOCKET_PONG, payload)
+        SOCKET_PONG => {}
+        CLOSE => {
+            s.is_closed = true
+            s.push(CLOSE, payload)
+        }
+        _ => fail BadSocket {}
+    }
+    true
+}
+
+/// What a server must answer to a client that sent `key`, to show that it speaks websocket.
+fn accept_key(key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    std.enc.base64_str(digest, .Standard)
+}

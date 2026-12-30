@@ -1,0 +1,136 @@
+namespace iroh.relay
+
+priv fn id_of(seed: u8) -> iroh.base.EndpointId {
+    let key = iroh.base.SecretKey.from_bytes([seed; 32])
+    let id = key.public()
+    key.wipe()
+    id
+}
+
+test "frames survive the wire" {
+    let peer = id_of(1)
+    let frame = std.bytes.Bytes.new()
+    for m in [
+        ToRelay.Datagrams { to: peer, datagrams: Datagrams { bytes: [1, 2, 3] } }
+        .Datagrams { to: peer, datagrams: Datagrams { ecn: 2, segment: 2, bytes: [1, 2, 3] } }
+        .Ping([1, 2, 3, 4, 5, 6, 7, 8])
+        .Pong([8; 8])
+    ] {
+        frame.clear()
+        m.encode(mut frame)
+        assert ToRelay.decode(frame)? == m
+    }
+    for m in [
+        FromRelay.Datagrams { from: peer, datagrams: Datagrams { ecn: 1, bytes: [] } }
+        .Gone(peer)
+        .Status(.RateLimited)
+        .Status(.Other(9))
+        .Restarting { wait_ms: 10, try_for_ms: 2000 }
+        .Ping([7; 8])
+        .Pong([8; 8])
+    ] {
+        frame.clear()
+        m.encode(mut frame)
+        assert FromRelay.decode(frame, .V2)? == m
+    }
+}
+
+test "frames of another version, or cut short, are refused" {
+    let frame = std.bytes.Bytes.new()
+    let status = FromRelay.Status(.Healthy)
+    status.encode(mut frame)
+    assert (try FromRelay.decode(frame, .V1)) == .Err(BadFrame {})
+    frame.clear()
+    let problem = FromRelay.Problem("slow")
+    problem.encode(mut frame)
+    assert FromRelay.decode(frame, .V1)? == problem
+    assert (try FromRelay.decode(frame, .V3)) == .Err(BadFrame {})
+    for short in [std.bytes.of_str(""), [0x06u8, 1, 2], [0x09u8, 1], [0x0cu8, 1, 2, 3, 4]] {
+        assert (try FromRelay.decode(short, .V2)) == .Err(BadFrame {})
+    }
+}
+
+test "batches come apart into their datagrams" {
+    let seen: Vec<u64> = []
+    let batch = Datagrams { segment: 4, bytes: Vec.filled(10, 0) }
+    batch.each { d => seen.push(d.len()) }
+    let single = Datagrams { bytes: Vec.filled(10, 0) }
+    single.each { d => seen.push(d.len()) }
+    assert seen == [4, 4, 2, 10]
+}
+
+test "versions are offered newest first" {
+    assert Version.V1.offer() == "iroh-relay-v3, iroh-relay-v2, iroh-relay-v1"
+    assert Version.V3.offer() == "iroh-relay-v3"
+    assert Version.from_name("iroh-relay-v2") == .Some(.V2) && Version.from_name("h2").is_none()
+}
+
+test "websocket messages of every size arrive, however they are cut up" {
+    let client = Socket.client(7)
+    let server = Socket.server()
+    for size in [0u64, 1, 125, 126, 127, 65_535, 65_536, 70_001] {
+        let message = Vec.from_fn(size) { i => (i % 251).to_u8() }
+        client.send(message)
+        let wire = client.outgoing().into_vec()
+        // Clients never send what they mean in the clear.
+        assert size < 8 || wire[wire.len() - 8..wire.len()] != message[size - 8..size]
+        let got: Vec<Vec<u8>> = []
+        let step = std.num.max(wire.len() / 3, 1)
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + step, wire.len())
+            server.receive(wire[at..end], mut got)?
+            at = end
+        }
+        assert got.len() == 1 && got[0] == message
+        server.send(message)
+        got.clear()
+        client.receive(server.outgoing(), mut got)?
+        assert got.len() == 1 && got[0] == message
+    }
+}
+
+test "websockets put fragments together, answer pings and close" {
+    let client = Socket.client(7)
+    let got: Vec<Vec<u8>> = []
+    client.receive(b"\x02\x01a\x89\x02hi\x00\x01b\x80\x01c", mut got)?
+    assert got.len() == 1 && got[0] == std.bytes.of_str("abc")
+    let pong = client.outgoing()
+    assert pong.view_of()[0] == 0x8a && pong.len() == 8
+    client.receive(b"\x88\x00", mut got)?
+    assert client.is_closed()
+    // A masked frame from a server, a stray continuation, and a text message.
+    for bad in [b"\x82\x80\x00\x00\x00\x00".to_vec(), b"\x80\x01a".to_vec(), b"\x81\x01a".to_vec()] {
+        let fresh = Socket.client(7)
+        assert (try fresh.receive(bad, mut got)) == .Err(BadSocket {})
+    }
+    // The example of RFC 6455, section 1.3.
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "relays are kept in order, once each" {
+    let map = RelayMap.of_urls(["https://b.example", "https://a.example", "https://b.example/"])?
+    assert map.len() == 2 && map.relays()[0].url.host() == "a.example"
+    let a = iroh.base.RelayUrl.parse("https://a.example")?
+    assert map.contains(a) && map.remove(a) && !map.remove(a) && map.len() == 1
+    let all = map.with_auth_token("secret")
+    assert all.relays()[0].auth_token == .Some("secret")
+    assert RelayMap.production().len() == 4 && RelayMap.staging().len() == 2
+}
+
+test "patience with pings follows the round trip" {
+    let ms: u64 = 1_000_000
+    let p = PingTracker.new()
+    assert p.deadline().is_none()
+    p.sent(0, [1; 8])
+    assert p.deadline() == .Some(5000 * ms)
+    p.received(9 * ms, [2; 8])
+    assert p.rtt().is_none()
+    p.received(1000 * ms, [1; 8])
+    assert p.rtt() == .Some(1000 * ms) && p.deadline().is_none()
+    p.sent(2000 * ms, [3; 8])
+    assert p.deadline() == .Some(5000 * ms)
+    p.received(2001 * ms, [3; 8])
+    p.sent(3000 * ms, [4; 8])
+    assert p.deadline() == .Some(3500 * ms)
+}

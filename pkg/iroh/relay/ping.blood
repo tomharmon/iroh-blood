@@ -1,0 +1,39 @@
+namespace iroh.relay
+
+/// The longest to wait for a pong, and the shortest however fast the connection was before.
+priv const PING_TIMEOUT_MS: u64 = 5000
+priv const MIN_PING_TIMEOUT_MS: u64 = 500
+
+/// Finds out whether the other side is still there.
+@derive(Copy)
+pub struct PingTracker {
+    /// What the ping under way carries, and when it was sent and is given up.
+    priv waiting: Option<([u8; 8], u64, u64)>
+    priv last_rtt: Option<u64>
+}
+
+pub fn PingTracker.new() -> PingTracker { PingTracker { waiting: .None, last_rtt: .None } }
+
+/// Notes that a ping carrying `data` goes out at `now`.
+pub fn PingTracker.sent(mut p: PingTracker, now: u64, data: [u8; 8]) { p.waiting = .Some((data, now, now + p.patience())) }
+
+/// Nanoseconds to wait for the next pong.
+priv fn PingTracker.patience(p: PingTracker) -> u64 {
+    let most = PING_TIMEOUT_MS * 1_000_000
+    if p.last_rtt is .Some(rtt) { std.num.clamp(rtt * 3, MIN_PING_TIMEOUT_MS * 1_000_000, most) } else { most }
+}
+
+pub fn PingTracker.received(mut p: PingTracker, now: u64, data: [u8; 8]) {
+    if p.waiting is .Some((sent, at, _)) {
+        if sent == data {
+            p.last_rtt = .Some(now - at)
+            p.waiting = .None
+        }
+    }
+}
+
+/// When to give the other side up, if a pong is due.
+pub fn PingTracker.deadline(p: PingTracker) -> Option<u64> { if p.waiting is .Some(w) { .Some(w.2) } else { .None } }
+
+/// The latest round trip in nanoseconds.
+pub fn PingTracker.rtt(p: PingTracker) -> Option<u64> { p.last_rtt }

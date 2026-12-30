@@ -1,0 +1,211 @@
+/// Relays: servers that every endpoint can reach, and that pass datagrams between endpoints which
+/// cannot reach each other yet.
+namespace iroh.relay
+
+// The frames of the relay protocol. Each travels as one binary websocket message.
+
+/// Largest frame content taken from the other side.
+pub const MAX_PACKET_BYTES: u64 = 65_536
+pub const MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// Versions of the relay protocol, oldest first.
+@derive(Copy, Eq, Ord, Show)
+pub enum Version {
+    V1
+    V2
+    /// Ties a client's proof of identity to the relay it is meant for.
+    V3
+}
+
+pub fn Version.name(v: Version) -> str {
+    match v { .V1 => "iroh-relay-v1", .V2 => "iroh-relay-v2", .V3 => "iroh-relay-v3" }
+}
+
+pub fn Version.from_name(name: str) -> Option<Version> {
+    for v in [Version.V3, .V2, .V1] { if v.name() == name { return .Some(v) } }
+    .None
+}
+
+/// The versions from `oldest` on as a client offers them, newest first.
+pub fn Version.offer(oldest: Version) -> str {
+    let names: Vec<str> = []
+    for v in [Version.V3, .V2, .V1] { if v >= oldest { names.push(v.name()) } }
+    std.text.join(names, ", ")
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadFrame {}
+
+/// One datagram, or several of equal size but for the last, back to back.
+@derive(Eq)
+pub struct Datagrams {
+    /// The congestion bits of the IP header, or 0.
+    pub ecn: u8 = 0
+    /// How long each is; 0 if there is only one.
+    pub segment: u16 = 0
+    pub bytes: Vec<u8>
+}
+
+/// Calls `take` with each datagram.
+pub fn Datagrams.each(d: Datagrams, take: [u8] -> ()) {
+    let view = d.bytes.view_of()
+    let step = if d.segment == 0 { std.num.max(view.len(), 1) } else { d.segment.to_u64() }
+    let at: u64 = 0
+    while at < view.len() {
+        take(view[at..std.num.min(at + step, view.len())])
+        at += step
+    }
+}
+
+/// How the relay sees the connection.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Earlier problems are over.
+    Healthy
+    /// Another endpoint has connected under the same id, and now receives in our place.
+    Replaced
+    /// We send more than the relay is willing to pass on.
+    RateLimited
+    Other(u8)
+}
+
+/// What a relay tells a client.
+@derive(Eq)
+pub enum FromRelay {
+    Datagrams { from: iroh.base.EndpointId, datagrams: Datagrams }
+    /// An endpoint that we sent to has left the relay.
+    Gone(iroh.base.EndpointId)
+    Status(Status)
+    /// The relay restarts: wait so long before connecting again, and keep trying for so long.
+    Restarting { wait_ms: u32, try_for_ms: u32 }
+    Ping([u8; 8])
+    Pong([u8; 8])
+    /// Version 1 only: something is wrong with the connection.
+    Problem(str)
+}
+
+/// What a client tells a relay.
+@derive(Eq)
+pub enum ToRelay {
+    Datagrams { to: iroh.base.EndpointId, datagrams: Datagrams }
+    Ping([u8; 8])
+    Pong([u8; 8])
+}
+
+const CHALLENGE: u8 = 0
+const CLIENT_PROOF: u8 = 1
+const ADMITTED: u8 = 2
+const DENIED: u8 = 3
+priv const TO_RELAY: u8 = 4
+priv const TO_RELAY_BATCH: u8 = 5
+priv const FROM_RELAY: u8 = 6
+priv const FROM_RELAY_BATCH: u8 = 7
+priv const GONE: u8 = 8
+priv const PING: u8 = 9
+priv const PONG: u8 = 10
+priv const PROBLEM: u8 = 11
+priv const RESTARTING: u8 = 12
+priv const STATUS: u8 = 13
+
+priv fn push_datagrams(mut out: std.bytes.Bytes, single: u8, batch: u8, peer: iroh.base.EndpointId, d: Datagrams) {
+    out.push_byte(if d.segment == 0 { single } else { batch })
+    out.push_bytes(peer.to_bytes())
+    out.push_byte(d.ecn)
+    if d.segment != 0 { out.push_u16_be(d.segment) }
+    out.push_bytes(d.bytes)
+}
+
+priv fn read_datagrams(body: [u8], is_batch: bool) -> (iroh.base.EndpointId, Datagrams) fails { BadFrame } {
+    let head: u64 = if is_batch { 35 } else { 33 }
+    if body.len() < head { fail BadFrame {} }
+    let peer = iroh.base.EndpointId.from_bytes(body[0..32]) catch { _ => fail BadFrame {} }
+    let segment: u16 = if is_batch { std.bytes.load_u16_be(body, 33) } else { 0 }
+    // The two low bits are all there is to the field.
+    let ecn = body[32] & 3
+    (peer, Datagrams { ecn, segment, bytes: body[head..body.len()].to_vec() })
+}
+
+priv fn eight(body: [u8]) -> [u8; 8] fails { BadFrame } {
+    if body.len() != 8 { fail BadFrame {} }
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8 { out[i] = body[i] }
+    out
+}
+
+pub fn ToRelay.encode(m: ToRelay, mut out: std.bytes.Bytes) {
+    match m {
+        .Datagrams { to, datagrams } => push_datagrams(mut out, TO_RELAY, TO_RELAY_BATCH, to, datagrams)
+        .Ping(data) => {
+            out.push_byte(PING)
+            out.push_bytes(data)
+        }
+        .Pong(data) => {
+            out.push_byte(PONG)
+            out.push_bytes(data)
+        }
+    }
+}
+
+pub fn ToRelay.decode(frame: [u8]) -> ToRelay fails { BadFrame } {
+    if frame.is_empty() || frame.len() - 1 > MAX_PACKET_BYTES { fail BadFrame {} }
+    let body = frame[1..frame.len()]
+    match frame[0] {
+        TO_RELAY | TO_RELAY_BATCH => {
+            let (to, datagrams) = read_datagrams(body, frame[0] == TO_RELAY_BATCH)?
+            .Datagrams { to, datagrams }
+        }
+        PING => .Ping(eight(body)?)
+        PONG => .Pong(eight(body)?)
+        _ => fail BadFrame {}
+    }
+}
+
+pub fn FromRelay.encode(m: FromRelay, mut out: std.bytes.Bytes) {
+    match m {
+        .Datagrams { from, datagrams } => push_datagrams(mut out, FROM_RELAY, FROM_RELAY_BATCH, from, datagrams)
+        .Gone(peer) => {
+            out.push_byte(GONE)
+            out.push_bytes(peer.to_bytes())
+        }
+        .Status(s) => {
+            out.push_byte(STATUS)
+            out.push_byte(match s { .Healthy => 0, .Replaced => 1, .RateLimited => 2, .Other(n) => n })
+        }
+        .Restarting { wait_ms, try_for_ms } => {
+            out.push_byte(RESTARTING)
+            out.push_u32_be(wait_ms)
+            out.push_u32_be(try_for_ms)
+        }
+        .Ping(data) => {
+            out.push_byte(PING)
+            out.push_bytes(data)
+        }
+        .Pong(data) => {
+            out.push_byte(PONG)
+            out.push_bytes(data)
+        }
+        .Problem(text) => {
+            out.push_byte(PROBLEM)
+            out.push_str(text)
+        }
+    }
+}
+
+/// Reads a frame of a connection that speaks `version`.
+pub fn FromRelay.decode(frame: [u8], version: Version) -> FromRelay fails { BadFrame } {
+    if frame.is_empty() || frame.len() - 1 > MAX_PACKET_BYTES { fail BadFrame {} }
+    let body = frame[1..frame.len()]
+    match frame[0] {
+        FROM_RELAY | FROM_RELAY_BATCH => {
+            let (from, datagrams) = read_datagrams(body, frame[0] == FROM_RELAY_BATCH)?
+            .Datagrams { from, datagrams }
+        }
+        GONE => .Gone(iroh.base.EndpointId.from_bytes(body) catch { _ => fail BadFrame {} })
+        PING => .Ping(eight(body)?)
+        PONG => .Pong(eight(body)?)
+        PROBLEM if version == .V1 => .Problem(std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail BadFrame {} })
+        RESTARTING if body.len() == 8 => .Restarting { wait_ms: std.bytes.load_u32_be(body, 0), try_for_ms: std.bytes.load_u32_be(body, 4) }
+        STATUS if version >= .V2 && !body.is_empty() => .Status(match body[0] { 0 => .Healthy, 1 => .Replaced, 2 => .RateLimited, n => .Other(n) })
+        _ => fail BadFrame {}
+    }
+}

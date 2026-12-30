@@ -1,0 +1,94 @@
+namespace iroh.relay
+
+// Which relays there are.
+
+/// Where relays usually answer.
+pub const HTTP_PORT: u16 = 80
+pub const HTTPS_PORT: u16 = 443
+/// Where they tell QUIC clients their public address.
+pub const QUIC_PORT: u16 = 7842
+
+/// A relay and how to use it.
+@derive(Eq, Ord)
+pub struct RelayConfig {
+    pub url: iroh.base.RelayUrl
+    /// The port for learning one's public address over QUIC, if the relay offers that.
+    pub quic_port: Option<u16>
+    /// A token to show the relay, if it wants one.
+    pub auth_token: Option<str>
+}
+
+/// The relay at `url`, with everything as usual.
+pub fn RelayConfig.new(url: iroh.base.RelayUrl) -> RelayConfig {
+    RelayConfig { url: url.clone(), quic_port: .Some(QUIC_PORT), auth_token: .None }
+}
+
+/// Relays by address, in a fixed order.
+@derive(Eq)
+pub struct RelayMap { priv relays: Vec<RelayConfig> }
+
+pub fn RelayMap.empty() -> RelayMap { RelayMap { relays: [] } }
+
+pub fn RelayMap.of(relays: Vec<RelayConfig>) -> RelayMap {
+    let map = RelayMap.empty()
+    for r in relays { map.insert(r) }
+    map
+}
+
+pub fn RelayMap.of_urls(urls: Vec<str>) -> RelayMap fails { iroh.base.BadRelayUrl } {
+    let map = RelayMap.empty()
+    for u in urls { map.insert(RelayConfig.new(iroh.base.RelayUrl.parse(u)?)) }
+    map
+}
+
+/// The public relays that number 0 runs for everyone.
+pub fn RelayMap.production() -> RelayMap {
+    n0(["use1-1.relay.n0.iroh.link.", "usw1-1.relay.n0.iroh.link.", "euc1-1.relay.n0.iroh.link.", "aps1-1.relay.n0.iroh.link."])
+}
+
+/// Those that number 0 tries new versions on.
+pub fn RelayMap.staging() -> RelayMap { n0(["use1-1.staging-relay.n0.iroh.link.", "euc1-1.staging-relay.n0.iroh.link."]) }
+
+priv fn n0(hosts: Vec<str>) -> RelayMap {
+    let map = RelayMap.empty()
+    for h in hosts { if (try iroh.base.RelayUrl.parse("https://$h/")) is .Ok(url) { map.insert(RelayConfig.new(url)) } }
+    map
+}
+
+/// Adds a relay, in place of what was known about the same address.
+pub fn RelayMap.insert(mut m: RelayMap, relay: RelayConfig) {
+    for i in 0..m.relays.len() {
+        if m.relays[i].url == relay.url {
+            m.relays[i] = relay.clone()
+            return
+        }
+    }
+    m.relays.push(relay.clone())
+    m.relays.sort()
+}
+
+/// Answers whether the relay was there.
+pub fn RelayMap.remove(mut m: RelayMap, url: iroh.base.RelayUrl) -> bool {
+    let before = m.relays.len()
+    m.relays = m.relays.filter { r => r.url != url }
+    m.relays.len() < before
+}
+
+pub fn RelayMap.get(m: RelayMap, url: iroh.base.RelayUrl) -> Option<RelayConfig> {
+    for r in m.relays { if r.url == url { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn RelayMap.contains(m: RelayMap, url: iroh.base.RelayUrl) -> bool { m.relays.any { r => r.url == url } }
+
+pub fn RelayMap.relays(m: RelayMap) -> [RelayConfig] from { m } { m.relays.view_of() }
+
+pub fn RelayMap.len(m: RelayMap) -> u64 { m.relays.len() }
+
+pub fn RelayMap.is_empty(m: RelayMap) -> bool { m.relays.is_empty() }
+
+/// Gives every relay the same token.
+pub fn RelayMap.with_auth_token(move m: RelayMap, token: str) -> RelayMap {
+    for i in 0..m.relays.len() { m.relays[i].auth_token = .Some(token.clone()) }
+    m
+}

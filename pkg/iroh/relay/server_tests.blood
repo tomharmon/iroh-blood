@@ -1,0 +1,144 @@
+namespace iroh.relay
+
+priv fn key(seed: u8) -> iroh.base.SecretKey { iroh.base.SecretKey.from_bytes([seed; 32]) }
+
+priv fn id_from(seed: u8) -> iroh.base.EndpointId {
+    let k = key(seed)
+    let id = k.public()
+    k.wipe()
+    id
+}
+
+/// Connects to the relay at `url` as the endpoint with the key `seed`.
+priv fn call(url: iroh.base.RelayUrl, seed: u8, token: Option<str>, min_version: Version) -> Session
+    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RelayError }
+{
+    let k = key(seed)
+    let relay = RelayConfig.new(url)
+    relay.auth_token = token.clone()
+    let made = try connect(LinkOptions { relay, min_version }, k, iroh.dns.DialOptions {}, iroh.net.after_ms(5000))
+    k.wipe()
+    match move made {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+/// Moves messages both ways until `n` have come.
+priv fn hear(mut s: Session, seed: u8, n: u64) -> Vec<FromRelay> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { RelayError } {
+    let k = key(seed)
+    let until = iroh.net.after_ms(5000)
+    let heard: Vec<FromRelay> = []
+    let done = try {
+        loop {
+            let more = s.step(k, mut heard)?
+            if heard.len() >= n { break }
+            if !more { s.wait(until) catch { e => fail RelayError.Stream(e) } }
+        }
+    }
+    k.wipe()
+    if done is .Err(e) { fail e }
+    heard
+}
+
+/// Runs `body` with the address of a relay.
+priv fn with_relay<R>(min_version: Version, is_named: bool, body: |iroh.base.RelayUrl| -> R) -> R
+    needs { Switchboard, Gate, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { std.sys.IoError, iroh.base.BadRelayUrl }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let url = iroh.base.RelayUrl.parse("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+    let options = ServerOptions { min_version, urls: if is_named { [url.clone()] } else { [] } }
+    scope {
+        let server = fork { (try serve(listener, options)).is_ok() }
+        let out = body(url)
+        server.cancel()
+        out
+    }
+}
+
+priv fn exchange_and_leave(url: iroh.base.RelayUrl)
+    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RelayError }
+{
+    let b = call(url, 2, .None, .V1)?
+    defer Session.close(move b)
+    {
+        let a = call(url, 1, .None, .V1)?
+        defer Session.close(move a)
+        let large = Datagrams { ecn: 1, segment: 1200, bytes: Vec.filled(12_000, 7) }
+        a.send(.Datagrams { to: id_from(2), datagrams: large.clone() })
+        a.send(.Datagrams { to: id_from(9), datagrams: Datagrams { bytes: [1] } })
+        a.send(.Ping([5; 8]))
+        let pong = hear(mut a, 1, 1)?
+        let got = hear(mut b, 2, 1)?
+        assert pong == [.Pong([5; 8])]
+        assert got == [.Datagrams { from: id_from(1), datagrams: large.clone() }]
+    }
+    let gone = hear(mut b, 2, 1)?
+    assert gone == [.Gone(id_from(1))]
+    // The same endpoint once more: the newer connection takes over until it goes.
+    {
+        let newer = call(url, 2, .None, .V1)?
+        defer Session.close(move newer)
+        let replaced = hear(mut b, 2, 1)?
+        assert replaced == [.Status(.Replaced)]
+    }
+    let healed = hear(mut b, 2, 1)?
+    assert healed == [.Status(.Healthy)]
+}
+
+test "a relay passes datagrams on and says who leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Table(iroh.dns.DnsTable.new()), Switchboard.Live, Gate.Open } {
+        let went = with_relay(.V1, true) { url => try exchange_and_leave(url) }?
+        assert went == .Ok(())
+        let c = counts()
+        assert c.accepted == 3 && c.relayed == 1 && c.dropped == 1
+    }
+}
+
+/// The version that a client insisting on `min` gets.
+priv fn version_for(url: iroh.base.RelayUrl, min: Version, token: Option<str>) -> Result<Version, RelayError>
+    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+{
+    match move (try call(url, 1, token, min)) {
+        .Ok(s) => {
+            let v = s.version()
+            s.close()
+            .Ok(v)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+test "client and relay settle on the newest version both take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Table(iroh.dns.DnsTable.new()), Switchboard.Live, Gate.Open } {
+        assert with_relay(.V1, true) { url => version_for(url, .V1, .None) }? == .Ok(.V3)
+        assert with_relay(.V1, false) { url => version_for(url, .V1, .None) }? == .Ok(.V2)
+        assert with_relay(.V1, false) { url => version_for(url, .V3, .None) }? == .Err(.NoCommonVersion)
+    }
+}
+
+test "a relay turns away those without a token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Table(iroh.dns.DnsTable.new()), Switchboard.Live, Gate.Tokens(["open sesame"]) } {
+        let denied: Result<Version, RelayError> = .Err(.Denied("not authorized"))
+        assert with_relay(.V1, true) { url => version_for(url, .V1, .None) }? == denied
+        assert with_relay(.V1, true) { url => version_for(url, .V1, .Some("abracadabra")) }? == denied
+        assert with_relay(.V1, true) { url => version_for(url, .V1, .Some("open sesame")) }? == .Ok(.V3)
+        assert with_relay(.V1, true) { url => version_for(url, .V1, .Some("no\nlines")) }? == .Err(.BadToken)
+    }
+}
+
+test "a relay answers probes, and refuses what it does not know" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Table(iroh.dns.DnsTable.new()), Switchboard.Live, Gate.Open } {
+        let replies = with_relay(.V1, true) { url =>
+            ["/ping", "/generate_204", "/nowhere", "/relay"].to_vec().map { path => try {
+                let until = iroh.net.after_ms(5000)
+                let s = iroh.net.dial([std.sys.SocketAddr.localhost(url.port() ?? 0)], until)?
+                let request = std.bytes.of_str("GET $path HTTP/1.1\r\nHost: relay\r\nX-Iroh-Challenge: abc-1\r\n\r\n")
+                let reply = iroh.net.exchange(move s, request, 10_000, until)?
+                (reply.head.status(), reply.head.field("x-iroh-response"))
+            } }
+        }?
+        assert replies == [.Ok((200, .None)), .Ok((204, .Some("response abc-1"))), .Ok((404, .None)), .Ok((400, .None))]
+    }
+}

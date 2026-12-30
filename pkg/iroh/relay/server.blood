@@ -1,0 +1,377 @@
+namespace iroh.relay
+
+// A relay server.
+
+/// Decides who may use a relay. Without another layer, everyone may.
+pub shareable service Gate default Gate.Open {
+    /// Admits the endpoint `id`, which has proven to be that, or says why not. `token` is what it
+    /// brought for authorization.
+    fn admit(id: iroh.base.EndpointId, token: Option<str>) -> Result<(), str>;
+}
+
+pub layer Gate.Open(): Gate {
+    fn admit(_id: iroh.base.EndpointId, _token: Option<str>) -> Result<(), str> { .Ok(()) }
+}
+
+/// Admits those who bring one of `tokens`.
+pub layer Gate.Tokens(tokens: Vec<str>): Gate {
+    fn admit(_id: iroh.base.EndpointId, token: Option<str>) -> Result<(), str> {
+        if token is .Some(t) { if tokens.contains(t) { return .Ok(()) } }
+        .Err("not authorized")
+    }
+}
+
+pub struct ServerOptions {
+    /// The addresses that clients know this relay by. Clients sign them, so that nobody can pass
+    /// their proof on to another relay; without any, that protection is off.
+    pub urls: Vec<iroh.base.RelayUrl> = []
+    /// Clients older than this are refused.
+    pub min_version: Version = .V1
+    /// Encrypts connections, unless something in front of the relay does.
+    pub certificate: Option<Certificate> = .None
+}
+
+/// A TLS server's certificate chain and private key, both in PEM form.
+pub struct Certificate {
+    pub chain_pem: Vec<u8>
+    pub key_pem: Vec<u8>
+}
+
+/// How long a client may take to get in, and the wait between pings, to which up to 5 s are added
+/// so that not all go out together.
+priv const ENTRY_MS: u64 = 30_000
+priv const PING_MS: u64 = 15_000
+
+/// Serves the connections that arrive on `listener` until the surrounding scope is cancelled.
+pub fn serve(listener: std.os.Fd, options: ServerOptions)
+    needs { Switchboard, Gate, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+    // Sockets reach the tasks that serve them this way.
+    let accepted = std.sync.Channel.unbounded<std.os.Fd>()
+    defer accepted.close_drain { move fd => std.sys.Net.close_quiet(move fd) }
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer running.drain_with { move t => t.join_ok() }
+        loop {
+            loop {
+                let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                match move accepted.try_send(move fd) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        continue
+                    }
+                }
+                running.push_linear(fork { if accepted.try_recv() is .Ok(fd) { serve_one(move fd, options) } })
+            }
+            let i: u64 = 0
+            while i < running.len_linear() {
+                if running.view_linear()[i].is_finished() {
+                    let t = running.swap_remove(i) catch { NotFound => break }
+                    t.join_ok()
+                } else { i += 1 }
+            }
+            let _ = std.sync.wait_any(mut slot, [src], .None) catch {
+                std.tasks.Cancelled {} => break
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}
+
+/// A connection before and during its time as a websocket.
+priv struct Guest {
+    stream: iroh.net.Stream
+    arrived: std.bytes.Bytes
+    socket: Socket
+    messages: Vec<Vec<u8>>
+}
+
+priv fn serve_one(move fd: std.os.Fd, options: ServerOptions)
+    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
+{
+    let until = iroh.net.after_ms(ENTRY_MS)
+    let opened = try open(move fd, options, until)
+    let .Ok(stream) = move opened else { return }
+    let guest = Guest { stream, arrived: std.bytes.Bytes.new(), socket: Socket.server(), messages: [] }
+    // The other side learns of any failure from the end of its connection.
+    let _ = try guest.attend(options, until)
+    let Guest { stream, .. } = move guest
+    stream.close()
+}
+
+priv fn open(move fd: std.os.Fd, options: ServerOptions, until: u64) -> iroh.net.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+{
+    let .Some(certificate) = options.certificate else {
+        return iroh.net.Stream.plain(move fd) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+    }
+    let opened: Option<tls.Server> = try {
+        let identity = tls.ServerIdentity.from_pem(certificate.chain_pem, certificate.key_pem, [])?
+        tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+    }
+    let .Some(server) = move opened else {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls("unusable server certificate")
+    }
+    let made = try iroh.net.accept_tls(server, move fd, until)
+    tls.Tls.close_server(move server)
+    match move made {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+/// Moves bytes both ways, and answers whether there may be more to take at once.
+priv fn Guest.step(mut g: Guest) -> bool needs { std.sys.Net, tls.Tls } fails { iroh.net.StreamError } {
+    let stream = move g.stream
+    let (read, flow) = stream.receive(mut g.arrived)
+    let (written, sent) = read.send(g.socket.outgoing())
+    g.stream = move written
+    if flow is .Failed(e) { fail e.clone() }
+    if sent is .Failed(e) { fail e.clone() }
+    if flow == .Ended { fail .Ended }
+    flow == .Moved
+}
+
+/// Sends all that waits to go out.
+priv fn Guest.flush(mut g: Guest, until: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError } {
+    let _ = g.step()?
+    while g.stream.wants_write() {
+        g.stream.wait(until)?
+        let _ = g.step()?
+    }
+}
+
+priv fn Guest.attend(mut g: Guest, options: ServerOptions, until: u64)
+    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+{
+    let found: Option<iroh.net.HttpHead> = .None
+    while found.is_none() {
+        let more = g.step()?
+        found = iroh.net.HttpHead.read(g.arrived) catch { iroh.net.BadHttp {} => fail .BadReply }
+        if found.is_none() && !more { g.stream.wait(until)? }
+    }
+    let .Some(head) = found else { return }
+    let words = head.line.split(" ")
+    let path = if words.len() == 3 && words[0] == "GET" { words[1].split("?")[0].clone() } else { "" }
+    let reply = match path {
+        "/relay" => {
+            g.relay(head, options, until)?
+            return
+        }
+        "/ping" => http_reply("200 OK", ["Access-Control-Allow-Origin: *"])
+        "/generate_204" => http_reply("204 No Content", portal_answer(head))
+        "/healthz" | "/" => http_reply("200 OK", [])
+        _ => http_reply("404 Not Found", [])
+    }
+    g.socket.push_text(reply)
+    g.flush(until)?
+}
+
+priv fn http_reply(status: str, fields: Vec<str>) -> str {
+    let out = "HTTP/1.1 $status\r\n"
+    for f in fields { out.push("$f\r\n") }
+    if !status.starts_with("204") { out.push("Content-Length: 0\r\n") }
+    out.push("Connection: close\r\n\r\n")
+    out
+}
+
+/// Proves to a client behind a captive portal that it talks to us and not to the portal.
+priv fn portal_answer(head: iroh.net.HttpHead) -> Vec<str> {
+    let challenge = head.field("x-iroh-challenge") ?? ""
+    if challenge.is_empty() || challenge.len() >= 64 { return [] }
+    for i in 0..challenge.len() {
+        let c = challenge.byte(i)
+        let is_letter = (c | 0x20) >= 0x61 && (c | 0x20) <= 0x7a
+        let is_plain = (c >= 0x30 && c <= 0x39) || is_letter || c == 0x2d || c == 0x2e || c == 0x5f
+        if !is_plain { return [] }
+    }
+    ["X-Iroh-Response: response $challenge"]
+}
+
+/// Lets a client in, and passes messages until one side has had enough.
+priv fn Guest.relay(mut g: Guest, head: iroh.net.HttpHead, options: ServerOptions, until: u64)
+    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+{
+    let chosen = choose_version(head, options)
+    let key = head.field("sec-websocket-key") ?? ""
+    let is_websocket = !key.is_empty() && head.lists("upgrade", "websocket") && head.field("sec-websocket-version") == .Some("13")
+    let .Some(version) = chosen else {
+        let fields: Vec<str> = ["Sec-WebSocket-Version: 13", "Sec-WebSocket-Protocol: ${options.min_version.offer()}"]
+        g.socket.push_text(http_reply(if is_websocket { "426 Upgrade Required" } else { "400 Bad Request" }, fields))
+        g.flush(until)?
+        return
+    }
+    if !is_websocket {
+        g.socket.push_text(http_reply("400 Bad Request", []))
+        g.flush(until)?
+        return
+    }
+    let rest = g.arrived.view_of()[head.len..g.arrived.len()].to_vec()
+    g.arrived.clear()
+    g.arrived.push_bytes(rest)
+    g.socket.push_text("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+    g.socket.push_text("Sec-WebSocket-Accept: ${accept_key(key)}\r\nSec-WebSocket-Protocol: ${version.name()}\r\n\r\n")
+
+    let challenge = random_bytes(16)?
+    let question = std.bytes.Bytes.new()
+    question.push_byte(CHALLENGE)
+    question.push_bytes(challenge)
+    g.socket.send(question)
+    let proof = g.next_message(until)?
+    let verdict = examine(proof, challenge, if version >= .V3 { .Some(options.urls.clone()) } else { .None })
+    let token: Option<str> = .None
+    if head.field("authorization") is .Some(a) { if a.starts_with("Bearer ") { token = .Some(a[7..a.len()].clone()) } }
+    if verdict is .Ok(id) {
+        if Gate.admit(id, token) is .Err(why) { verdict = .Err(why.clone()) }
+    }
+    match verdict {
+        .Ok(id) => {
+            g.socket.send([ADMITTED])
+            g.converse(id, version)?
+        }
+        .Err(why) => {
+            let denial = std.bytes.Bytes.new()
+            denial.push_byte(DENIED)
+            push_text(mut denial, why)
+            g.socket.send(denial)
+            g.flush(until)?
+        }
+    }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { iroh.net.StreamError } {
+    std.sys.Random.bytes(n) catch { std.os.Errno { .. } => fail .Tls("no randomness") }
+}
+
+/// Appends a text with its length before it, seven bits to a byte.
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    let len = text.len()
+    while len >= 0x80 {
+        out.push_byte((len & 0x7f).to_u8() | 0x80)
+        len >>= 7
+    }
+    out.push_byte(len.to_u8())
+    out.push_str(text)
+}
+
+/// The newest version that both sides speak. Version 3 needs an address to sign.
+priv fn choose_version(head: iroh.net.HttpHead, options: ServerOptions) -> Option<Version> {
+    for v in [Version.V3, .V2, .V1] {
+        if v < options.min_version || (v == .V3 && options.urls.is_empty()) { continue }
+        if head.lists("sec-websocket-protocol", v.name()) { return .Some(v) }
+    }
+    .None
+}
+
+/// Checks a client's proof of who it is against each address it may have dialed.
+priv fn examine(proof: [u8], challenge: [u8], urls: Option<Vec<iroh.base.RelayUrl>>) -> Result<iroh.base.EndpointId, str> {
+    if proof.len() != 98 || proof[0] != CLIENT_PROOF || proof[33] != 64 { return .Err("malformed proof") }
+    let .Ok(id) = try iroh.base.EndpointId.from_bytes(proof[1..33]) else { return .Err("malformed key") }
+    let .Ok(signature) = try iroh.base.Signature.from_bytes(proof[34..98]) else { return .Err("malformed signature") }
+    let bounds: Vec<Option<str>> = [.None]
+    if urls is .Some(list) { bounds = list.map { u => u.signing_form() }.filter { b => b.is_some() } }
+    for b in bounds { if id.verify(what_to_sign(challenge, b), signature) { return .Ok(id) } }
+    .Err("signature invalid")
+}
+
+/// Takes what has arrived apart into messages.
+priv fn Guest.sort_arrived(mut g: Guest) fails { iroh.net.StreamError } {
+    g.socket.receive(g.arrived, mut g.messages) catch { BadSocket {} => fail .BadReply }
+    g.arrived.clear()
+}
+
+priv fn Guest.next_message(mut g: Guest, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError } {
+    loop {
+        g.sort_arrived()?
+        if g.messages.try_remove(0) is .Some(m) { return m }
+        if g.socket.is_closed() { fail .Ended }
+        if !g.step()? && g.arrived.is_empty() { g.stream.wait(until)? }
+    }
+}
+
+/// Serves a client that has been let in.
+priv fn Guest.converse(mut g: Guest, id: iroh.base.EndpointId, version: Version)
+    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+{
+    let slot = std.sync.IoSlot.new()
+    let inbox = slot.inbox()
+    let seat: Option<u64> = .None
+    Switchboard.with { mut h => if slot.inbox_signal(inbox) is .Some(bell) { seat = .Some(h.enter(id, version, bell)) } }
+    let .Some(number) = seat else {
+        slot.close() ?? ()
+        return
+    }
+    let done = try g.pass_messages(mut slot, inbox, id, number)
+    Switchboard.with { mut h => h.leave(number) }
+    slot.close() ?? ()
+    if done is .Err(e) { fail e }
+}
+
+priv fn Guest.pass_messages(mut g: Guest, mut slot: std.sync.IoSlot, inbox: std.sync.WaitSource, id: iroh.base.EndpointId, seat: u64)
+    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+{
+    let pings = PingTracker.new()
+    let quiet_ms = PING_MS + 1000 + (random_bytes(1)?[0] % 5).to_u64() * 1000
+    let next_ping = iroh.net.after_ms(quiet_ms)
+    let frame = std.bytes.Bytes.new()
+    loop {
+        if !g.stream.is_congested() {
+            let queued: Option<Vec<FromRelay>> = .None
+            Switchboard.with { mut h => queued = h.take(seat) }
+            let .Some(all) = queued else {
+                g.socket.close()
+                let _ = g.step()?
+                return
+            }
+            for m in all { g.say(mut frame, m) }
+        }
+        let more = g.step()?
+        if !g.arrived.is_empty() { next_ping = iroh.net.after_ms(quiet_ms) }
+        g.sort_arrived()?
+        for raw in std.mem.take(mut g.messages) {
+            let message = ToRelay.decode(raw) catch { BadFrame {} => fail .BadReply }
+            match message {
+                .Datagrams { to, datagrams } => Switchboard.with { mut h => h.relay(id, to, datagrams) }
+                .Ping(data) => g.say(mut frame, .Pong(data))
+                .Pong(data) => pings.received(iroh.net.now_ns(), data)
+            }
+        }
+        if g.socket.is_closed() {
+            let _ = g.step()?
+            return
+        }
+        let now = iroh.net.now_ns()
+        if pings.deadline() is .Some(at) { if now >= at { fail .TimedOut } }
+        if now >= next_ping {
+            let raw = random_bytes(8)?
+            let data: [u8; 8] = [0; 8]
+            for i in 0..8 { data[i] = raw[i] }
+            pings.sent(now, data)
+            g.say(mut frame, .Ping(data))
+            next_ping = iroh.net.after_ms(quiet_ms)
+        }
+        if more || g.socket.has_outgoing() { continue }
+        let wake = std.num.min(next_ping, pings.deadline() ?? next_ping)
+        try {
+            let src = g.stream.watch(mut slot)?
+            let _ = std.sync.wait_any(mut slot, [src, inbox], .Some(wake))?
+            let _ = slot.remove(src)?
+        } catch {
+            std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+            std.tasks.Cancelled {} => fail .Cancelled
+        }
+    }
+}
+
+/// Queues a message for the client.
+priv fn Guest.say(mut g: Guest, mut frame: std.bytes.Bytes, message: FromRelay) {
+    frame.clear()
+    message.encode(mut frame)
+    g.socket.send(frame)
+}

@@ -1,0 +1,281 @@
+namespace iroh.relay
+
+// The client's end of a relay connection.
+
+@derive(Eq)
+pub enum RelayError {
+    Dial(iroh.dns.DialError)
+    Stream(iroh.net.StreamError)
+    /// The relay speaks none of the protocol versions we would settle for.
+    NoCommonVersion
+    /// The server answered the upgrade request with this status, so it may not be a relay at all.
+    NotUpgraded(u16)
+    /// The relay will not have us, and says why.
+    Denied(str)
+    /// The authorization token cannot be written in an HTTP header.
+    BadToken
+    /// The relay address has a scheme that relays do not use.
+    BadUrl
+    /// The relay sent something that the protocol does not allow.
+    Violation
+}
+
+impl Show for RelayError {
+    fn show(e: RelayError, mut out: str) {
+        match e {
+            .Dial(why) => out.push("cannot reach the relay: $why")
+            .Stream(why) => out.push("relay connection lost: $why")
+            .NoCommonVersion => out.push("the relay supports none of the protocol versions offered")
+            .NotUpgraded(status) => out.push("not a relay, it answered with status $status")
+            .Denied(reason) => out.push("the relay denied access: $reason")
+            .BadToken => out.push("the authorization token is not a valid header value")
+            .BadUrl => out.push("not the address of a relay")
+            .Violation => out.push("the relay broke the protocol")
+        }
+    }
+}
+
+/// What a client brings to a relay.
+pub struct LinkOptions {
+    pub relay: RelayConfig
+    /// Relays older than this are refused.
+    pub min_version: Version = .V1
+}
+
+priv enum Phase {
+    /// The request to speak websocket is out; the text is what must come back to it.
+    Upgrading(str)
+    /// The relay is to challenge us, or to let us in as we are.
+    Greeting
+    /// It has our proof.
+    Proving
+    Open
+}
+
+/// A client's side of the protocol, apart from the bytes of its connection: feed it what arrives
+/// with `receive`, and send what `outgoing` answers.
+pub struct Link {
+    priv relay: iroh.base.RelayUrl
+    priv min_version: Version
+    priv version: Version
+    priv phase: Phase
+    /// What has arrived of the server's answer to the upgrade request.
+    priv head: std.bytes.Bytes
+    priv socket: Socket
+    priv scratch: std.bytes.Bytes
+}
+
+/// Starts a connection. `seed` must be random.
+pub fn Link.new(options: LinkOptions, seed: [u8; 32]) -> Link fails { RelayError } {
+    let url = options.relay.url
+    let key = std.enc.base64_str(seed[0..16], .Standard)
+    let socket = Socket.client(std.bytes.load_u64_le(seed, 16))
+    let request = "GET ${url.path_of("relay")} HTTP/1.1\r\nHost: ${url.authority()}\r\n"
+    request.push("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n")
+    request.push("Sec-WebSocket-Protocol: ${options.min_version.offer()}\r\n")
+    if options.relay.auth_token is .Some(token) {
+        for i in 0..token.len() { if token.byte(i) < 0x20 || token.byte(i) == 0x7f { fail .BadToken } }
+        request.push("Authorization: Bearer $token\r\n")
+    }
+    request.push("\r\n")
+    socket.push_text(request)
+    Link {
+        relay: url.clone(), min_version: options.min_version, version: .V1, phase: .Upgrading(accept_key(key))
+        head: std.bytes.Bytes.new(), socket, scratch: std.bytes.Bytes.new()
+    }
+}
+
+/// Whether the relay has let us in.
+pub fn Link.is_open(l: Link) -> bool { l.phase is .Open }
+
+/// Whether the relay has ended the connection.
+pub fn Link.is_closed(l: Link) -> bool { l.socket.is_closed() }
+
+pub fn Link.version(l: Link) -> Version { l.version }
+
+/// Takes what is to be sent on the connection.
+pub fn Link.outgoing(mut l: Link) -> std.bytes.Bytes { l.socket.outgoing() }
+
+/// Queues a message. Only for open links.
+pub fn Link.send(mut l: Link, message: ToRelay) {
+    l.scratch.clear()
+    message.encode(mut l.scratch)
+    l.socket.send(l.scratch)
+}
+
+/// Queues the end of the connection.
+pub fn Link.close(mut l: Link) { l.socket.close() }
+
+/// Takes bytes that have arrived and appends the messages in them to `into`. `key` proves who we
+/// are when the relay asks.
+pub fn Link.receive(mut l: Link, bytes: [u8], key: iroh.base.SecretKey, mut into: Vec<FromRelay>) fails { RelayError } {
+    let messages: Vec<Vec<u8>> = []
+    if l.phase is .Upgrading(accept) {
+        l.head.push_bytes(bytes)
+        let .Some(head) = iroh.net.HttpHead.read(l.head) catch { iroh.net.BadHttp {} => fail .Violation } else { return }
+        l.version = l.check_upgrade(head, accept)?
+        l.phase = .Greeting
+        let rest = l.head.view_of()[head.len..l.head.len()].to_vec()
+        l.head.clear()
+        l.socket.receive(rest, mut messages) catch { BadSocket {} => fail .Violation }
+    } else { l.socket.receive(bytes, mut messages) catch { BadSocket {} => fail .Violation } }
+    for m in messages {
+        if l.phase is .Open {
+            into.push(FromRelay.decode(m, l.version) catch { BadFrame {} => fail .Violation })
+        } else { l.shake(m, key)? }
+    }
+}
+
+/// Answers the protocol version that the relay chose.
+priv fn Link.check_upgrade(l: Link, head: iroh.net.HttpHead, accept: str) -> Version fails { RelayError } {
+    let status = head.status()
+    if status == 426 { fail .NoCommonVersion }
+    if status != 101 { fail .NotUpgraded(status) }
+    if head.field("sec-websocket-accept") != .Some(accept.clone()) || !head.lists("upgrade", "websocket") { fail .Violation }
+    let chosen = Version.from_name(head.field("sec-websocket-protocol") ?? "") ?? fail .Violation
+    // A relay that insists on less than we asked for gets no signature from us.
+    if chosen < l.min_version { fail .NoCommonVersion }
+    chosen
+}
+
+/// Takes one message of the handshake.
+priv fn Link.shake(mut l: Link, message: [u8], key: iroh.base.SecretKey) fails { RelayError } {
+    if message.is_empty() { fail .Violation }
+    let body = message[1..message.len()]
+    match message[0] {
+        CHALLENGE if l.phase is .Greeting && body.len() == 16 => {
+            let proof = std.bytes.Bytes.new()
+            proof.push_byte(CLIENT_PROOF)
+            proof.push_bytes(key.public().to_bytes())
+            // The signature goes with its length before it.
+            proof.push_byte(64)
+            let bound = if l.version >= .V3 { Option<str>.Some(l.relay.signing_form() ?? fail .BadUrl) } else { Option<str>.None }
+            proof.push_bytes(key.sign(what_to_sign(body, bound)).raw)
+            l.socket.send(proof)
+            l.phase = .Proving
+        }
+        ADMITTED => { l.phase = .Open }
+        DENIED => fail .Denied(read_reason(body))
+        _ => fail .Violation
+    }
+}
+
+/// What a client signs to prove who it is. Hashing the challenge for this one purpose keeps a
+/// malicious relay from choosing what we sign, and hashing in the address of the relay, `bound`,
+/// keeps it from passing the proof on to another.
+fn what_to_sign(challenge: [u8], bound: Option<str>) -> [u8; 32] {
+    match bound {
+        .None => std.hash.blake3_derive_key("iroh-relay handshake v1 challenge signature", challenge)
+        .Some(url) => {
+            let h = std.hash.Blake3.derive_key("iroh-relay handshake v3 challenge signature")
+            h.update(challenge)
+            h.update(std.bytes.of_str(url))
+            h.finish()
+        }
+    }
+}
+
+/// Reads a text that goes with its length before it, seven bits to a byte.
+priv fn read_reason(body: [u8]) -> str {
+    let len: u64 = 0
+    let at: u64 = 0
+    while at < body.len() && at < 5 {
+        len |= (body[at] & 0x7f).to_u64() << (at * 7)
+        at += 1
+        if body[at - 1] < 0x80 { break }
+    }
+    std.text.from_utf8_slice(body[at..std.num.min(at + len, body.len())]) ?? ""
+}
+
+/// A link and the connection that carries it.
+pub struct Session {
+    priv link: Link
+    priv stream: iroh.net.Stream
+    priv arrived: std.bytes.Bytes
+    /// Messages that came together with the end of the handshake.
+    priv early: Vec<FromRelay>
+}
+
+/// Connects to a relay as the endpoint with `key`.
+pub fn connect(options: LinkOptions, key: iroh.base.SecretKey, how: iroh.dns.DialOptions, deadline: u64) -> Session
+    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RelayError }
+{
+    let url = options.relay.url
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Stream(.Tls("no randomness")) }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    let link = Link.new(options, seed)?
+    let port = url.port() ?? fail .BadUrl
+    let stream = iroh.dns.dial(url.host().to_owned(), port, url.is_tls(), how, deadline) catch { e => fail .Dial(e) }
+    let session = Session { link, stream, arrived: std.bytes.Bytes.new(), early: [] }
+    let shaken = try session.shake(key, deadline)
+    if shaken is .Err(e) {
+        session.close()
+        fail e
+    }
+    session
+}
+
+/// Moves the handshake to its end.
+priv fn Session.shake(mut s: Session, key: iroh.base.SecretKey, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { RelayError }
+{
+    let early: Vec<FromRelay> = []
+    loop {
+        let more = s.step(key, mut early)?
+        if s.link.is_open() {
+            s.early = move early
+            return
+        }
+        if !more { s.wait(deadline) catch { e => fail .Stream(e) } }
+    }
+}
+
+pub fn Session.version(s: Session) -> Version { s.link.version }
+
+/// Queues a message; `step` sends it.
+pub fn Session.send(mut s: Session, message: ToRelay) { s.link.send(message) }
+
+/// Whether so much waits to go out that sending more would only make it older.
+pub fn Session.is_congested(s: Session) -> bool { s.stream.is_congested() }
+
+/// Has `slot` watch the connection; call `step` when it fires.
+pub fn Session.watch(s: Session, mut slot: std.sync.IoSlot) -> std.sync.WaitSource needs { std.sys.Poll } fails { std.sys.IoError } {
+    s.stream.watch(mut slot)?
+}
+
+/// Whether `watch` should be told to look for room to write.
+pub fn Session.wants_write(s: Session) -> bool { s.stream.wants_write() }
+
+/// Waits until `step` may have something to do, after it has answered false.
+pub fn Session.wait(s: Session, deadline: u64) needs { std.sys.Poll } fails { iroh.net.StreamError } {
+    s.stream.wait(deadline)?
+}
+
+/// Sends what is queued and appends what has arrived to `into`, without waiting for either. Answers
+/// whether there may be more to take at once. After a failure there is nothing left to do but to
+/// `close`.
+pub fn Session.step(mut s: Session, key: iroh.base.SecretKey, mut into: Vec<FromRelay>) -> bool
+    needs { std.sys.Net, tls.Tls } fails { RelayError }
+{
+    into.append_move(std.mem.take(mut s.early))
+    s.arrived.clear()
+    let stream = move s.stream
+    let (read, flow) = stream.receive(mut s.arrived)
+    let taken = try s.link.receive(s.arrived, key, mut into)
+    let (written, sent) = read.send(s.link.outgoing())
+    s.stream = move written
+    if taken is .Err(e) { fail e }
+    if flow is .Failed(e) { fail .Stream(e.clone()) }
+    if sent is .Failed(e) { fail .Stream(e.clone()) }
+    if flow == .Ended || s.link.is_closed() { fail .Stream(.Ended) }
+    flow == .Moved
+}
+
+/// Says goodbye, as far as the connection takes it, and closes it.
+pub fn Session.close(move s: Session) needs { std.sys.Net, tls.Tls } {
+    s.link.close()
+    let Session { link, stream, .. } = move s
+    let (sent, _) = stream.send(link.outgoing())
+    sent.close()
+}

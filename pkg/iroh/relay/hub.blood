@@ -1,0 +1,172 @@
+namespace iroh.relay
+
+// Who is connected to a relay server, and what waits to be sent to them.
+
+/// Messages waiting for one client before more are dropped.
+priv const MAX_WAITING: u64 = 512
+
+/// One connection to the relay.
+priv struct Seat {
+    owner: iroh.base.EndpointId
+    version: Version
+    waiting: Vec<FromRelay>
+    /// Set when the connection is to end.
+    is_dismissed: bool
+}
+
+/// The switchboard of a relay. All of it sits behind one lock, held only to move messages between
+/// queues.
+pub struct Hub {
+    priv next_seat: u64
+    priv seats: Map<u64, Seat>
+    /// The seats of an endpoint, the latest last. Only that one receives.
+    priv by_owner: Map<iroh.base.EndpointId, Vec<u64>>
+    /// Whom each endpoint has sent something, and who will want to know when it leaves.
+    priv reached: Map<iroh.base.EndpointId, Set<iroh.base.EndpointId>>
+    priv bells: iroh.net.Bells
+    priv counts: RelayCounts
+}
+
+/// What a relay server has done so far.
+@derive(Copy, Eq, Show)
+pub struct RelayCounts {
+    pub accepted: u64 = 0
+    pub left: u64 = 0
+    pub relayed: u64 = 0
+    /// Messages for endpoints that were not there or too slow.
+    pub dropped: u64 = 0
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+}
+
+fn Hub.new() -> Hub {
+    Hub { next_seat: 0, seats: Map.new(), by_owner: Map.new(), reached: Map.new(), bells: iroh.net.Bells.new(), counts: RelayCounts {} }
+}
+
+/// Seats a client, and answers the number of its seat.
+fn Hub.enter(mut h: Hub, owner: iroh.base.EndpointId, version: Version, move bell: std.sync.InboxSignal) -> u64 {
+    let id = h.next_seat
+    h.next_seat += 1
+    h.counts.accepted += 1
+    h.seats.insert(id, Seat { owner, version, waiting: [], is_dismissed: false })
+    h.bells.hang(id, move bell)
+    let all = h.by_owner.lookup(owner) ?? []
+    if latest(all) is .Some(older) { h.tell_status(older, .Replaced) }
+    all.push(id)
+    h.by_owner.insert(owner, all)
+    id
+}
+
+fn Hub.leave(mut h: Hub, seat: u64) {
+    h.bells.take_down(seat)
+    let .Some(gone) = h.seats.remove(seat) else { return }
+    h.counts.left += 1
+    let all = h.by_owner.lookup(gone.owner) ?? []
+    let was_active = latest(all) == .Some(seat)
+    let rest = all.filter { id => id != seat }
+    if latest(rest) is .Some(heir) {
+        h.by_owner.insert(gone.owner, rest)
+        if was_active { h.tell_status(heir, .Healthy) }
+        return
+    }
+    let _ = h.by_owner.remove(gone.owner)
+    let .Some(peers) = h.reached.remove(gone.owner) else { return }
+    for p in peers.items_view() {
+        if h.active(p) is .Some(id) { let _ = h.put(id, .Gone(gone.owner)) }
+    }
+}
+
+priv fn latest(seats: Vec<u64>) -> Option<u64> { if seats.is_empty() { .None } else { .Some(seats[seats.len() - 1]) } }
+
+priv fn Hub.active(h: Hub, owner: iroh.base.EndpointId) -> Option<u64> {
+    if h.by_owner.lookup(owner) is .Some(all) { latest(all) } else { .None }
+}
+
+priv fn Hub.tell_status(mut h: Hub, seat: u64, status: Status) {
+    let .Some(at) = h.seats.index_of_opt(seat) else { return }
+    let version: Version = .V1
+    h.seats.with_value_mut(at) { mut s => version = s.version }
+    let _ = h.put(seat, if version == .V1 { .Problem("$status") } else { .Status(status) })
+}
+
+/// Queues a message for a seat, or answers false if it has too many already.
+fn Hub.put(mut h: Hub, seat: u64, message: FromRelay) -> bool {
+    let .Some(at) = h.seats.index_of_opt(seat) else { return false }
+    let taken = false
+    h.seats.with_value_mut(at) { mut s =>
+        if s.waiting.len() < MAX_WAITING {
+            s.waiting.push(message.clone())
+            taken = true
+        }
+    }
+    if taken { let _ = h.bells.ring(seat) }
+    taken
+}
+
+/// Passes datagrams on.
+fn Hub.relay(mut h: Hub, from: iroh.base.EndpointId, to: iroh.base.EndpointId, datagrams: Datagrams) {
+    h.counts.bytes_in += datagrams.bytes.len()
+    let size = datagrams.bytes.len()
+    let .Some(seat) = h.active(to) else {
+        h.counts.dropped += 1
+        return
+    }
+    if !h.put(seat, .Datagrams { from, datagrams: datagrams.clone() }) {
+        h.counts.dropped += 1
+        return
+    }
+    h.counts.relayed += 1
+    h.counts.bytes_out += size
+    if h.reached.index_of_opt(from) is .None { h.reached.insert(from, Set.new()) }
+    if h.reached.index_of_opt(from) is .Some(at) { h.reached.with_value_mut(at) { mut s => let _ = s.insert(to) } }
+}
+
+/// Takes all that waits for a seat, or answers `.None` if its connection is to end.
+fn Hub.take(mut h: Hub, seat: u64) -> Option<Vec<FromRelay>> {
+    let .Some(at) = h.seats.index_of_opt(seat) else { return .None }
+    let out: Option<Vec<FromRelay>> = .None
+    h.seats.with_value_mut(at) { mut s => if !s.is_dismissed { out = .Some(std.mem.take(mut s.waiting)) } }
+    out
+}
+
+/// Ends every connection of an endpoint. Answers whether there was one.
+fn Hub.dismiss(mut h: Hub, owner: iroh.base.EndpointId) -> bool {
+    let all = h.by_owner.lookup(owner) ?? []
+    for id in all {
+        if h.seats.index_of_opt(id) is .Some(at) { h.seats.with_value_mut(at) { mut s => s.is_dismissed = true } }
+        let _ = h.bells.ring(id)
+    }
+    !all.is_empty()
+}
+
+priv fn drop_hub(move h: std.sync.Shared<std.sync.Mutex<Hub>>) {
+    h.release_mutex_with { move hub =>
+        let Hub { bells, .. } = move hub
+        bells.close()
+    }
+}
+
+/// The state of a running relay server, shared by its connections.
+pub shareable service Switchboard {
+    fn with(act: |mut Hub| -> ());
+}
+
+pub layer Switchboard.Live(): Switchboard {
+    let hub: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex(Hub.new())
+    defer drop_hub(move hub)
+    fn with(act: |mut Hub| -> ()) { hub.with_mutex { mut h => act(mut h) } }
+}
+
+/// What the relay has done so far.
+pub fn counts() -> RelayCounts needs { Switchboard } {
+    let out = RelayCounts {}
+    Switchboard.with { mut h => out = h.counts }
+    out
+}
+
+/// Ends the connections of an endpoint, and answers whether there were any.
+pub fn disconnect(id: iroh.base.EndpointId) -> bool needs { Switchboard } {
+    let found = false
+    Switchboard.with { mut h => found = h.dismiss(id) }
+    found
+}
