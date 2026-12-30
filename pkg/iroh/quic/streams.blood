@@ -259,7 +259,12 @@ pub struct Streams {
     priv want_max_data: bool
     priv want_max_streams: [bool; 2]
     priv events: Vec<StreamEvent>
+    /// Why the peer stopped streams that are gone since, for an application that asks late.
+    priv stop_codes: std.OrderedMap<u64, u64>
 }
+
+/// How many of those to keep.
+priv const STOP_CODES: u64 = 1_000
 
 pub fn Streams.new(side: Side, limits: StreamLimits) -> Streams {
     let peer = [limits.max_bidi, limits.max_uni]
@@ -288,6 +293,7 @@ pub fn Streams.new(side: Side, limits: StreamLimits) -> Streams {
         want_max_data: false
         want_max_streams: [false, false]
         events: []
+        stop_codes: std.OrderedMap.new()
     }
 }
 
@@ -359,7 +365,7 @@ pub fn Streams.accept(mut s: Streams, dir: Dir) -> Option<u64> {
 
 /// Queues as many bytes as there is room for, returning how many.
 pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteError } {
-    let .Some(i) = s.sending.index_of_opt(id) else { fail .Closed }
+    let .Some(i) = s.sending.index_of_opt(id) else { fail s.why_gone(id) }
     let total = std.num.min(s.max_out - s.sent_out, s.limits.send_window - std.num.min(s.unacked, s.limits.send_window))
     let stream = s.sending.values_view()[i]
     if stream.stopped is .Some(code) { fail .Stopped(code) }
@@ -387,7 +393,7 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
 
 /// Ends the stream after everything written so far.
 pub fn Streams.finish(mut s: Streams, id: u64) fails { WriteError } {
-    let .Some(i) = s.sending.index_of_opt(id) else { fail .Closed }
+    let .Some(i) = s.sending.index_of_opt(id) else { fail s.why_gone(id) }
     let stream = s.sending.values_view()[i]
     if stream.stopped is .Some(code) { fail .Stopped(code) }
     if stream.fin || stream.reset.is_some() { fail .Closed }
@@ -436,7 +442,11 @@ pub fn Streams.priority(s: Streams, id: u64) -> Option<i64> {
 
 /// Why the peer stopped reading, if it did.
 pub fn Streams.stopped(s: Streams, id: u64) -> Option<u64> {
-    if s.sending.get_view(id) is .Some(v) { v.stopped } else { .None }
+    if s.sending.get_view(id) is .Some(v) { v.stopped } else { s.stop_codes.get_cloned(id) }
+}
+
+priv fn Streams.why_gone(s: Streams, id: u64) -> WriteError {
+    if s.stop_codes.get_cloned(id) is .Some(code) { .Stopped(code) } else { .Closed }
 }
 
 /// Whether the sending half still exists: not yet fully acknowledged, nor reset.
@@ -552,6 +562,12 @@ priv fn Streams.drop_receiving(mut s: Streams, id: u64) {
 }
 
 priv fn Streams.drop_sending(mut s: Streams, id: u64) {
+    if s.sending.contains(id) {
+        if s.stopped(id) is .Some(code) {
+            s.stop_codes.insert(id, code)
+            if s.stop_codes.len() > STOP_CODES { if (try s.stop_codes.key_at(0)) is .Ok(oldest) { let _ = s.stop_codes.remove(oldest) } }
+        }
+    }
     let _ = s.sending.remove(id)
     s.retire(id)
 }
