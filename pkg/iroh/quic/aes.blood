@@ -1,13 +1,13 @@
 namespace iroh.quic
 
 // AES in the forward direction on single blocks, which is all QUIC header protection asks for and
-// the one AES form `std.crypto` does not expose. The S-box is computed, never looked up, so timing
-// does not depend on the key.
+// the one AES form `std.crypto` does not expose. All sixteen bytes go through the S-box at once, and
+// every part of it is read whatever they are, so timing does not depend on the key.
 
 /// An expanded AES-128 or AES-256 key.
 pub struct AesBlock {
-    /// Round keys back to back, 16 bytes each.
-    priv schedule: [u8; 240]
+    /// A round key each.
+    priv schedule: [simd<u8, 16>; 15]
     priv rounds: u64
 }
 
@@ -44,6 +44,42 @@ priv fn sub_byte(x: u8) -> u8 {
     inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63
 }
 
+/// The S-box, worked out when compiling.
+priv const S_BOX: [u8; 256] = s_box()
+
+priv fn s_box() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256 { out[i] = sub_byte(i.to_u8()) }
+    out
+}
+
+/// Row r of the column-major state shifts left by r columns.
+priv const SHIFT_ROWS: [u8; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
+/// Each column turned by one row, and by two.
+priv const NEXT_ROW: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12]
+priv const NEXT_BUT_ONE: [u8; 16] = [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]
+
+/// The S-box for sixteen bytes. An index beyond a table of sixteen yields 0, so of all the lookups for
+/// a byte only the one in its own row counts.
+@inline
+priv fn sub_bytes(x: simd<u8, 16>) -> simd<u8, 16> {
+    let out = std.simd.u8x16.splat(0)
+    for row in 0..16 {
+        let table = std.simd.u8x16.load_slice(S_BOX, row * 16)
+        out = out ^ std.simd.u8x16.swizzle(table, x ^ std.simd.u8x16.splat((row * 16).to_u8()))
+    }
+    out
+}
+
+/// Doubles sixteen bytes in GF(2^8).
+@inline
+priv fn double_bytes(x: simd<u8, 16>) -> simd<u8, 16> {
+    // Bytes from 0x80 on overflow, and only those keep something after losing 0x7f.
+    let over = std.simd.u8x16.min(std.simd.u8x16.sat_sub(x, std.simd.u8x16.splat(0x7f)), std.simd.u8x16.splat(1))
+    let carry = std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), over) & std.simd.u8x16.splat(0x1b)
+    std.simd.u8x16.wrapping_add(x, x) ^ carry
+}
+
 pub fn AesBlock.new(key: [u8]) -> AesBlock requires key.len == 16 || key.len == 32 {
     let words: u64 = key.len() / 4
     let rounds: u64 = words + 6
@@ -60,27 +96,22 @@ pub fn AesBlock.new(key: [u8]) -> AesBlock requires key.len == 16 || key.len == 
         }
         for b in 0..4 { w[i * 4 + b] = w[(i - words) * 4 + b] ^ t[b] }
     }
-    AesBlock { schedule: w, rounds }
+    let schedule: [simd<u8, 16>; 15] = [std.simd.u8x16.splat(0); 15]
+    for r in 0..=rounds { schedule[r] = std.simd.u8x16.load_slice(w, r * 16) }
+    AesBlock { schedule, rounds }
 }
 
 pub fn AesBlock.encrypt(k: AesBlock, block: [u8; 16]) -> [u8; 16] {
-    let s = block
-    for i in 0..16 { s[i] = s[i] ^ k.schedule[i] }
-    for round in 1..=k.rounds {
-        let t: [u8; 16] = [0; 16]
-        // Row r of the column-major state shifts left by r columns.
-        for i in 0..16 { t[i] = sub_byte(s[(i + 4 * (i % 4)) % 16]) }
-        for c in 0..4 {
-            let a: [u8; 4] = [t[c * 4], t[c * 4 + 1], t[c * 4 + 2], t[c * 4 + 3]]
-            for r in 0..4 {
-                let mixed: u8 = if round == k.rounds {
-                    a[r]
-                } else {
-                    gf_double(a[r] ^ a[(r + 1) % 4]) ^ a[(r + 1) % 4] ^ a[(r + 2) % 4] ^ a[(r + 3) % 4]
-                }
-                s[c * 4 + r] = mixed ^ k.schedule[round * 16 + c * 4 + r]
-            }
-        }
+    let rows = std.simd.u8x16.from_array(SHIFT_ROWS)
+    let next = std.simd.u8x16.from_array(NEXT_ROW)
+    let after = std.simd.u8x16.from_array(NEXT_BUT_ONE)
+    let s = std.simd.u8x16.from_array(block) ^ k.schedule[0]
+    for round in 1..k.rounds {
+        let a = std.simd.u8x16.swizzle(sub_bytes(s), rows)
+        // Twice this row, three times the next, and the other two as they are.
+        let b = std.simd.u8x16.swizzle(a, next)
+        let pair = a ^ b
+        s = double_bytes(pair) ^ b ^ std.simd.u8x16.swizzle(pair, after) ^ k.schedule[round]
     }
-    s
+    std.simd.u8x16.to_array(std.simd.u8x16.swizzle(sub_bytes(s), rows) ^ k.schedule[k.rounds])
 }
