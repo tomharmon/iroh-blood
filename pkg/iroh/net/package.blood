@@ -1,0 +1,10 @@
+Package {
+    name: "iroh.net"
+    version: "0.1.0"
+    caps: [.Fs, .Net]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    test_caps: [.Fs, .Net, .Clock, .Random, .Scheduler]
+}

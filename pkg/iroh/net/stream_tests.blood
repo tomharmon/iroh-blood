@@ -1,0 +1,72 @@
+namespace iroh.net
+
+/// Sends `total` bytes, and answers whether they came back followed by a clean end.
+priv fn talk(port: u16, total: u64) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError } {
+    let client = dial([std.sys.SocketAddr.localhost(port)], after_ms(5000))?
+    let sent = Vec.filled(total, 7u8)
+    sent[5] = 9
+    client = client.send_all(sent, after_ms(5000))?
+    let back = std.bytes.Bytes.new()
+    while back.len() < total { client = client.receive_some(mut back, after_ms(5000))? }
+    let same = back.view_of() == sent.view_of()
+    let end = try client.receive_some(mut back, after_ms(5000))
+    let ended = match move end {
+        .Ok(s) => {
+            s.close()
+            false
+        }
+        .Err(e) => e == .Ended
+    }
+    same && ended
+}
+
+test "a stream carries bytes both ways and notices the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let total: u64 = 1_000_000
+        let echoed = scope {
+            let echo = fork {
+                let served = try {
+                    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, path } => fail StreamError.Io(std.sys.IoError { kind, path }) }
+                    let s = Stream.plain(move fd) catch { std.sys.IoError { kind, path } => fail StreamError.Io(std.sys.IoError { kind, path }) }
+                    let seen = std.bytes.Bytes.new()
+                    while seen.len() < total { s = s.receive_some(mut seen, after_ms(5000))? }
+                    s = s.send_all(seen, after_ms(5000))?
+                    s.close()
+                }
+                served.is_ok()
+            }
+            let fine = try talk(port, total)
+            echo.join_ok() && fine == .Ok(true)
+        }
+        assert echoed
+    }
+}
+
+test "dialing gives up at the deadline and skips dead addresses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // Nothing answers in TEST-NET-1.
+        let dead = std.sys.SocketAddr.parse("192.0.2.1:9")?
+        let alive = dial([dead, std.sys.SocketAddr.localhost(port)], after_ms(5000))?
+        alive.close()
+        let gone = try dial([dead], after_ms(100))
+        match move gone {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(_) => assert true
+        }
+    }
+}
+
+test "server names follow the kind of host" {
+    assert server_name("Relay.Example.") == .Dns { name: "relay.example" }
+    assert server_name("192.0.2.1") == .Ip4 { addr: 0xc000_0201 }
+    assert server_name("[::1]") == .Ip6 { hi: 0, lo: 1 }
+}

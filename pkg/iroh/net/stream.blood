@@ -1,0 +1,446 @@
+/// Sockets for the parts of iroh that speak more than QUIC: byte streams over TCP or TLS that never
+/// outstay a deadline, and datagram sockets.
+namespace iroh.net
+
+/// Nanoseconds on the clock that waits and deadlines here use.
+pub fn now_ns() -> u64 { std.sync.wait_clock_ns() }
+
+/// The deadline `ms` milliseconds from now.
+pub fn after_ms(ms: u64) -> u64 { now_ns() + ms * 1_000_000 }
+
+@derive(Eq)
+pub enum StreamError {
+    /// The deadline passed.
+    TimedOut
+    /// The surrounding task was told to stop.
+    Cancelled
+    /// The peer closed the stream before the end.
+    Ended
+    /// The name has no address to dial.
+    NoAddress
+    Io(std.sys.IoError)
+    /// The TLS handshake or a TLS record was refused; says why.
+    Tls(str)
+}
+
+impl Show for StreamError {
+    fn show(e: StreamError, mut out: str) {
+        match e {
+            .TimedOut => out.push("timed out")
+            .Cancelled => out.push("cancelled")
+            .Ended => out.push("the peer closed the connection")
+            .NoAddress => out.push("no address to connect to")
+            .Io(io) => out.push("I/O error ${io.path}")
+            .Tls(why) => out.push("TLS: $why")
+        }
+    }
+}
+
+priv fn from_tls(e: tls.Error) -> StreamError {
+    match e {
+        .Io { fault } => .Io(fault.clone())
+        .Truncated { .. } => .Ended
+        _ => .Tls("$e")
+    }
+}
+
+/// What became of an attempt to move bytes without waiting.
+@derive(Eq)
+pub enum Flow { Moved, Blocked, Ended, Failed(StreamError) }
+
+priv enum Pipe {
+    Plain(tls.io.Wire)
+    Secure(tls.io.Stream)
+}
+
+/// A connected, non-blocking byte stream over TCP, encrypted or not. Writes are buffered, so a
+/// write always takes everything; `is_congested` says when to hold back.
+pub struct Stream {
+    priv pipe: Pipe
+    /// Bytes the TLS session has not taken yet.
+    priv pending: std.bytes.Bytes
+}
+
+/// More than this waiting to go out counts as congested.
+priv const HIGH_WATER: u64 = 262_144
+
+/// Wraps a connected socket as it is.
+pub fn Stream.plain(move fd: std.os.Fd) -> Stream needs { std.sys.Net } fails { std.sys.IoError } {
+    let made = try std.sys.Net.set_nonblocking(fd, true)
+    if made is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    Stream { pipe: .Plain(tls.io.Wire.new(move fd)), pending: std.bytes.Bytes.new() }
+}
+
+pub fn Stream.is_secure(s: Stream) -> bool { s.pipe is .Secure(_) }
+
+/// Has `slot` watch the stream: for readability, and while `wants_write` for room to write too.
+pub fn Stream.watch(s: Stream, mut slot: std.sync.IoSlot) -> std.sync.WaitSource needs { std.sys.Poll } fails { std.sys.IoError } {
+    let readable = std.sys.Interest.of(.Readable)
+    let interest = if s.wants_write() { readable.with(.Writable) } else { readable }
+    match s.pipe {
+        .Plain(w) => slot.io(w.borrow(), interest)?
+        .Secure(t) => slot.io(t.borrow_fd(), interest)?
+    }
+}
+
+pub fn Stream.wants_write(s: Stream) -> bool {
+    !s.pending.is_empty() || (match s.pipe {
+        .Plain(w) => w.wants_write()
+        .Secure(t) => t.wants_write()
+    })
+}
+
+pub fn Stream.is_congested(s: Stream) -> bool {
+    s.pending.len() + (match s.pipe {
+        .Plain(w) => w.pending_write()
+        .Secure(t) => t.pending_write()
+    }) > HIGH_WATER
+}
+
+/// Appends what has arrived to `into`.
+pub fn Stream.receive(move s: Stream, mut into: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    let Stream { pipe, pending } = move s
+    match move pipe {
+        .Plain(w) => {
+            let flow = w.receive()
+            w.take_read(mut into)
+            (Stream { pipe: .Plain(move w), pending: move pending }, from_flow(flow))
+        }
+        .Secure(t) => {
+            let (next, flow) = t.read(mut into)
+            (Stream { pipe: .Secure(move next), pending: move pending }, from_flow(flow))
+        }
+    }
+}
+
+priv fn from_flow(f: tls.io.Flow) -> Flow {
+    match f {
+        .Moved { .. } => .Moved
+        .Blocked => .Blocked
+        .Ended => .Ended
+        .Failed { error } => .Failed(from_tls(error))
+    }
+}
+
+/// Takes all of `bytes` and sends what the socket has room for.
+pub fn Stream.send(move s: Stream, bytes: [u8]) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    s.pending.push_bytes(bytes)
+    s.flush()
+}
+
+/// Sends what is waiting to go out, as far as the socket has room.
+pub fn Stream.flush(move s: Stream) -> (Stream, Flow) needs { std.sys.Net, tls.Tls } {
+    let Stream { pipe, pending } = move s
+    match move pipe {
+        .Plain(w) => {
+            w.queue_write(pending)
+            pending.clear()
+            let flushed = w.flush()
+            (Stream { pipe: .Plain(move w), pending: move pending }, from_flush(flushed))
+        }
+        .Secure(t) => {
+            if pending.is_empty() {
+                let flushed = t.flush()
+                return (Stream { pipe: .Secure(move t), pending: move pending }, from_flush(flushed))
+            }
+            let (next, flow) = t.write(pending)
+            if flow is .Moved { .. } { pending.clear() }
+            (Stream { pipe: .Secure(move next), pending: move pending }, from_flow(flow))
+        }
+    }
+}
+
+priv fn from_flush(f: tls.io.Flush) -> Flow {
+    match f {
+        .Done => .Moved
+        .Pending => .Blocked
+        .Failed { error } => .Failed(from_tls(error))
+    }
+}
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Net, tls.Tls } {
+    let Stream { pipe, .. } = move s
+    match move pipe {
+        .Plain(w) => w.close()
+        .Secure(t) => t.close()
+    }
+}
+
+/// Waits for the one source that `watch` adds to a fresh slot.
+priv fn wait_one(watch: |mut std.sync.IoSlot| -> Result<std.sync.WaitSource, std.sys.IoError>, deadline: u64)
+    needs { std.sys.Poll } fails { StreamError }
+{
+    let slot = std.sync.IoSlot.new()
+    let got = try {
+        let src = watch(mut slot)?
+        let won = std.sync.wait_any(mut slot, [src], .Some(deadline))?
+        let _ = slot.remove(src)?
+        won.is_some()
+    } catch {
+        std.sys.IoError { kind, path } => {
+            slot.close() ?? ()
+            fail .Io(std.sys.IoError { kind, path })
+        }
+        std.tasks.Cancelled {} => {
+            slot.close() ?? ()
+            fail .Cancelled
+        }
+    }
+    slot.close() ?? ()
+    if !got { fail .TimedOut }
+}
+
+/// Waits until the stream can move bytes again, or the deadline passes.
+pub fn Stream.wait(s: Stream, deadline: u64) needs { std.sys.Poll } fails { StreamError } {
+    wait_one({ mut slot => try s.watch(mut slot) }, deadline)?
+}
+
+/// Sends all of `bytes`, waiting for room. The stream is closed on failure.
+pub fn Stream.send_all(move s: Stream, bytes: [u8], deadline: u64) -> Stream needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError } {
+    let (cur, flow) = s.send(bytes)
+    loop {
+        match flow {
+            .Failed(e) => {
+                cur.close()
+                fail e
+            }
+            .Ended => {
+                cur.close()
+                fail .Ended
+            }
+            _ => {}
+        }
+        if !cur.wants_write() { return cur }
+        let waited = try cur.wait(deadline)
+        if waited is .Err(e) {
+            cur.close()
+            fail e
+        }
+        let (next, more) = cur.flush()
+        cur = move next
+        flow = move more
+    }
+}
+
+/// Appends at least one byte to `into`, waiting for it. The stream is closed on failure, and the
+/// end of the stream counts as one.
+pub fn Stream.receive_some(move s: Stream, mut into: std.bytes.Bytes, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError }
+{
+    let cur = move s
+    let before = into.len()
+    loop {
+        let (next, flow) = cur.receive(mut into)
+        cur = move next
+        if into.len() > before { return cur }
+        match flow {
+            .Failed(e) => {
+                cur.close()
+                fail e
+            }
+            .Ended => {
+                cur.close()
+                fail .Ended
+            }
+            _ => {}
+        }
+        let waited = try cur.wait(deadline)
+        if waited is .Err(e) {
+            cur.close()
+            fail e
+        }
+    }
+}
+
+/// How long an address may keep us waiting before the next one is tried alongside.
+priv const NEXT_ADDRESS_MS: u64 = 250
+
+/// Connection attempts under way.
+priv struct Race {
+    slot: std.sync.IoSlot
+    trying: Vec<std.os.Fd>
+    sources: Vec<std.sync.WaitSource>
+    /// Why the latest attempt failed.
+    last: StreamError
+}
+
+/// Starts on one more address, and answers the socket if it connected at once.
+priv fn Race.start(mut r: Race, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    match try std.sys.Net.connect_start(to) {
+        .Ok(.Connected { fd }) => .Some(fd)
+        .Ok(.InProgress { fd }) => {
+            match try r.slot.io(fd.borrow(), std.sys.Interest.of(.Writable)) {
+                .Ok(src) => {
+                    r.sources.push(src)
+                    r.trying.push_linear(move fd)
+                }
+                .Err(e) => {
+                    r.last = .Io(e)
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            .None
+        }
+        .Err(e) => {
+            r.last = .Io(e)
+            .None
+        }
+    }
+}
+
+/// Settles attempt `i`, whose socket is ready.
+priv fn Race.settle(mut r: Race, i: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let _ = try r.slot.remove(r.sources[i])
+    let _ = r.sources.swap_remove(i) catch { NotFound => return .None }
+    let fd = r.trying.swap_remove(i) catch { NotFound => return .None }
+    match try std.sys.Net.connect_finish(fd) {
+        .Ok(_) => .Some(move fd)
+        .Err(e) => {
+            r.last = .Io(e)
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+priv fn Race.run(mut r: Race, addrs: Vec<std.sys.SocketAddr>, deadline: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let next: u64 = 0
+    while next < addrs.len() || !r.sources.is_empty() {
+        if next < addrs.len() {
+            let started = r.start(addrs[next])
+            next += 1
+            if move started is .Some(fd) { return .Some(move fd) }
+            if r.sources.is_empty() { continue }
+        }
+        let until = if next < addrs.len() { std.num.min(deadline, after_ms(NEXT_ADDRESS_MS)) } else { deadline }
+        let woke = try { std.sync.wait_any(mut r.slot, r.sources, .Some(until))? } catch {
+            std.sys.IoError { kind, path } => {
+                r.last = .Io(std.sys.IoError { kind, path })
+                return .None
+            }
+            std.tasks.Cancelled {} => {
+                r.last = .Cancelled
+                return .None
+            }
+        }
+        if woke is .Some(i) {
+            let settled = r.settle(i.to_u64())
+            if move settled is .Some(fd) { return .Some(move fd) }
+        } else if now_ns() >= deadline {
+            r.last = .TimedOut
+            return .None
+        }
+    }
+    .None
+}
+
+/// Connects over TCP to whichever of `addrs` answers first, preferring earlier ones.
+pub fn connect(addrs: Vec<std.sys.SocketAddr>, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { StreamError } {
+    let race = Race { slot: std.sync.IoSlot.new(), trying: Vec.new_linear<std.os.Fd>(), sources: [], last: .NoAddress }
+    let won = race.run(addrs, deadline)
+    let Race { slot, trying, sources, last } = move race
+    for src in sources { let _ = try slot.remove(src) }
+    trying.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    slot.close() ?? ()
+    match move won {
+        .Some(fd) => fd
+        .None => fail last
+    }
+}
+
+/// Connects to one of `addrs` in the clear.
+pub fn dial(addrs: Vec<std.sys.SocketAddr>, deadline: u64) -> Stream needs { std.sys.Net, std.sys.Poll } fails { StreamError } {
+    let fd = connect(addrs, deadline)?
+    Stream.plain(move fd) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+}
+
+/// Connects to one of `addrs`, and speaks TLS with it as `client` says.
+pub fn dial_tls(addrs: Vec<std.sys.SocketAddr>, client: tls.Client, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { StreamError }
+{
+    let fd = connect(addrs, deadline)?
+    handshake(client, move fd, deadline)?
+}
+
+priv fn seed32() -> [u8; 32] needs { std.sys.Random } fails { StreamError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail .Tls("no randomness") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn handshake(client: tls.Client, move fd: std.os.Fd, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { StreamError }
+{
+    let ready = try { (seed32()?, std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }) }
+    let seed = match ready {
+        .Ok(r) => r.0
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let began = try tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    match move began {
+        .Ok(hs) => finish_handshake(move hs, deadline)?
+        .Err(e) => fail from_tls(e)
+    }
+}
+
+priv fn finish_handshake(move start: tls.io.Handshake, deadline: u64) -> Stream needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError } {
+    let hs = move start
+    loop {
+        let step = try hs.advance()
+        match move step {
+            .Err(e) => fail from_tls(e)
+            .Ok(.Open { stream }) => return Stream { pipe: .Secure(move stream), pending: std.bytes.Bytes.new() }
+            .Ok(.Waiting { hs: next }) => {
+                hs = move next
+                let waited = try wait_one({ mut slot =>
+                    let readable = std.sys.Interest.of(.Readable)
+                    try slot.io(hs.borrow_fd(), if hs.wants_write() { readable.with(.Writable) } else { readable })
+                }, deadline)
+                if waited is .Err(e) {
+                    hs.close()
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+/// Answers a TLS client on an accepted socket.
+pub fn accept_tls(server: tls.Server, move fd: std.os.Fd, deadline: u64) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { StreamError }
+{
+    let ready = try { (seed32()?, std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }) }
+    let seed = match ready {
+        .Ok(r) => r.0
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let began = try tls.io.Handshake.server_manual(server, move fd, seed)
+    match move began {
+        .Ok(hs) => finish_handshake(move hs, deadline)?
+        .Err(e) => fail from_tls(e)
+    }
+}
+
+/// The name a server's certificate must bear when it is dialed as `host`.
+pub fn server_name(host: str) -> tls.ServerName {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let addr = try std.sys.SocketAddr.parse_ip(bare, 0)
+    if addr is .Ok(a) {
+        return match a {
+            .V4 { ip, .. } => .Ip4 { addr: ip.bits() }
+            .V6 { ip, .. } => .Ip6 { hi: ip.hi, lo: ip.lo }
+        }
+    }
+    let name = std.text.ascii_lower_str(bare)
+    .Dns { name: if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name } }
+}
