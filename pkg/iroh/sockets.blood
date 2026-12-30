@@ -58,7 +58,7 @@ fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { Bind
     let failure: Option<BindError> = .None
     for w in wishes {
         match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-            .Ok(udp) => all.push_linear(Bound { udp, wish: w.clone() })
+            .Ok(udp) => all.push_linear(Bound { udp, wish: w })
             .Err(e) => if w.is_required && failure.is_none() { failure = .Some(.Failed { addr: w.addr, why: "$e" }) }
         }
     }
@@ -140,9 +140,9 @@ fn Sockets.renew(move s: Sockets) -> Sockets needs { std.sys.Net } {
         let w = wishes[i]
         let again = try iroh.net.Udp.bind(ports[i].socket_addr())
         match move again {
-            .Ok(udp) => made.push_linear(Bound { udp, wish: w.clone() })
+            .Ok(udp) => made.push_linear(Bound { udp, wish: w })
             .Err(_) => match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-                .Ok(udp) => made.push_linear(Bound { udp, wish: w.clone() })
+                .Ok(udp) => made.push_linear(Bound { udp, wish: w })
                 .Err(_) => {}
             }
         }

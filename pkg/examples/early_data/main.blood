@@ -7,6 +7,9 @@ namespace examples.early_data
 //
 // Someone who records such a request can send it again, and the server cannot tell. So only send early what
 // does no harm when it happens twice, like the lookups here.
+//
+// Now and then a round goes without. Each early request uses up a ticket. The server hands out new ones when
+// the handshake is over, and by then this client, in its hurry, has often left.
 
 priv const ALPN: str = "iroh-example/early-data/0"
 priv const ROUNDS: u64 = 5
