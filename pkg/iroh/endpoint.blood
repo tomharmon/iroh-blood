@@ -44,6 +44,8 @@ pub fn Endpoint.bind_as(key: iroh.base.SecretKey, options: Options) -> Endpoint
                     max_waiting: options.max_waiting, retry_lifetime: options.retry_lifetime
                 })
                 number = s.add(move node, new_seat(options, relays, bound), key.duplicate(), move sockets)
+                // Whoever asks right away should at least hear of this machine's own addresses.
+                s.update_addrs(number, interface_addrs())
             }
         }
     }
@@ -67,8 +69,9 @@ pub fn Endpoint.secret_key(e: Endpoint) -> Option<iroh.base.SecretKey> needs { I
     out
 }
 
-/// How others can reach it right now. That takes a moment to find out after `bind`, see `wait_online`
-/// and `addr_change`.
+/// How others can reach it right now. After `bind` those are the addresses of this machine; by which
+/// relay, and as what the Internet sees us, takes a moment to find out: see `wait_online` and
+/// `addr_change`.
 pub fn Endpoint.addr(e: Endpoint) -> iroh.base.EndpointAddr needs { Iroh } {
     let out = iroh.base.EndpointAddr.new(e.id)
     Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.addr() } }

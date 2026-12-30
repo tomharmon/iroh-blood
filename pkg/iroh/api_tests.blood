@@ -115,6 +115,18 @@ test "datagrams" {
     }
 }
 
+test "an endpoint has addresses from the start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let e = Endpoint.bind(direct_options())?
+            // A machine without any network has none.
+            let has_network = !(std.sys.Net.local_addrs() ?? []).is_empty()
+            assert e.addr().is_empty() == !has_network
+            e.close() ?? ()
+        }
+    }
+}
+
 test "streams are reset, stopped and closed under one's hands" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
