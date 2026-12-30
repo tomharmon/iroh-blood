@@ -27,8 +27,8 @@ impl Show for LookupError {
 }
 
 /// The addresses of `host`, a name or an address literal, by `deadline`. Alternates between IPv6
-/// and IPv4, so that whoever tries them in order soon meets both.
-pub fn resolve(host: str, port: u16, deadline: u64) -> Vec<std.sys.SocketAddr> needs { Dns, std.tasks.Tasks } fails { DnsError } {
+/// and IPv4, so that whoever tries them in order soon meets both, and starts as `prefer_v6` says.
+pub fn resolve(host: str, port: u16, prefer_v6: bool, deadline: u64) -> Vec<std.sys.SocketAddr> needs { Dns, std.tasks.Tasks } fails { DnsError } {
     let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
     if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { return [std.sys.SocketAddr.from_ip(ip, port)] }
     let answers = std.tasks.for_n_bounded(2, 2) { i => try Dns.lookup(bare, if i == 0 { .Aaaa } else { .A }, deadline) }
@@ -36,8 +36,9 @@ pub fn resolve(host: str, port: u16, deadline: u64) -> Vec<std.sys.SocketAddr> n
     let v4 = answers[1].clone().ok() ?? []
     let out: Vec<std.sys.SocketAddr> = []
     for i in 0..std.num.max(v6.len(), v4.len()) {
-        if v6.get_cloned(i) is .Some(.Aaaa(ip)) { out.push(std.sys.SocketAddr.v6(ip, port)) }
-        if v4.get_cloned(i) is .Some(.A(ip)) { out.push(std.sys.SocketAddr.v4(ip, port)) }
+        let four: Option<std.sys.SocketAddr> = if v4.get_cloned(i) is .Some(.A(ip)) { .Some(std.sys.SocketAddr.v4(ip, port)) } else { .None }
+        let six: Option<std.sys.SocketAddr> = if v6.get_cloned(i) is .Some(.Aaaa(ip)) { .Some(std.sys.SocketAddr.v6(ip, port)) } else { .None }
+        for one in if prefer_v6 { [six, four] } else { [four, six] } { if one is .Some(a) { out.push(a) } }
     }
     if !out.is_empty() { return out }
     // A host with no IPv6 is common, so what became of the IPv4 question says more.

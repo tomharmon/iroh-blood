@@ -101,9 +101,9 @@ test "a table answers for a host and an endpoint" {
         .with("host.test", .Aaaa(std.sys.Ipv6Addr.LOCALHOST))
         .with(record_name(id, "test."), .Txt(std.bytes.of_str("relay=https://relay.test./")))
     provide { std.sys.Host, std.tasks.PoolTasks, Dns.Table(move table) } {
-        assert resolve("host.test", 7, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7), std.sys.SocketAddr.localhost(7)]
-        assert resolve("[::1]", 7, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7)]
-        assert (try resolve("other.test", 7, 0)) == .Err(.NoSuchName)
+        assert resolve("host.test", 7, true, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7), std.sys.SocketAddr.localhost(7)]
+        assert resolve("[::1]", 7, false, 0)? == [std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 7)]
+        assert (try resolve("other.test", 7, true, 0)) == .Err(.NoSuchName)
         assert find_endpoint(id, "test.", 0)?.to_txt() == ["relay=https://relay.test./"]
         assert find_endpoint_staggered(id, "test.", [20, 40], 0)? == find_endpoint_at("${id.to_z32()}.test", 0)?
         assert (try find_endpoint_staggered(id, "elsewhere.", [1], 0)) == .Err(.Dns(.NoSuchName))

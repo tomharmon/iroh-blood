@@ -1,0 +1,56 @@
+namespace iroh.dns
+
+test "proxies come from their URLs" {
+    assert Proxy.parse("http://us%40er:pw@proxy.test")? == Proxy { is_tls: false, host: "proxy.test", port: 80, credentials: "us@er:pw" }
+    assert Proxy.parse("https://proxy.test:8443")? == Proxy { is_tls: true, host: "proxy.test", port: 8443, credentials: "" }
+    assert (try Proxy.parse("socks5://proxy.test")) == .Err(BadProxy {})
+}
+
+/// Takes one request to open a tunnel, answers it with `status`, and then echoes one message.
+/// Answers the request.
+priv fn proxy_once(listener: std.os.Fd, status: u16) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    let s = iroh.net.Stream.plain(move fd)?
+    let got = std.bytes.Bytes.new()
+    let until = iroh.net.after_ms(5000)
+    s = s.receive_some(mut got, until)?
+    s = s.send_all(std.bytes.of_str("HTTP/1.1 $status Whatever\r\n\r\n"), until)?
+    if status == 200 {
+        let message = std.bytes.Bytes.new()
+        s = s.receive_some(mut message, until)?
+        s = s.send_all(message, until)?
+    }
+    s.close()
+    std.text.from_utf8_slice(got) ?? ""
+}
+
+priv fn through_proxy(status: u16) -> (str, Result<str, DialError>)
+    needs { Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError, BadProxy }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let options = DialOptions { proxy: .Some(Proxy.parse("http://user:pw@127.0.0.1:${std.sys.Net.local_port(listener)?}")?) }
+    scope {
+        let proxy = fork { (try { proxy_once(listener, status)? }).ok() ?? "" }
+        let until = iroh.net.after_ms(5000)
+        let echoed = try {
+            let s = dial("far.test", 99, false, options, until)?
+            s = s.send_all(b"hello", until) catch { e => fail DialError.Stream(e) }
+            let got = std.bytes.Bytes.new()
+            s = s.receive_some(mut got, until) catch { e => fail DialError.Stream(e) }
+            s.close()
+            std.text.from_utf8_slice(got) ?? ""
+        }
+        (proxy.join_ok(), echoed)
+    }
+}
+
+test "a proxy opens a tunnel, or says why not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Dns.Table(DnsTable.new()) } {
+        let (request, echoed) = through_proxy(200)?
+        assert request == "CONNECT far.test:99 HTTP/1.1\r\nHost: far.test:99\r\nProxy-Authorization: Basic dXNlcjpwdw==\r\n\r\n"
+        assert echoed == .Ok("hello")
+        let refused = through_proxy(407)?
+        assert refused.1 == .Err(.ProxyRefused(407))
+    }
+}

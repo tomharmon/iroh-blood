@@ -358,8 +358,8 @@ priv fn trust() -> tls.TrustStore needs { std.sys.TlsRoots } fails { iroh.net.St
 priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { iroh.net.StreamError }
 {
-    let framed = std.bytes.Bytes.new()
     let host = s.server_name.clone() ?? s.addr.ip().text()
+    let framed = std.bytes.Bytes.new()
     if s.protocol == .Https {
         let authority = if s.server_name.is_none() && s.addr.is_v6() { "[$host]" } else { host.clone() }
         framed.push_str("POST /dns-query HTTP/1.1\r\nHost: $authority\r\nAccept: application/dns-message\r\n")
@@ -377,47 +377,29 @@ priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
             .Err(e) => fail e
         }
     }
+    if s.protocol == .Https {
+        let reply = iroh.net.exchange(move stream, framed, MAX_ANSWER, deadline)?
+        if reply.head.status() != 200 { fail .BadReply }
+        return decode(reply.body) catch { BadMessage {} => fail .BadReply }
+    }
     stream = stream.send_all(framed, deadline)?
     let got = std.bytes.Bytes.new()
     loop {
-        let body = if s.protocol == .Https { http_body(got) } else { length_prefixed(got) }
-        if body is .Some(b) {
-            let read = try decode(b)
+        if length_prefixed(got) is .Some(body) {
             stream.close()
-            return (move read).ok() ?? fail .Tls("malformed answer")
-        }
-        if got.len() > 70_000 {
-            stream.close()
-            fail .Tls("oversized answer")
+            return decode(body) catch { BadMessage {} => fail .BadReply }
         }
         stream = stream.receive_some(mut got, deadline)?
     }
 }
 
+/// More than the largest DNS message, with room for an HTTP head.
+priv const MAX_ANSWER: u64 = 90_000
+
 priv fn length_prefixed(got: std.bytes.Bytes) -> Option<Vec<u8>> {
     if got.len() < 2 { return .None }
     let len = std.bytes.load_u16_be(got, 0).to_u64()
     if got.len() < 2 + len { .None } else { .Some(got.view_of()[2..2 + len].to_vec()) }
-}
-
-/// The body of a complete HTTP response of declared length; empty if it reports an error.
-priv fn http_body(got: std.bytes.Bytes) -> Option<Vec<u8>> {
-    let view = got.view_of()
-    let end: u64 = 0
-    while end + 4 <= view.len() && view[end..end + 4] != b"\r\n\r\n" { end += 1 }
-    if end + 4 > view.len() { return .None }
-    let head = std.text.from_utf8_slice(view[0..end]) catch { std.Malformed { .. } => return .Some([]) }
-    let lines = head.lines()
-    if lines.is_empty() || !lines[0].contains(" 200") { return .Some([]) }
-    for line in lines {
-        let lower = std.text.ascii_lower_str(line)
-        if lower.starts_with("content-length:") {
-            let len = std.num.parse_u64(lower[15..lower.len()].trim()) ?? 0
-            if len > 65_535 { return .Some([]) }
-            return if view.len() < end + 4 + len { .None } else { .Some(view[end + 4..end + 4 + len].to_vec()) }
-        }
-    }
-    .Some([])
 }
 
 /// Fixed answers, for tests and closed networks.

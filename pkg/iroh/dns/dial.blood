@@ -1,0 +1,165 @@
+namespace iroh.dns
+
+// Connecting to a server known by name, with or without TLS, directly or through a proxy.
+
+/// Whose word to take for the identity of a TLS server.
+pub enum Roots {
+    /// The authorities that the operating system trusts.
+    System
+    /// The system's, and these certificates in DER form.
+    SystemAnd(Vec<Vec<u8>>)
+    /// These certificates in DER form and no others.
+    Only(Vec<Vec<u8>>)
+}
+
+/// The trust store to verify servers with.
+pub fn Roots.store(r: Roots) -> tls.TrustStore needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
+    let store = if r is .Only(_) { tls.TrustStore.new() } else {
+        tls.TrustStore.system() catch { _ => fail .Tls("cannot read the system's trusted certificates") }
+    }
+    let extra: Vec<Vec<u8>> = match r {
+        .System => []
+        .SystemAnd(list) | .Only(list) => list.clone()
+    }
+    for der in extra { store.insert_der(der) catch { tls.CertRejected { .. } => fail .Tls("unusable root certificate") } }
+    store
+}
+
+/// An HTTP proxy that opens tunnels to other servers for us.
+@derive(Eq)
+pub struct Proxy {
+    priv is_tls: bool
+    priv host: str
+    priv port: u16
+    /// Credentials in the form `user:password`.
+    priv credentials: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadProxy {}
+
+/// Reads a proxy URL, such as `http://user:password@proxy.example:3128`.
+pub fn Proxy.parse(text: str) -> Proxy fails { BadProxy } {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => fail BadProxy {} }
+    let is_tls = url.scheme == "https"
+    if url.host.is_empty() || (!is_tls && url.scheme != "http") { fail BadProxy {} }
+    let credentials = ""
+    std.url.decode_component(url.userinfo, mut credentials) catch { std.Malformed { .. } => fail BadProxy {} }
+    Proxy { is_tls, host: url.host.clone(), port: url.port ?? (if is_tls { 443 } else { 80 }), credentials }
+}
+
+/// The proxy that the environment names, in `HTTP_PROXY` or `HTTPS_PROXY`.
+pub fn Proxy.from_env() -> Option<Proxy> needs { std.sys.Env } {
+    // A web server sets HTTP_PROXY for its scripts from a request header, so anyone might have
+    // written it.
+    let names: Vec<str> = if std.sys.Env.var("REQUEST_METHOD").is_some() { ["HTTPS_PROXY", "https_proxy"] } else {
+        ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+    }
+    for name in names {
+        if std.sys.Env.var(name) is .Some(text) { if (try Proxy.parse(text)) is .Ok(p) { return .Some(p) } }
+    }
+    .None
+}
+
+/// Why a server could not be reached.
+@derive(Eq)
+pub enum DialError {
+    Dns(DnsError)
+    Stream(iroh.net.StreamError)
+    /// The proxy answered with this status instead of opening a tunnel.
+    ProxyRefused(u16)
+}
+
+impl Show for DialError {
+    fn show(e: DialError, mut out: str) {
+        match e {
+            .Dns(why) => out.push("$why")
+            .Stream(why) => out.push("$why")
+            .ProxyRefused(status) => out.push("the proxy refused with status $status")
+        }
+    }
+}
+
+/// How to reach servers.
+pub struct DialOptions {
+    pub roots: Roots = .System
+    pub proxy: Option<Proxy> = .None
+    /// Try IPv6 addresses before IPv4 ones.
+    pub prefer_v6: bool = false
+}
+
+priv fn client(host: str, roots: Roots) -> tls.Client needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
+    tls.Client.from_config(tls.ClientConfig { server_name: iroh.net.server_name(host), roots: roots.store()?, alpn: ["http/1.1"] })
+}
+
+priv fn dial_one(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> iroh.net.Stream
+    needs { Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DialError }
+{
+    let addrs = resolve(host, port, options.prefer_v6, deadline) catch { e => fail .Dns(e) }
+    if !is_tls { return iroh.net.dial(addrs, deadline) catch { e => fail .Stream(e) } }
+    let c = client(host, options.roots) catch { e => fail .Stream(e) }
+    let dialed = try iroh.net.dial_tls(addrs, c, deadline)
+    c.close()
+    match move dialed {
+        .Ok(s) => s
+        .Err(e) => fail .Stream(e)
+    }
+}
+
+/// Connects to `host`, encrypted if `is_tls`. The stream is meant for HTTP/1.1.
+pub fn dial(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> iroh.net.Stream
+    needs { Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DialError }
+{
+    let .Some(proxy) = options.proxy else { return dial_one(host, port, is_tls, options, deadline)? }
+    let stream = dial_one(proxy.host, proxy.port, proxy.is_tls, options, deadline)?
+    let tunnel = try open_tunnel(move stream, proxy, "$host:$port", deadline)
+    match move tunnel {
+        .Err(e) => fail e
+        .Ok(s) => {
+            if !is_tls { return s }
+            let made = try client(host, options.roots)
+            match move made {
+                .Ok(c) => {
+                    let secured = try s.secure(c, deadline)
+                    c.close()
+                    match move secured {
+                        .Ok(secure) => secure
+                        .Err(e) => fail .Stream(e)
+                    }
+                }
+                .Err(e) => {
+                    s.close()
+                    fail .Stream(e)
+                }
+            }
+        }
+    }
+}
+
+priv fn open_tunnel(move s: iroh.net.Stream, proxy: Proxy, target: str, deadline: u64) -> iroh.net.Stream
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DialError }
+{
+    let request = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
+    if !proxy.credentials.is_empty() {
+        request.push("Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(proxy.credentials), .Standard)}\r\n")
+    }
+    request.push("\r\n")
+    let stream = s.send_all(std.bytes.of_str(request), deadline) catch { e => fail .Stream(e) }
+    let got = std.bytes.Bytes.new()
+    loop {
+        stream = stream.receive_some(mut got, deadline) catch { e => fail .Stream(e) }
+        match try iroh.net.HttpHead.read(got) {
+            .Ok(.None) => {}
+            .Ok(.Some(head)) => {
+                // Nobody speaks in the tunnel before we do.
+                if head.status() / 100 == 2 && head.len == got.len() { return stream }
+                stream.close()
+                fail .ProxyRefused(head.status())
+            }
+            .Err(_) => {
+                stream.close()
+                fail .Stream(.BadReply)
+            }
+        }
+    }
+}
