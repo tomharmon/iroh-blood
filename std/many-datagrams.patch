@@ -1,0 +1,316 @@
+diff --git a/std/os/udp_segments.blood b/std/os/udp_segments.blood
+new file mode 100644
+index 0000000..7282837
+--- /dev/null
++++ b/std/os/udp_segments.blood
+@@ -0,0 +1,137 @@
++/// Equally sized UDP datagrams that cross into the Linux kernel as one: `UDP_SEGMENT` takes what we
++/// send apart, `UDP_GRO` puts what arrives from one sender together. Layouts are those of
++/// little-endian 64-bit Linux; elsewhere both calls fail `ENOTSUP`.
++namespace std.os
++
++priv const UDP_SEG_SOL_UDP: u32 = 17
++priv const UDP_SEG_DONTWAIT: i32 = 64
++priv const UDP_SEG_CTRUNC: i32 = 8
++
++@derive(Copy)
++@repr(C)
++priv struct UdpSegIov {
++    base: u64,
++    len: u64,
++}
++
++@derive(Copy)
++@align(8)
++@repr(C)
++priv struct UdpSegControl {
++    bytes: [u8; 64],
++}
++
++@align(8)
++@repr(C)
++priv struct UdpSegName {
++    addr: std.os.SockAddrIn,
++}
++
++@target(os: "linux")
++priv shareable extern service UdpSegSys {
++    fn recvmsg(fd: i32, mut msg: NetMsgHdr2, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
++}
++
++@overflow(trap)
++priv fn udp_seg_iov_addr(x: UdpSegIov) -> u64 = @intrinsic("atomic_addr")
++
++@overflow(trap)
++priv fn udp_seg_control_addr(x: UdpSegControl) -> u64 = @intrinsic("atomic_addr")
++
++@overflow(trap)
++priv fn udp_seg_name_addr(x: UdpSegName) -> u64 = @intrinsic("atomic_addr")
++
++priv fn udp_seg_is_supported() -> bool { std.os.linux() && std.mem.size_of<view u8>() == 8 }
++
++/// Sends `bytes` to `addr` as datagrams of `segment` bytes, the last perhaps shorter, without waiting.
++pub fn std.os.send_segments(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8], segment: u16) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
++    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
++    if !udp_seg_is_supported() { fail std.os.Errno { code: std.os.ENOTSUP } }
++    if bytes.len() == 0 || segment == 0 { fail std.os.Errno { code: std.os.EINVAL } }
++    let raw = fd.borrow().raw_fd()
++    if raw < 0 { fail std.os.Errno { code: std.os.EBADF } }
++    let (sin, namelen) = std.os.sockaddr_encode(addr)
++    let name = UdpSegName { addr: sin }
++    let iov = UdpSegIov { base: net_slice_ptr(bytes), len: bytes.len() }
++    let control = UdpSegControl { bytes: [0u8; 64] }
++    std.bytes.store_u64_le_slice(mut control.bytes, 0, 18)
++    std.bytes.store_u32_le_slice(mut control.bytes, 8, UDP_SEG_SOL_UDP)
++    std.bytes.store_u32_le_slice(mut control.bytes, 12, std.os.UDP_SEGMENT.to_u32())
++    control.bytes[16] = (segment & 255).to_u8()
++    control.bytes[17] = (segment >> 8).to_u8()
++    let msg = NetMsgHdr2 {
++        name: udp_seg_name_addr(name), namelen, pad0: 0,
++        iov: udp_seg_iov_addr(iov), iovlen: 1,
++        control: udp_seg_control_addr(control), controllen: 24,
++        flags: 0, pad1: 0,
++    }
++    loop {
++        let got: std.os.Attempt<u64> = try {
++            let n = provide { NetVecSys } { NetVecSys.sendmsg(raw, msg, std.os.MSG_NOSIGNAL | UDP_SEG_DONTWAIT)? }
++            std.os.Attempt.Done { value: n.to_u64() }
++        } catch {
++            std.os.Errno { code } => std.os.interrupted(code),
++        }
++        if std.os.settle(got)? is .Some(n) { return n }
++    }
++}
++
++/// Receives datagrams of one sender into `buf`, without waiting: who, how many bytes, and the size of
++/// each datagram but the last.
++pub fn std.os.recv_segments_slice(fd: std.os.Fd, mut buf: [u8]) -> std.sys.SegmentsInfo needs { std.os.Libc } fails { std.os.Errno } {
++    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
++    if !udp_seg_is_supported() { fail std.os.Errno { code: std.os.ENOTSUP } }
++    let raw = fd.borrow().raw_fd()
++    if raw < 0 { fail std.os.Errno { code: std.os.EBADF } }
++    let name = UdpSegName { addr: std.os.sockaddr_in(0, 0) }
++    let iov = UdpSegIov { base: net_slice_ptr(buf), len: buf.len() }
++    let control = UdpSegControl { bytes: [0u8; 64] }
++    loop {
++        let msg = NetMsgHdr2 {
++            name: udp_seg_name_addr(name), namelen: SOCKADDR_STORAGE_LEN, pad0: 0,
++            iov: udp_seg_iov_addr(iov), iovlen: 1,
++            control: udp_seg_control_addr(control), controllen: 64,
++            flags: 0, pad1: 0,
++        }
++        let got: std.os.Attempt<u64> = try {
++            let n = provide { UdpSegSys } { UdpSegSys.recvmsg(raw, mut msg, UDP_SEG_DONTWAIT)? }
++            std.os.Attempt.Done { value: n.to_u64() }
++        } catch {
++            std.os.Errno { code } => std.os.interrupted(code),
++        }
++        if std.os.settle(got)? is .Some(len) {
++            if len > buf.len() || (msg.flags & UDP_SEG_CTRUNC) != 0 { fail std.os.Errno { code: std.os.EIO } }
++            let segment = udp_seg_size(control.bytes, msg.controllen) ?? len
++            return std.sys.SegmentsInfo { addr: std.os.sockaddr_decode(name.addr, msg.namelen)?, len, segment }
++        }
++    }
++}
++
++/// The size in the `UDP_GRO` control message, if there is one.
++priv fn udp_seg_size(control: [u8], len: u64) -> Option<u64> {
++    let at: u64 = 0
++    let end = std.num.min(len, control.len())
++    while at + 16 <= end {
++        let size = std.bytes.load_u64_le(control, at)
++        if size < 16 || size > end - at { return .None }
++        if std.bytes.load_u32_le(control, at + 8) == UDP_SEG_SOL_UDP && std.bytes.load_u32_le(control, at + 12) == std.os.UDP_GRO.to_u32() && size >= 20 {
++            let n = std.bytes.load_u32_le(control, at + 16).to_u64()
++            return if n > 0 { .Some(n) } else { .None }
++        }
++        at += (size + 7) / 8 * 8
++    }
++    .None
++}
++
++/// Appends datagrams of one sender to `into`. See [[std.os.recv_segments_slice]].
++pub fn std.os.recv_segments(fd: std.os.Fd, mut into: std.bytes.Bytes) -> std.sys.SegmentsInfo needs { std.os.Libc } fails { std.os.Errno } {
++    std.bytes.recv_segments_impl(fd, mut into)?
++}
++
++priv fn std.bytes.recv_segments_impl(fd: std.os.Fd, mut into: std.bytes.Bytes) -> std.sys.SegmentsInfo needs { std.os.Libc } fails { std.os.Errno } {
++    let start = into.len
++    into.reserve(65_536)
++    let info = std.os.recv_segments_slice(fd, mut into.data.slice_u8_mut(start, start + 65_536))?
++    into.len = start + info.len
++    info
++}
+diff --git a/std/os/udp_segments_tests.blood b/std/os/udp_segments_tests.blood
+new file mode 100644
+index 0000000..13f3501
+--- /dev/null
++++ b/std/os/udp_segments_tests.blood
+@@ -0,0 +1,89 @@
++namespace std.os.udp_segments_tests
++
++priv fn addr_of(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
++    std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
++}
++
++test "datagrams sent as one keep their sizes, merged on arrival or not" {
++    if !std.os.linux() { return }
++    provide { std.sys.Net.Live } {
++        for merging in [true, false] {
++            let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++            defer std.sys.Net.close_quiet(move a)
++            std.sys.Net.set_nonblocking(a, true)?
++            let from = addr_of(a)?
++            let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++            defer std.sys.Net.close_quiet(move b)
++            std.sys.Net.set_nonblocking(b, true)?
++            let to = addr_of(b)?
++            std.sys.Net.set_receive_merging(b, merging)?
++            let sent: Vec<u8> = Vec.from_fn(10_300, { i => (i / 1000).to_u8() })
++            assert std.sys.Net.send_segments(a, to, sent, 1000)? == 10_300
++            let got = std.bytes.Bytes.new()
++            got.push_str("kept")
++            let sizes: Vec<u64> = []
++            while got.len() < 10_304 {
++                let info = std.sys.Net.recv_segments(b, mut got)?
++                assert info.addr == from
++                assert info.len > 0 && info.segment > 0
++                let left = info.len
++                while left > 0 {
++                    let n = std.num.min(left, info.segment)
++                    sizes.push(n)
++                    left -= n
++                }
++            }
++            assert got.view_of()[4..] == sent.view_of()
++            assert sizes.len() == 11
++            for i in 0..10 { assert sizes[i] == 1000 }
++            assert sizes[10] == 300
++            // There is no more, and nothing waits for it.
++            let end = try std.sys.Net.recv_segments(b, mut got)
++            assert end is .Err(e) && e.kind == .WouldBlock
++            assert got.len() == 10_304
++        }
++    }
++}
++
++test "a lone or empty datagram is its own segment" {
++    if !std.os.linux() { return }
++    provide { std.sys.Net.Live } {
++        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++        defer std.sys.Net.close_quiet(move a)
++        std.sys.Net.set_nonblocking(a, true)?
++        let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++        defer std.sys.Net.close_quiet(move b)
++        std.sys.Net.set_nonblocking(b, true)?
++        let to = addr_of(b)?
++        std.sys.Net.set_receive_merging(b, true)?
++        let _ = std.sys.Net.send_to(a, to, b"hello")?
++        let _ = std.sys.Net.send_to(a, to, b"")?
++        let got = std.bytes.Bytes.new()
++        let one = std.sys.Net.recv_segments(b, mut got)?
++        assert one.len == 5 && one.segment == 5
++        let two = std.sys.Net.recv_segments(b, mut got)?
++        assert two.len == 0 && two.segment == 0
++        assert got.view_of() == b"hello"
++    }
++}
++
++test "nothing to send, and no size to cut to, are refused" {
++    if !std.os.linux() { return }
++    provide { std.sys.Net.Live } {
++        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++        defer std.sys.Net.close_quiet(move a)
++        std.sys.Net.set_nonblocking(a, true)?
++        let to = addr_of(a)?
++        assert (try std.sys.Net.send_segments(a, to, b"", 10)).is_err()
++        assert (try std.sys.Net.send_segments(a, to, b"x", 0)).is_err()
++    }
++}
++
++test "buffers can be asked for on every system" {
++    provide { std.sys.Net.Live } {
++        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
++        defer std.sys.Net.close_quiet(move a)
++        std.sys.Net.set_nonblocking(a, true)?
++        std.sys.Net.set_buffer_sizes(a, 100_000, 100_000)?
++    }
++}
+diff --git a/std/sys/net.blood b/std/sys/net.blood
+index 3c66ded..ba51424 100644
+--- a/std/sys/net.blood
++++ b/std/sys/net.blood
+@@ -26,6 +26,15 @@ pub struct std.sys.DatagramInfo {
+     len: u64,
+ }
+ 
++/// Datagrams of one sender that arrived as one (`std.sys.Net.recv_segments`): each has `segment` bytes,
++/// but the last can be shorter.
++@derive(std.Eq, Copy)
++pub struct std.sys.SegmentsInfo {
++    pub addr: std.sys.SocketAddr,
++    pub len: u64,
++    pub segment: u64,
++}
++
+ /// Opaque witness that an open socket is a real host descriptor handled by [[std.sys.Net.Live]],
+ /// mirroring [[std.sys.NativeFileFd]] (`std.sys.Fs.native_fd`). Its `priv` field stays sealed to
+ /// `std`, so callers outside cannot forge a witness for a virtual [[std.sys.SimNet]] or mock
+@@ -132,6 +141,24 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
+     /// `max` bytes. Oversized datagrams fail `EMSGSIZE` without modifying `into`; `len == 0` is a
+     /// valid empty datagram, not EOF.
+     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError };
++    /// Sends `bytes` to `addr` as datagrams of `segment` bytes each, the last perhaps shorter, in one
++    /// call and without waiting. Layers and systems that cannot fail `std.os.ENOTSUP`.
++    fn send_segments(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8], _segment: u16) -> u64 fails { std.sys.IoError } {
++        fail std.sys.io_of(std.os.ENOTSUP, "")
++    }
++    /// Appends datagrams of one sender to `into`, in one call and without waiting: several if
++    /// `set_receive_merging` is on. Layers and systems that cannot fail `std.os.ENOTSUP`.
++    fn recv_segments(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> std.sys.SegmentsInfo fails { std.sys.IoError } {
++        fail std.sys.io_of(std.os.ENOTSUP, "")
++    }
++    /// Lets the kernel put arriving datagrams together. From then on use only `recv_segments`.
++    fn set_receive_merging(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
++        fail std.sys.io_of(std.os.ENOTSUP, "")
++    }
++    /// Asks for buffers of these sizes in the kernel, which has limits of its own.
++    fn set_buffer_sizes(_fd: std.os.Fd, _receive: u32, _send: u32) fails { std.sys.IoError } {
++        fail std.sys.io_of(std.os.ENOTSUP, "")
++    }
+     /// Local IPv4 addresses of network interfaces that are currently up (`IFF_UP`), deduplicated in
+     /// OS-reported order (including loopback such as `127.0.0.1`, excluding unspecified
+     /// `0.0.0.0`). Layers that do not override this op fail `std.os.ENOTSUP`; WASM fails
+@@ -1077,6 +1104,32 @@ pub layer std.sys.Net.Live: std.sys.Net {
+             }
+         }
+     }
++    fn send_segments(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8], segment: u16) -> u64 fails { std.sys.IoError } {
++        try { provide { std.os.Libc } { std.os.send_segments(fd, addr, bytes, segment)? } } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
++        }
++    }
++    fn recv_segments(fd: std.os.Fd, mut into: std.bytes.Bytes) -> std.sys.SegmentsInfo fails { std.sys.IoError } {
++        try { provide { std.os.Libc } { std.os.recv_segments(fd, mut into)? } } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
++        }
++    }
++    fn set_receive_merging(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
++        if !std.os.linux() { fail std.sys.io_of(std.os.ENOTSUP, "") }
++        try { provide { std.os.Libc } { std.os.set_option(fd, 17, std.os.UDP_GRO, if on { 1 } else { 0 })? } } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
++        }
++    }
++    fn set_buffer_sizes(fd: std.os.Fd, receive: u32, send: u32) fails { std.sys.IoError } {
++        try {
++            provide { std.os.Libc } {
++                std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, receive.to_i32())?
++                std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, send.to_i32())?
++            }
++        } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
++        }
++    }
+     fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+         let raw: Vec<u32> = try {
+             match std.os.target() {
