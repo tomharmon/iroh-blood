@@ -1,0 +1,638 @@
+namespace iroh.quic
+
+// What arrives: finding out which path and keys a packet belongs to, and acting on its frames.
+
+/// Takes in one datagram that arrived from `from`. The secret key and ticket vault serve the
+/// handshake and are only borrowed.
+///
+/// Whatever is wrong with the datagram is either ignored, since anyone can send garbage, or ends
+/// the connection, if only the peer could have sent it.
+pub fn Connection.receive(
+    mut c: Connection, now: u64, from: Route, datagram: [u8], key: iroh.base.SecretKey, mut vault: TicketVault
+) {
+    if c.phase == .Drained { return }
+    let path: Option<u32> = .None
+    let at: u64 = 0
+    while at < datagram.len() {
+        let head = read_head(datagram, at) catch { BadHeader.Malformed | BadHeader.UnsupportedVersion { .. } => break }
+        at = head.end
+        let known = c.path_of(head)
+        if known is .Some(id) {
+            if path.is_none() { path = .Some(id) }
+            let taken = try { c.on_packet(now, from, datagram, head, id, key, mut vault)? }
+            match taken {
+                .Ok(opened) => if !opened && head.kind == .OneRtt && c.is_reset(datagram) { c.die(.Reset) }
+                .Err(e) => c.abort(now, e)
+            }
+        } else if head.kind == .OneRtt && c.is_reset(datagram) {
+            c.die(.Reset)
+        }
+    }
+    // A migration may just have replaced the address, so credit whichever is current.
+    if path is .Some(id) {
+        if c.path_index(id) is .Some(i) {
+            if c.paths[i].reach.remote == from { c.paths[i].reach.received += datagram.len() }
+            c.paths[i].stats.received_datagrams += 1
+            c.paths[i].stats.received_bytes += datagram.len()
+        }
+    }
+}
+
+/// The path a packet claims to belong to, or `.None` if it is not ours.
+priv fn Connection.path_of(c: Connection, head: PacketHead) -> Option<u32> {
+    if c.cid_owner.lookup(head.dcid) is .Some(owner) { return .Some(owner.path) }
+    // Until it learns our ID, a client uses the one it made up.
+    if c.side == .Server && head.dcid == (c.mine.retry_scid ?? c.original_dcid) && head.kind != .OneRtt { return .Some(0) }
+    .None
+}
+
+/// Whether the datagram ends in a token by which the peer tells us it lost the connection.
+priv fn Connection.is_reset(c: Connection, datagram: [u8]) -> bool {
+    if datagram.len() < 21 { return false }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 { raw[i] = datagram[datagram.len() - 16 + i] }
+    let hit = false
+    c.remote_cids.for_each { _, r => if r.active.token == .Some(ResetToken { raw }) { hit = true } }
+    hit
+}
+
+priv struct Opened {
+    number: u64
+    first: u8
+    age: KeyAge
+    payload: std.bytes.Bytes
+}
+
+/// Removes a packet's protection, or `.None` if it was not made for these keys.
+priv fn Connection.decrypt(c: Connection, datagram: [u8], head: PacketHead, level: Level, path: u32) -> Option<Opened> {
+    let next: u64 = 0
+    if c.space_index(level, path) is .Some(si) { if c.spaces[si].newest is .Some(n) { next = n + 1 } }
+    match level {
+        .Initial => if c.initial is .Some(k) { open_long(datagram, head, k.read, next) } else { .None }
+        .Handshake => if c.handshake is .Some(k) { open_long(datagram, head, k.read, next) } else { .None }
+        .ZeroRtt => {
+            if c.side == .Client { return .None }
+            if c.early is .Some(k) { open_long(datagram, head, k, next) } else { .None }
+        }
+        .OneRtt => {
+            // Early 1-RTT packets are dropped until the peer is proven; it will send them again.
+            if c.phase == .Handshaking { return .None }
+            let .Some(k) = c.app else { return .None }
+            let .Some(u) = unmask(datagram, head, k.read.header) else { return .None }
+            let number = expand_number(next, u.short_number, u.number_len)
+            let payload = std.bytes.Bytes.with_capacity(head.end - head.number_at)
+            let sealed = datagram[head.number_at + u.number_len..head.end]
+            let age = k.open(u.first & 4 != 0, path, number, u.header, sealed, mut payload) catch { Undecryptable {} => return .None }
+            .Some(Opened { number, first: u.first, age, payload: move payload })
+        }
+    }
+}
+
+priv fn open_long(datagram: [u8], head: PacketHead, keys: DirectionKeys, next: u64) -> Option<Opened> {
+    let .Some(u) = unmask(datagram, head, keys.header) else { return .None }
+    let number = expand_number(next, u.short_number, u.number_len)
+    let payload = std.bytes.Bytes.with_capacity(head.end - head.number_at)
+    keys.packet.open(0, number, u.header, datagram[head.number_at + u.number_len..head.end], mut payload) catch {
+        Undecryptable {} => return .None
+    }
+    .Some(Opened { number, first: u.first, age: .Current, payload: move payload })
+}
+
+/// Whether packets for a path may come from somewhere other than its address.
+priv fn Connection.may_roam(c: Connection) -> bool {
+    if c.side == .Client {
+        // iroh tries several addresses at once for the first packet, and the answer shows which works.
+        if c.phase == .Handshaking { c.server_may_move } else { c.nat.on && c.confirmed }
+    } else {
+        c.confirmed && (c.config.allow_migration || c.nat.on)
+    }
+}
+
+/// Handles one packet, returning whether it could be decrypted.
+priv fn Connection.on_packet(
+    mut c: Connection, now: u64, from: Route, datagram: [u8], head: PacketHead, id: u32, key: iroh.base.SecretKey
+    mut vault: TicketVault
+) -> bool fails { TransportError } {
+    match head.kind {
+        .Retry => {
+            c.on_retry(datagram, head)?
+            return true
+        }
+        .VersionNegotiation => {
+            c.on_version_negotiation(datagram, head)
+            return true
+        }
+        _ => {}
+    }
+    let .Some(level) = head.kind.level() else { return true }
+    if level != .OneRtt && id != 0 { return true }
+    let known = c.path_index(id)
+    if known is .Some(i) {
+        if c.paths[i].reach.remote != from && !c.may_roam() { return true }
+    } else if c.side == .Client || c.retired_paths.contains(id.to_u64()) || id > c.max_path {
+        return true
+    }
+    let .Some(p) = c.decrypt(datagram, head, level, id) else { return false }
+    if c.space_index(level, id) is .Some(si) { if c.spaces[si].is_repeat(p.number) { return true } }
+    if p.first & (if level == .OneRtt { 0x18 } else { 0x0c }) != 0 { fail violation("reserved bits set") }
+    if level == .OneRtt {
+        if p.age == .Next { c.advance_keys(now)? }
+        if p.age != .Old { c.app_in_use = true }
+    }
+    if known.is_none() { c.add_path(now, id, from) }
+    c.on_authentic(now, from, head, level, id)
+    if !c.is_open() {
+        // Only the peer's own goodbye still matters.
+        for f in read_frames(p.payload, level)? {
+            match f {
+                .Close { .. } | .AppClose { .. } => c.start_draining(now, .Reset)
+                _ => {}
+            }
+        }
+        if c.phase == .Closing { c.close_due = true }
+        return true
+    }
+    let eliciting = false
+    let probing = true
+    for f in move read_frames(p.payload, level)? {
+        if f.is_ack_eliciting() { eliciting = true }
+        if !f.is_probing() { probing = false }
+        c.on_frame(now, from, level, id, move f, key, mut vault)?
+    }
+    // Looked up again, since frames can end a number space or a path.
+    if c.space_index(level, id) is .Some(si) {
+        c.spaces[si].on_arrival(now, p.number, eliciting, c.policy)
+        if c.path_index(id) is .Some(i) {
+            // An abandoned path gets no second chance to acknowledge.
+            if eliciting && c.paths[i].abandoned { c.spaces[si].ack_at = .Some(now) }
+            let newest = c.spaces[si].newest == .Some(p.number)
+            let counts = !probing || (c.multipath && !c.nat.on)
+            let allowed = c.side == .Server && c.config.allow_migration && c.confirmed && !c.paths[i].abandoned
+            if newest && counts && allowed && c.paths[i].reach.remote != from { c.migrate(now, i, from) }
+        }
+    }
+    true
+}
+
+/// Notes what an authentic packet proves, whatever it says.
+priv fn Connection.on_authentic(mut c: Connection, now: u64, from: Route, head: PacketHead, level: Level, id: u32) {
+    c.active_at = now
+    c.sending_counts = true
+    c.alive_at = now
+    if c.path_index(id) is .Some(i) {
+        c.paths[i].active_at = now
+        c.paths[i].sending_counts = true
+        c.paths[i].alive_at = now
+        if c.side == .Client && c.phase == .Handshaking && c.paths[i].reach.remote != from { c.paths[i].reach.remote = from }
+        if c.side == .Server && level == .Handshake {
+            // Only someone who received our keys at this address could have sent this.
+            c.paths[i].reach.validated = true
+            c.drop_level(.Initial)
+        }
+    }
+    if c.side == .Client {
+        if level == .Handshake { c.server_may_move = false }
+        if c.peer_cid.is_none() && head.kind != .OneRtt {
+            c.peer_cid = .Some(head.scid)
+            let cid = head.scid
+            let _ = c.remote_cids.modify(0) { mut r => r.active.cid = cid }
+        }
+    }
+}
+
+/// Finishes with an encryption level: its keys, its packets, its handshake bytes.
+fn Connection.drop_level(mut c: Connection, level: Level) {
+    match level {
+        .Initial => { c.initial = .None }
+        .Handshake => { c.handshake = .None }
+        _ => return
+    }
+    let slot = crypto_slot(level)
+    c.crypto_out[slot] = SendBuffer.new()
+    c.crypto_in[slot] = Assembler.new()
+    if c.space_index(level, 0) is .Some(si) {
+        while c.spaces[si].sent.pop_first() is .Some(entry) { c.leave_flight(0, entry.1.size, entry.1.epoch) }
+        let _ = c.spaces.try_remove(si)
+    }
+    if c.path_index(0) is .Some(i) { c.paths[i].pto_count = 0 }
+}
+
+/// The server wants proof of our address before it commits to anything.
+priv fn Connection.on_retry(mut c: Connection, datagram: [u8], head: PacketHead) fails { TransportError } {
+    if c.side == .Server || c.peer_cid.is_some() || c.retry_cid.is_some() || head.token.is_empty() { return }
+    let tag = retry_tag(c.original_dcid.to_vec(), datagram[head.start..head.number_at]) catch {
+        _ => fail internal("could not check a Retry packet")
+    }
+    if tag.view_of() != datagram[head.number_at..head.end] { return }
+    c.retry_cid = .Some(head.scid)
+    c.token = head.token.clone()
+    let cid = head.scid
+    let _ = c.remote_cids.modify(0) { mut r => r.active.cid = cid }
+    c.initial = .Some(initial_keys(.Client, cid)?)
+    c.crypto_out[0].rewind()
+    if c.space_index(.Initial, 0) is .Some(si) {
+        while c.spaces[si].sent.pop_first() is .Some(entry) { c.leave_flight(0, entry.1.size, entry.1.epoch) }
+    }
+    if c.space_index(.OneRtt, 0) is .Some(si) {
+        while c.spaces[si].sent.pop_first() is .Some(entry) {
+            c.leave_flight(0, entry.1.size, entry.1.epoch)
+            for f in entry.1.frames { c.requeue(f, .OneRtt) }
+        }
+    }
+}
+
+priv fn Connection.on_version_negotiation(mut c: Connection, datagram: [u8], head: PacketHead) {
+    if c.side == .Server || c.peer_cid.is_some() || c.phase != .Handshaking { return }
+    let at = head.number_at
+    while at + 4 <= datagram.len() {
+        // A list that includes our version cannot be a genuine answer to it.
+        if std.bytes.load_u32_be(datagram, at) == VERSION_1 { return }
+        at += 4
+    }
+    c.die(.VersionMismatch)
+}
+
+/// The peer's address on a path changed: follow it, but trust the new one no further than it proves.
+priv fn Connection.migrate(mut c: Connection, now: u64, i: u64, to: Route) {
+    let old_pto = c.pto(i, .OneRtt)
+    let reach = new_reach(c.config, to, c.next_epoch, c.peer.max_udp_payload)
+    c.next_epoch += 1
+    reach.peer_chose = true
+    reach.want_challenge = true
+    let old = std.mem.replace(mut c.paths[i].reach, move reach)
+    let was = old.remote
+    if same_host(was, to) {
+        // Most likely the NAT merely picked another port, and the path is what it was.
+        c.paths[i].reach.rtt = old.rtt
+        c.paths[i].reach.congestion = old.congestion.clone()
+        c.paths[i].reach.mtu = old.mtu.clone()
+    }
+    c.paths[i].want_report = c.reports()
+    if c.paths[i].before.is_none() {
+        c.paths[i].before = .Some(move old)
+        c.paths[i].ask_old = .Some(was)
+    }
+    c.paths[i].prove_by = .Some(now + 3 * std.num.max(c.pto(i, .OneRtt), old_pto))
+    c.rotate_cid(c.paths[i].id)
+}
+
+priv fn same_host(a: Route, b: Route) -> bool {
+    if a is .Ip(x) { if b is .Ip(y) { return !x.is_v6() && x.same_ip(y) } }
+    false
+}
+
+priv fn Connection.need_multipath(c: Connection) fails { TransportError } {
+    if !c.multipath { fail violation("multipath was not negotiated") }
+}
+
+/// The path a CID frame speaks of, or `.None` if that path is over.
+priv fn Connection.cid_path(c: Connection, named: Option<u32>) -> Option<u32> fails { TransportError } {
+    if named.is_some() { c.need_multipath()? }
+    let id = named ?? 0
+    if id > c.max_path { fail violation("path number above the limit") }
+    if c.retired_paths.contains(id.to_u64()) { .None } else { .Some(id) }
+}
+
+priv fn Connection.on_frame(
+    mut c: Connection, now: u64, from: Route, level: Level, here: u32, move f: Frame, key: iroh.base.SecretKey, mut vault: TicketVault
+) fails { TransportError } {
+    match move f {
+        // Blocked notices tell us only that a limit works.
+        .Padding | .Ping | .DataBlocked(_) | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {}
+        .Ack(a) => c.on_ack(now, level, a)?
+        .Crypto { offset, data } => c.on_crypto(now, level, offset, data, key, mut vault)?
+        .ResetStream { id, code, final_size } => c.streams.on_reset(id, code, final_size)?
+        .StopSending { id, code } => c.streams.on_stop(id, code)?
+        .Stream { id, offset, fin, data } => c.streams.on_stream(id, offset, data, fin)?
+        .MaxData(v) => c.streams.on_max_data(v)
+        .MaxStreamData { id, max } => c.streams.on_max_stream_data(id, max)?
+        .MaxStreams { dir, max } => c.streams.on_max_streams(dir, max)?
+        .NewToken(token) => {
+            if c.side == .Server { fail violation("client issued an address token") }
+            if token.is_empty() { fail TransportError.new(.FrameEncoding, "empty address token") }
+            c.events.push(.AddressToken(move token))
+        }
+        .NewCid(n) => c.on_new_cid(now, n)?
+        .RetireCid { path, seq } => c.on_retire_cid(path, seq)?
+        .PathChallenge(token) => {
+            if c.path_index(here) is .Some(i) {
+                if !c.paths[i].abandoned && c.paths[i].answers.len() < 8 {
+                    c.paths[i].answers.push((token, from))
+                    if c.paths[i].reach.remote == from {
+                        if c.space_index(.OneRtt, here) is .Some(si) {
+                            if c.peer.min_ack_delay_us.is_some() { c.spaces[si].want_immediate_ack = true } else { c.spaces[si].want_ping = true }
+                        }
+                    }
+                }
+            }
+        }
+        .PathResponse(token) => c.on_path_response(now, here, token, from)
+        .Close { code, frame, reason } => {
+            c.start_draining(now, .RemoteTransport { code: TransportCode.from_u64(code), reason: move reason })
+        }
+        .AppClose { code, reason } => c.start_draining(now, .Remote { code, reason: move reason })
+        .HandshakeDone => {
+            if c.side == .Server { fail violation("client confirmed the handshake") }
+            c.confirmed = true
+            c.server_knows_us = true
+            c.drop_level(.Handshake)
+        }
+        .Datagram(data) => c.on_datagram(move data)?
+        .ImmediateAck => {
+            for i in 0..c.spaces.len() { if c.spaces[i].owed > 0 || c.spaces[i].path == here { c.spaces[i].ack_at = .Some(now) } }
+        }
+        .AckFrequency { seq, threshold, max_delay_us, reordering } => {
+            if max_delay_us < MILLIS { fail violation("asks for acknowledgements sooner than we can") }
+            let news = if c.policy.seq is .Some(last) { seq > last } else { true }
+            if news { c.policy = AckPolicy { seq: .Some(seq), threshold, max_delay: max_delay_us, reordering } }
+        }
+        .ObservedAddr { seq, addr } => {
+            if !(c.mine.wants_addresses && c.peer.reports_addresses) { fail violation("address reports were not negotiated") }
+            if c.path_index(here) is .Some(i) {
+                let news = if c.paths[i].observed_seq is .Some(last) { seq > last } else { true }
+                if news {
+                    let changed = c.paths[i].observed != .Some(addr)
+                    c.paths[i].observed_seq = .Some(seq)
+                    c.paths[i].observed = .Some(addr)
+                    if changed && c.paths[i].announced { c.events.push(.ObservedAddr { path: here, addr }) }
+                }
+            }
+        }
+        .PathAbandon { path, code } => c.on_path_abandon(now, path, code)?
+        .PathStatus { path, seq, backup } => {
+            c.need_multipath()?
+            if c.path_index(path) is .Some(i) {
+                let news = if c.paths[i].peer_status_seq is .Some(last) { seq > last } else { true }
+                if news {
+                    c.paths[i].peer_status_seq = .Some(seq)
+                    if c.paths[i].peer_backup != backup {
+                        c.paths[i].peer_backup = backup
+                        c.events.push(.PeerPathStatus { path, backup })
+                    }
+                }
+            }
+        }
+        .MaxPathId(max) => {
+            c.need_multipath()?
+            if max > c.peer_max_path {
+                c.peer_max_path = max
+                c.issue_path_cids()
+                c.open_answered(now)
+            }
+        }
+        .PathsBlocked(max) => {
+            c.need_multipath()?
+            if max > c.max_path { fail violation("blocked at a path limit we never set") }
+        }
+        .PathCidsBlocked { path, next_seq } => {
+            c.need_multipath()?
+            if path > c.max_path { fail violation("path number above the limit") }
+            if c.local_cids.get_view(path) is .Some(l) {
+                if next_seq > l.next_seq { fail violation("blocked on an ID we never issued") }
+            }
+        }
+        .AddAddress { seq, addr } => {
+            c.need_nat(.Client)?
+            if c.nat.add_remote(seq, addr) { c.events.push(.NatAddressAdded(addr)) }
+        }
+        .RemoveAddress { seq } => {
+            c.need_nat(.Client)?
+            if c.nat.remove_remote(seq) is .Some(addr) { c.events.push(.NatAddressRemoved(addr)) }
+        }
+        .ReachOut { round, addr } => {
+            c.need_nat(.Server)?
+            c.nat.on_reach_out(now, c.config.initial_rtt, round, addr)
+        }
+    }
+}
+
+priv fn Connection.need_nat(c: Connection, side: Side) fails { TransportError } {
+    if !c.nat.on { fail violation("NAT traversal was not negotiated") }
+    if c.side != side { fail violation("NAT traversal frame for the other side") }
+}
+
+priv fn Connection.on_datagram(mut c: Connection, move data: Vec<u8>) fails { TransportError } {
+    let .Some(cap) = c.config.datagram_receive_buffer else { fail violation("datagrams are not accepted") }
+    if data.len() > (c.mine.max_datagram ?? 0) { fail violation("datagram above the limit") }
+    let was_empty = c.inbox.is_empty()
+    while c.inbox_bytes + data.len() > cap {
+        // Nobody is reading, and the newest is worth the most.
+        let .Some(old) = c.inbox.pop_front() else { break }
+        c.inbox_bytes -= old.len()
+    }
+    c.inbox_bytes += data.len()
+    c.inbox.push_back(move data)
+    if was_empty { c.events.push(.DatagramArrived) }
+}
+
+priv fn Connection.on_new_cid(mut c: Connection, now: u64, n: NewCidFrame) fails { TransportError } {
+    let .Some(id) = c.cid_path(n.path)? else { return }
+    let new = RemoteCid { seq: n.seq, cid: n.cid, token: .Some(n.token) }
+    let .Some(r) = c.remote_cids.remove(id) else {
+        c.remote_cids.insert(id, remote_cids(new))
+        c.open_answered(now)
+        return
+    }
+    let before = r.active.token
+    let retired = r.add(new, n.retire_before)?
+    let after = r.active.token
+    c.remote_cids.insert(id, move r)
+    for seq in retired { c.control.push(.RetireCid { path: c.path_label(id), seq }) }
+    if before != after && c.path_index(id).is_some() {
+        if before is .Some(t) { c.notes.push(.DropReset(t)) }
+        if after is .Some(t) { c.notes.push(.AddReset(t)) }
+    }
+}
+
+priv fn Connection.on_retire_cid(mut c: Connection, named: Option<u32>, seq: u64) fails { TransportError } {
+    let .Some(id) = c.cid_path(named)? else { return }
+    let old: Option<Cid> = .None
+    let issued = false
+    let _ = c.local_cids.modify(id) { mut l =>
+        issued = seq < l.next_seq
+        old = l.live.remove(seq)
+    }
+    if !issued { fail violation("retires an ID we never issued") }
+    if old is .Some(cid) {
+        c.drop_local_cid(cid)
+        c.issue_cid(id)
+    }
+}
+
+priv fn Connection.on_path_response(mut c: Connection, now: u64, id: u32, token: u64, from: Route) {
+    if from is .Ip(addr) {
+        if c.nat.on && c.nat.on_response(token, addr) {
+            c.open_answered(now)
+            return
+        }
+    }
+    let .Some(i) = c.path_index(id) else { return }
+    if c.paths[i].abandoned || c.paths[i].reach.remote != from { return }
+    let .Some(asked) = c.paths[i].reach.asked.find({ a => a.token == token }) else { return }
+    c.paths[i].reach.validated = true
+    if !c.paths[i].reach.rtt.measured { c.paths[i].reach.rtt.sample(std.num.max(now - asked.at, 1), 0) }
+    c.paths[i].reach.asked = []
+    c.paths[i].reach.ask_at = .None
+    c.paths[i].reach.ask_tries = 0
+    c.paths[i].reach.want_challenge = false
+    c.paths[i].prove_by = .None
+    c.paths[i].before = .None
+    c.announce(i)
+}
+
+priv fn Connection.announce(mut c: Connection, i: u64) {
+    if c.paths[i].announced { return }
+    c.paths[i].announced = true
+    c.events.push(.PathOpened(c.paths[i].id))
+    if c.paths[i].observed is .Some(addr) { c.events.push(.ObservedAddr { path: c.paths[i].id, addr }) }
+}
+
+priv fn Connection.on_path_abandon(mut c: Connection, now: u64, id: u32, code: u64) fails { TransportError } {
+    c.need_multipath()?
+    let .Some(i) = c.path_index(id) else { return }
+    if !c.paths[i].abandoned {
+        c.abandon(i, .Peer(code))
+        if !c.paths.any({ p => !p.abandoned }) {
+            // Nothing left. Allow time to open a replacement before giving up on the connection.
+            c.no_path_at = .Some(now + 3 * (Rtt.assume(c.config.initial_rtt).pto_base() + c.peer_ack_delay()))
+        }
+    }
+    if c.paths[i].drain_at.is_some() { return }
+    c.paths[i].drain_at = .Some(now + 3 * c.pto(i, .OneRtt))
+    // Numbers are never reused, so each path that ends makes room for a new number.
+    c.max_path += 1
+    c.control.retain { f => !(f is .MaxPathId(_)) }
+    c.control.push(.MaxPathId(c.max_path))
+    c.issue_path_cids()
+}
+
+// The handshake.
+
+priv fn Connection.on_crypto(
+    mut c: Connection, now: u64, level: Level, offset: u64, data: [u8], key: iroh.base.SecretKey, mut vault: TicketVault
+) fails { TransportError } {
+    let slot = crypto_slot(level)
+    if offset + data.len() > c.crypto_in[slot].read_at + CRYPTO_BUFFER {
+        fail TransportError.new(.CryptoBufferExceeded, "too much handshake data out of order")
+    }
+    c.crypto_in[slot].insert(offset, data.to_vec())
+    let ready = c.crypto_in[slot].read(CRYPTO_BUFFER)
+    if ready.is_empty() { return }
+    c.tls.read(level, ready, key, mut vault, now / MILLIS) catch {
+        TlsError { alert, why } => fail TransportError.new(.Crypto(alert), why)
+    }
+    c.pump_tls(now)?
+}
+
+/// Carries out what the handshake decided.
+fn Connection.pump_tls(mut c: Connection, now: u64) fails { TransportError } {
+    for output in move c.tls.take_outputs() {
+        match move output {
+            .Send { level, bytes } => c.crypto_out[crypto_slot(level)].data.push_bytes(bytes)
+            .Keys { level, suite, read, write } => c.install_keys(level, suite, read, write)?
+            .PeerParams(raw) => c.on_params(raw)?
+            .EarlyData { accepted } => if accepted { c.early_state = .Accepted } else { c.refuse_early() }
+            .Complete => c.on_complete(now)
+            .Resumable(ticket) => c.events.push(.Resumable(move ticket))
+        }
+    }
+}
+
+priv fn Connection.install_keys(mut c: Connection, level: Level, suite: Suite, read: Option<Vec<u8>>, write: Option<Vec<u8>>)
+    fails { TransportError }
+{
+    if level == .ZeroRtt {
+        let secret = if read is .Some(r) { r.clone() } else if write is .Some(w) { w.clone() } else { return }
+        c.early = .Some(direction_keys(suite, secret)?)
+        c.early_state = if c.side == .Client { .Offered } else { .Accepted }
+        return
+    }
+    let .Some(r) = read else { fail internal("missing read secret") }
+    let .Some(w) = write else { fail internal("missing write secret") }
+    if level == .Handshake {
+        c.handshake = .Some(LevelKeys { read: direction_keys(suite, r)?, write: direction_keys(suite, w)? })
+    } else {
+        c.app = .Some(app_keys(suite, r, w)?)
+        // Early data has done its job once real keys exist. A server still reads what is in flight.
+        if c.side == .Client { c.early = .None }
+    }
+}
+
+/// The server took none of our early data, so nothing that was sent ever happened.
+priv fn Connection.refuse_early(mut c: Connection) {
+    c.early_state = .Refused
+    c.early = .None
+    if c.space_index(.OneRtt, 0) is .Some(si) {
+        while c.spaces[si].sent.pop_first() is .Some(entry) { c.leave_flight(0, entry.1.size, entry.1.epoch) }
+    }
+    c.streams.forget_early()
+    c.events.push(.EarlyDataRefused)
+}
+
+/// Checks and applies what the peer told us about itself.
+priv fn Connection.on_params(mut c: Connection, raw: [u8]) fails { TransportError } {
+    let from: Side = if c.side == .Client { .Server } else { .Client }
+    let p = TransportParams.decode(from, raw)?
+    // The handshake vouches for the IDs in the clear-text headers, so nobody can have swapped them.
+    let honest = p.initial_scid == c.peer_cid && (
+        c.side == .Server || (p.original_dcid == .Some(c.original_dcid) && p.retry_scid == c.retry_cid)
+    )
+    if !honest { fail TransportError.new(.TransportParameter, "connection IDs do not match the handshake") }
+    if c.early_state == .Accepted && c.side == .Client {
+        let old = c.peer.clone()
+        let shrunk = p.max_data < old.max_data || p.streams_bidi < old.streams_bidi || p.streams_uni < old.streams_uni
+            || p.stream_data_bidi_local < old.stream_data_bidi_local || p.stream_data_bidi_remote < old.stream_data_bidi_remote
+            || p.stream_data_uni < old.stream_data_uni
+        if shrunk { fail violation("server took early data but lowered its limits") }
+    }
+    c.streams.set_peer_params(p)
+    c.idle_timeout = shorter(c.config.idle_timeout, if p.idle_timeout_ms == 0 { .None } else { .Some(p.idle_timeout_ms * MILLIS) })
+    for i in 0..c.paths.len() { c.paths[i].reach.mtu.peer_max = p.max_udp_payload }
+    if p.reset_token is .Some(token) {
+        let _ = c.remote_cids.modify(0) { mut r => r.active.token = .Some(token) }
+        c.notes.push(.AddReset(token))
+    }
+    if c.mine.max_path_id.is_some() {
+        if p.max_path_id is .Some(max) {
+            c.multipath = true
+            c.peer_max_path = max
+        }
+    }
+    if c.multipath {
+        if c.mine.nat_addresses is .Some(ours) {
+            if p.nat_addresses is .Some(theirs) {
+                c.nat.on = true
+                c.nat.max_local = theirs.to_u64()
+                c.nat.max_remote = ours.to_u64()
+            }
+        }
+    }
+    c.peer = move p
+    c.peer_known = true
+}
+
+priv fn shorter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) { if b is .Some(y) { return .Some(std.num.min(x, y)) } }
+    if a.is_some() { a } else { b }
+}
+
+/// Both sides are proven.
+priv fn Connection.on_complete(mut c: Connection, now: u64) {
+    c.phase = .Established
+    c.events.push(.Connected)
+    if c.path_index(0) is .Some(i) {
+        c.paths[i].reach.validated = true
+        c.paths[i].want_report = c.reports()
+        c.announce(i)
+    }
+    if c.side == .Server {
+        // The client's part is over, so what remains of the handshake is only our word that it is done.
+        c.confirmed = true
+        c.control.push(.HandshakeDone)
+        c.drop_level(.Handshake)
+        // Early data still on its way stays readable for a while.
+        if c.early.is_some() { c.drop_old_key_at = .Some(now + 3 * c.longest_pto()) }
+    }
+    for _ in 1..std.num.min(c.peer.cid_limit, LOCAL_CID_LIMIT) { c.issue_cid(0) }
+    c.issue_path_cids()
+}

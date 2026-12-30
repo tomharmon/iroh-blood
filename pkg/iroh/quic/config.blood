@@ -1,0 +1,78 @@
+namespace iroh.quic
+
+/// Where a datagram goes to or came from.
+///
+/// QUIC itself only ever compares routes. Relays and custom transports are reached through a
+/// number their transport chose, so the engine needs to know nothing about them.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Route {
+    Ip(iroh.base.IpPort)
+    Handle(u64)
+}
+
+impl Show for Route {
+    fn show(r: Route, mut out: str) {
+        match r {
+            .Ip(addr) => out.push(std.text.show(addr))
+            .Handle(n) => out.push("#$n")
+        }
+    }
+}
+
+/// How a connection behaves. The defaults are iroh's: many paths, NAT traversal, and keep-alives
+/// frequent enough to hold a NAT mapping open. All times are microseconds.
+pub struct QuicConfig {
+    pub streams: StreamLimits = StreamLimits {}
+    /// Silence that ends the connection. The shorter of the two sides' wishes applies.
+    pub idle_timeout: Option<u64> = .Some(30_000_000)
+    pub keep_alive: Option<u64> = .Some(5_000_000)
+    /// Silence that ends one path of a multipath connection.
+    pub path_idle_timeout: Option<u64> = .Some(15_000_000)
+    pub path_keep_alive: Option<u64> = .Some(5_000_000)
+    /// How many paths may be open at once; `.None` turns multipath off.
+    pub max_paths: Option<u32> = .Some(8)
+    /// How many candidate addresses to track for NAT traversal, which also needs multipath.
+    pub nat_addresses: Option<u8> = .Some(32)
+    pub initial_rtt: u64 = 333_000
+    pub mtu: Option<MtuOptions> = .Some(MtuOptions {})
+    pub congestion: CongestionAlgorithm = .Cubic
+    /// Bytes of unread datagrams to hold; `.None` refuses datagrams.
+    pub datagram_receive_buffer: Option<u64> = .Some(1_250_000)
+    pub datagram_send_buffer: u64 = 1_048_576
+    /// Tell the peer which address we see it at.
+    pub report_addresses: bool = false
+    /// Ask the peer which address it sees us at.
+    pub learn_addresses: bool = false
+    /// Whether a client's address may change under a running connection.
+    pub allow_migration: bool = true
+}
+
+/// How many handshake bytes may wait for a gap to fill.
+priv const CRYPTO_BUFFER: u64 = 16_384
+
+/// Connection IDs we keep in reserve per path.
+priv const REMOTE_CID_LIMIT: u64 = 5
+
+/// The most connection IDs we hand out per path, however many the peer would take.
+priv const LOCAL_CID_LIMIT: u64 = 12
+
+/// What we tell the peer about ourselves.
+priv fn local_params(c: QuicConfig) -> TransportParams {
+    TransportParams {
+        idle_timeout_ms: (c.idle_timeout ?? 0) / MILLIS
+        max_data: std.num.min(c.streams.receive_window, VARINT_MAX)
+        stream_data_bidi_local: c.streams.stream_window
+        stream_data_bidi_remote: c.streams.stream_window
+        stream_data_uni: c.streams.stream_window
+        streams_bidi: c.streams.max_bidi
+        streams_uni: c.streams.max_uni
+        cid_limit: REMOTE_CID_LIMIT
+        no_migration: !c.allow_migration
+        max_datagram: if c.datagram_receive_buffer is .Some(n) { .Some(std.num.min(n, 65535)) } else { .None }
+        min_ack_delay_us: .Some(MILLIS)
+        reports_addresses: c.report_addresses
+        wants_addresses: c.learn_addresses
+        max_path_id: if c.max_paths is .Some(n) { .Some(std.num.max(n, 1) - 1) } else { .None }
+        nat_addresses: if c.max_paths.is_some() { c.nat_addresses } else { .None }
+    }
+}

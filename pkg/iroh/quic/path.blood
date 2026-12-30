@@ -1,0 +1,232 @@
+namespace iroh.quic
+
+/// A packet we sent and have not heard about.
+struct SentPacket {
+    at: u64
+    size: u64
+    /// The path generation it was sent in; later ones do not count it as in flight.
+    epoch: u64
+    early: bool
+    probe: bool
+    frames: Vec<SentFrame>
+}
+
+/// One packet number sequence: Initial, Handshake, or the application data of one path.
+struct Space {
+    level: Level
+    path: u32
+    next: u64
+    /// The largest of our packets the peer acknowledged.
+    acked: Option<u64>
+    sent: std.BTreeMap<u64, SentPacket>
+    /// The packets the last congestion event blamed. If all of them turn up, it was a mistake.
+    blamed: RangeSet
+    loss_at: Option<u64>
+    last_eliciting: u64
+    /// Probes owed because acknowledgements stopped coming.
+    probes: u64
+    want_ping: bool
+    want_immediate_ack: bool
+
+    /// Everything that arrived, to recognise repeats, and the part not known to be acknowledged.
+    seen: RangeSet
+    to_ack: RangeSet
+    newest: Option<u64>
+    newest_at: u64
+    /// Packets that call for an acknowledgement since we last sent one.
+    owed: u64
+    ack_at: Option<u64>
+}
+
+priv fn new_space(level: Level, path: u32) -> Space {
+    Space {
+        level, path, next: 0, acked: .None, sent: std.BTreeMap.new(), blamed: RangeSet.new(), loss_at: .None
+        last_eliciting: 0, probes: 0, want_ping: false, want_immediate_ack: false, seen: RangeSet.new()
+        to_ack: RangeSet.new(), newest: .None, newest_at: 0, owed: 0, ack_at: .None
+    }
+}
+
+/// Runs of packet numbers remembered. Anything older than them all counts as a repeat.
+priv const SEEN_RUNS: u64 = 64
+
+fn Space.is_repeat(s: Space, number: u64) -> bool {
+    s.seen.contains(number) || (s.seen.pieces() >= SEEN_RUNS && number < s.seen.at(0).start)
+}
+
+/// What the peer asked of our acknowledgements (the ACK frequency extension), or the defaults.
+@derive(Copy)
+struct AckPolicy {
+    seq: Option<u64>
+    /// Packets that may arrive before we must acknowledge.
+    threshold: u64
+    max_delay: u64
+    /// How far out of order a packet must be to call for an immediate acknowledgement.
+    reordering: u64
+}
+
+priv const DEFAULT_ACK_POLICY: AckPolicy = AckPolicy { seq: .None, threshold: 1, max_delay: 25_000, reordering: 1 }
+
+/// Notes a packet that decrypted.
+fn Space.on_arrival(mut s: Space, now: u64, number: u64, eliciting: bool, policy: AckPolicy) {
+    let run = Run { start: number, end: number + 1 }
+    let _ = s.seen.insert(run)
+    s.seen.keep_newest(SEEN_RUNS)
+    let _ = s.to_ack.insert(run)
+    s.to_ack.keep_newest(SEEN_RUNS)
+    let expected = if s.newest is .Some(n) { n + 1 } else { 0 }
+    if s.newest.is_none() || number >= expected {
+        s.newest = .Some(number)
+        s.newest_at = now
+    }
+    if !eliciting { return }
+    s.owed += 1
+    let gap = if number > expected { number - expected } else { expected - number }
+    let odd = policy.reordering > 0 && gap >= policy.reordering && expected > 0
+    let urgent = s.level != .OneRtt || odd || s.owed > policy.threshold
+    let due = if urgent { now } else { now + policy.max_delay }
+    s.ack_at = .Some(std.num.min(s.ack_at ?? due, due))
+}
+
+/// The acknowledgement to send now, newest runs first.
+fn Space.ack_frame(s: Space, now: u64, path: Option<u32>) -> Option<AckFrame> {
+    if s.to_ack.is_empty() { return .None }
+    let spans: Vec<Span> = []
+    let i = s.to_ack.pieces()
+    while i > 0 && spans.len() < 32 {
+        i -= 1
+        let run = s.to_ack.at(i)
+        spans.push(Span { first: run.start, last: run.end - 1 })
+    }
+    // Our delay exponent is the default, which counts in units of 8 microseconds.
+    .Some(AckFrame { path, delay: (now - std.num.min(now, s.newest_at)) / 8, spans: move spans, ecn: .None })
+}
+
+fn Space.ack_sent(mut s: Space) {
+    s.owed = 0
+    s.ack_at = .None
+}
+
+/// Whether, and why, a path is no longer in use.
+@derive(Copy, Eq, Show)
+pub enum AbandonReason {
+    /// `close_path` was called, with this code.
+    Closed(u64)
+    /// The peer closed it, with this code.
+    Peer(u64)
+    /// Nothing arrived for too long.
+    TimedOut
+    /// The network it ran over went away.
+    NetworkChanged
+}
+
+@derive(Copy)
+struct Challenge {
+    token: u64
+    at: u64
+}
+
+/// The parts of a path that belong to its remote address, replaced together when that changes.
+struct Reach {
+    remote: Route
+    /// The peer proved it receives at this address.
+    validated: bool
+    /// Bytes in and out, for the limit on what an unproven address may be sent.
+    received: u64
+    sent: u64
+    /// The peer chose this address, so the limit applies.
+    peer_chose: bool
+    rtt: Rtt
+    congestion: Congestion
+    pacer: Pacer
+    mtu: MtuSearch
+    in_flight: u64
+    epoch: u64
+    /// Sending stopped for want of data, not of permission.
+    app_limited: bool
+    want_challenge: bool
+    asked: Vec<Challenge>
+    /// When to ask again.
+    ask_at: Option<u64>
+    ask_tries: u64
+}
+
+struct Path {
+    id: u32
+    reach: Reach
+    /// Where the path was before the peer moved, until the new address is proven.
+    before: Option<Reach>
+    prove_by: Option<u64>
+    /// Ask the old address too whether the move was genuine.
+    ask_old: Option<Route>
+    /// The application knows this path exists.
+    announced: bool
+    abandoned: bool
+    drain_at: Option<u64>
+    /// Challenges to answer, with where each came from.
+    answers: Vec<(u64, Route)>
+    pto_count: u64
+    last_sent: u64
+    pace_at: Option<u64>
+    idle_timeout: Option<u64>
+    keep_alive: Option<u64>
+    /// Last sign of life, for idleness.
+    active_at: u64
+    /// Whether sending may count as a sign of life: once per packet received.
+    sending_counts: bool
+    alive_at: u64
+    backup: bool
+    status_seq: u64
+    want_status: bool
+    peer_backup: bool
+    peer_status_seq: Option<u64>
+    /// Tell the peer its address as seen on this path.
+    want_report: bool
+    observed: Option<iroh.base.IpPort>
+    observed_seq: Option<u64>
+    stats: PathStats
+}
+
+pub struct PathStats {
+    pub sent_datagrams: u64 = 0
+    pub sent_bytes: u64 = 0
+    pub received_datagrams: u64 = 0
+    pub received_bytes: u64 = 0
+    pub lost_packets: u64 = 0
+    pub lost_bytes: u64 = 0
+    pub congestion_events: u64 = 0
+    /// Smoothed round-trip time in microseconds.
+    pub rtt: u64 = 0
+    pub congestion_window: u64 = 0
+    pub mtu: u64 = 0
+}
+
+priv fn new_reach(config: QuicConfig, remote: Route, epoch: u64, peer_max: u64) -> Reach {
+    Reach {
+        remote, validated: false, received: 0, sent: 0, peer_chose: false, rtt: Rtt.assume(config.initial_rtt)
+        congestion: Congestion.new(config.congestion, MIN_MTU)
+        pacer: Pacer { tokens: 10 * MIN_MTU, refilled: 0 }
+        mtu: MtuSearch.new(config.mtu ?? MtuOptions { upper: MIN_MTU }, peer_max)
+        in_flight: 0, epoch, app_limited: false, want_challenge: false, asked: [], ask_at: .None, ask_tries: 0
+    }
+}
+
+priv fn new_path(config: QuicConfig, id: u32, now: u64, move reach: Reach) -> Path {
+    Path {
+        id, reach: move reach, before: .None, prove_by: .None, ask_old: .None, announced: false, abandoned: false, drain_at: .None
+        answers: [], pto_count: 0, last_sent: now, pace_at: .None, idle_timeout: config.path_idle_timeout
+        keep_alive: config.path_keep_alive, active_at: now, sending_counts: true, alive_at: now, backup: false
+        status_seq: 0, want_status: false, peer_backup: false, peer_status_seq: .None, want_report: false
+        observed: .None, observed_seq: .None, stats: PathStats {}
+    }
+}
+
+/// Bytes that may still go to an address nobody has proven.
+fn Reach.allowance(r: Reach) -> u64 {
+    if r.validated || !r.peer_chose { return std.u64.MAX }
+    let cap = 3 * r.received
+    cap - std.num.min(cap, r.sent)
+}
+
+fn Path.snapshot(p: Path) -> PathStats {
+    PathStats { rtt: p.reach.rtt.get(), congestion_window: p.reach.congestion.window(), mtu: p.reach.mtu.current, ..p.stats }
+}

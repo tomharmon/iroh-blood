@@ -1,0 +1,836 @@
+namespace iroh.quic
+
+// One QUIC connection as a pure state machine.
+//
+// It performs no I/O and reads no clock. Feed it datagrams with `receive`, send what
+// `next_transmit` returns, call `on_timeout` when `next_timeout` comes due, and look at `take_events`
+// after each. Given the same seed, inputs and times it always does the same thing, which is what lets
+// the tests run whole networks in memory.
+//
+// The engine spans four files: this one holds the state and what the application may ask for,
+// `receive.blood` what arrives, `transmit.blood` what leaves, and `loss.blood` what went missing.
+
+/// Why a connection ended.
+@derive(Eq)
+pub enum CloseReason {
+    /// Our application closed it.
+    Local { code: u64, reason: Vec<u8> }
+    /// The peer's application closed it.
+    Remote { code: u64, reason: Vec<u8> }
+    /// The peer's QUIC gave up on it.
+    RemoteTransport { code: TransportCode, reason: Vec<u8> }
+    /// Our QUIC gave up on it.
+    Transport(TransportError)
+    /// Nothing was heard for too long.
+    TimedOut
+    /// The peer has forgotten the connection.
+    Reset
+    /// The peer speaks no version of QUIC that we do.
+    VersionMismatch
+}
+
+impl Show for CloseReason {
+    fn show(r: CloseReason, mut out: str) {
+        match r {
+            .Local { code, reason } => out.push("closed locally with code $code")
+            .Remote { code, reason } => {
+                out.push("closed by peer with code $code")
+                let text = try std.text.from_utf8_slice(reason)
+                if text is .Ok(t) { if !t.is_empty() { out.push(": $t") } }
+            }
+            .RemoteTransport { code, reason } => out.push("aborted by peer: $code")
+            .Transport(e) => out.push("aborted: ${e.why} (${e.code})")
+            .TimedOut => out.push("timed out")
+            .Reset => out.push("reset by peer")
+            .VersionMismatch => out.push("peer speaks no common QUIC version")
+        }
+    }
+}
+
+/// Something the application may care about.
+pub enum Event {
+    /// The handshake is done: `peer` is proven and data flows freely.
+    Connected
+    /// The server refused our early data. Every stream opened so far is gone.
+    EarlyDataRefused
+    Stream(StreamEvent)
+    /// `receive_datagram` has something.
+    DatagramArrived
+    /// A datagram that did not fit before may fit now.
+    DatagramRoom
+    /// Good for a faster start next time.
+    Resumable(Ticket)
+    /// Proof of our address, to present to this server next time.
+    AddressToken(Vec<u8>)
+    PathOpened(u32)
+    PathAbandoned { path: u32, reason: AbandonReason }
+    /// The path is gone for good; these are its final numbers.
+    PathClosed { path: u32, stats: PathStats }
+    /// The peer prefers, or stopped preferring, other paths over this one.
+    PeerPathStatus { path: u32, backup: bool }
+    /// The address the peer sees us at.
+    ObservedAddr { path: u32, addr: iroh.base.IpPort }
+    /// The server can, or no longer can, be reached at this address.
+    NatAddressAdded(iroh.base.IpPort)
+    NatAddressRemoved(iroh.base.IpPort)
+    Closed(CloseReason)
+}
+
+/// How the endpoint must route datagrams to this connection.
+@derive(Copy, Eq)
+pub enum RouteNote {
+    AddCid(Cid)
+    DropCid(Cid)
+    /// A datagram ending in this token means the peer lost the connection.
+    AddReset(ResetToken)
+    DropReset(ResetToken)
+    /// The connection needs nothing more.
+    Drained
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Handshaking, Established, Closing, Draining, Drained }
+
+@derive(Copy, Eq)
+priv enum EarlyData { Unused, Offered, Accepted, Refused }
+
+@derive(Copy)
+priv struct CidOwner {
+    path: u32
+    seq: u64
+}
+
+pub struct Connection {
+    priv side: Side
+    priv config: QuicConfig
+    priv rng: Drbg
+    priv reset_key: [u8; 32]
+    priv tls: Tls
+    priv phase: Phase
+    /// The handshake is known to be complete on both sides.
+    priv confirmed: bool
+    priv closed: Option<CloseReason>
+    priv close_frame: Frame
+    priv close_due: bool
+    priv close_at: Option<u64>
+
+    priv initial: Option<LevelKeys>
+    priv handshake: Option<LevelKeys>
+    /// 0-RTT keys, which a client writes with and a server reads with.
+    priv early: Option<DirectionKeys>
+    priv early_state: EarlyData
+    priv app: Option<AppKeys>
+    /// Packets sealed under the current key, and whether the peer has used that key's generation.
+    priv app_sealed: u64
+    priv app_in_use: bool
+    priv drop_old_key_at: Option<u64>
+
+    /// Handshake bytes at the Initial, Handshake and 1-RTT levels.
+    priv crypto_out: Vec<SendBuffer>
+    priv crypto_in: Vec<Assembler>
+    priv spaces: Vec<Space>
+    priv paths: Vec<Path>
+    priv local_cids: Map<u32, LocalCids>
+    priv cid_owner: Map<Cid, CidOwner>
+    priv remote_cids: Map<u32, RemoteCids>
+    /// The ID our handshake packets carry.
+    priv my_cid: Cid
+    /// The peer's, once it answered.
+    priv peer_cid: Option<Cid>
+    /// Where the client first aimed, and what a Retry replaced it with.
+    priv original_dcid: Cid
+    priv retry_cid: Option<Cid>
+    priv token: Vec<u8>
+    priv server_may_move: bool
+    /// The server has proof of our address and so is free to answer.
+    priv server_knows_us: bool
+
+    priv mine: TransportParams
+    priv peer: TransportParams
+    priv peer_known: bool
+
+    /// Streams, for the application to use directly.
+    pub streams: Streams
+    priv inbox: std.VecDeque<Vec<u8>>
+    priv inbox_bytes: u64
+    priv outbox: std.VecDeque<Vec<u8>>
+    priv outbox_bytes: u64
+    priv wants_datagram_room: bool
+    /// Frames to send once, and again if lost.
+    priv control: Vec<Frame>
+
+    priv multipath: bool
+    /// The highest path number we allow, and the highest the peer allows.
+    priv max_path: u32
+    priv peer_max_path: u32
+    /// Path numbers that were abandoned, which never come back.
+    priv retired_paths: RangeSet
+    /// Paths below this number have had connection IDs issued.
+    priv cids_issued_to: u32
+    /// When to give up for want of any path.
+    priv no_path_at: Option<u64>
+    priv next_epoch: u64
+    priv nat: Nat
+
+    priv policy: AckPolicy
+    priv next_report: u64
+    priv idle_timeout: Option<u64>
+    priv active_at: u64
+    priv sending_counts: bool
+    priv alive_at: u64
+    priv events: Vec<Event>
+    priv notes: Vec<RouteNote>
+}
+
+/// What a client needs to start a connection.
+pub struct Dial {
+    pub config: QuicConfig
+    pub to: Route
+    /// Whom to expect. Any other identity ends the handshake.
+    pub server: iroh.base.EndpointId
+    pub alpns: Vec<Vec<u8>>
+    /// From an earlier connection, to resume it.
+    pub ticket: Option<Ticket>
+    /// From an earlier connection's `AddressToken`.
+    pub token: Vec<u8>
+    /// Secret from which reset tokens derive, the same for all of an endpoint's connections.
+    pub reset_key: [u8; 32]
+    /// Fresh randomness; everything unpredictable about the connection grows from it.
+    pub seed: [u8; 32]
+}
+
+/// What a server needs to answer a client's first packet.
+pub struct Answer {
+    pub config: QuicConfig
+    pub from: Route
+    pub alpns: Vec<Vec<u8>>
+    /// The destination the client's packet carried, and the client's own ID.
+    pub dcid: Cid
+    pub peer_cid: Cid
+    /// If we sent a Retry: the destination of the packet before it.
+    pub before_retry: Option<Cid>
+    pub reset_key: [u8; 32]
+    pub seed: [u8; 32]
+}
+
+priv fn crypto_slot(level: Level) -> u64 {
+    match level { .Initial => 0, .Handshake => 1, _ => 2 }
+}
+
+priv fn blank(
+    side: Side, config: QuicConfig, move rng: Drbg, move tls: Tls, mine: TransportParams, my_cid: Cid, dcid: Cid
+    reset_key: [u8; 32], now: u64
+) -> Connection {
+    Connection {
+        side, config: config.clone(), rng: move rng, reset_key, tls: move tls, phase: .Handshaking, confirmed: false, closed: .None
+        close_frame: .Padding, close_due: false, close_at: .None
+        initial: .None, handshake: .None, early: .None, early_state: .Unused, app: .None, app_sealed: 0, app_in_use: false
+        drop_old_key_at: .None
+        crypto_out: [SendBuffer.new(), SendBuffer.new(), SendBuffer.new()]
+        crypto_in: [Assembler.new(), Assembler.new(), Assembler.new()]
+        spaces: [new_space(.Initial, 0), new_space(.Handshake, 0), new_space(.OneRtt, 0)]
+        paths: [], local_cids: Map.new(), cid_owner: Map.new(), remote_cids: Map.new(), my_cid, peer_cid: .None
+        original_dcid: dcid, retry_cid: .None, token: [], server_may_move: side == .Client
+        server_knows_us: side == .Server, mine: mine.clone(), peer: TransportParams {}, peer_known: false
+        streams: Streams.new(side, config.streams)
+        inbox: std.VecDeque.new(), inbox_bytes: 0, outbox: std.VecDeque.new(), outbox_bytes: 0
+        wants_datagram_room: false, control: []
+        multipath: false, max_path: mine.max_path_id ?? 0, peer_max_path: 0, retired_paths: RangeSet.new()
+        cids_issued_to: 1, no_path_at: .None, next_epoch: 1, nat: new_nat(side)
+        policy: DEFAULT_ACK_POLICY, next_report: 0, idle_timeout: config.idle_timeout, active_at: now
+        sending_counts: true, alive_at: now, events: [], notes: []
+    }
+}
+
+/// Starts a connection. Its first packets wait in `next_transmit`.
+pub fn Connection.client(now: u64, d: Dial) -> Connection {
+    let rng = Drbg.new(d.seed)
+    let my_cid = rng.cid()
+    let dcid = Cid.new(rng.bytes(16))
+    let mine = TransportParams { initial_scid: .Some(my_cid), ..local_params(d.config) }
+    let options = ClientOptions { server: d.server, alpns: d.alpns.clone(), params: mine.encode(), ticket: d.ticket.clone() }
+    let tls = Tls.client(options, rng.tls_entropy(), now / MILLIS)
+    let c = blank(.Client, d.config, move rng, move tls, mine, my_cid, dcid, d.reset_key, now)
+    c.token = d.token.clone()
+    let reach = new_reach(d.config, d.to, 0, 65527)
+    reach.validated = true
+    c.paths.push(new_path(d.config, 0, now, move reach))
+    let _ = c.adopt_cid(0, my_cid)
+    c.remote_cids.insert(0, remote_cids(RemoteCid { seq: 0, cid: dcid, token: .None }))
+    let started = try { c.start_client(now, d.ticket)? }
+    if started is .Err(e) { c.abort(now, e) }
+    c
+}
+
+priv fn Connection.start_client(mut c: Connection, now: u64, ticket: Option<Ticket>) fails { TransportError } {
+    c.initial = .Some(initial_keys(.Client, c.original_dcid)?)
+    if ticket is .Some(t) {
+        if t.allows_early_data() && t.is_fresh(now / MILLIS) {
+            // Until the server speaks, its last word on limits stands.
+            c.peer = TransportParams.decode(.Server, t.server_params)?
+            c.streams.set_peer_params(c.peer)
+        }
+    }
+    c.pump_tls(now)?
+}
+
+/// Answers a client. Feed the packet that prompted this to `receive` next.
+pub fn Connection.server(now: u64, a: Answer) -> Connection {
+    let rng = Drbg.new(a.seed)
+    let my_cid = rng.cid()
+    let terms = local_params(a.config)
+    let retry_scid: Option<Cid> = if a.before_retry.is_some() { .Some(a.dcid) } else { .None }
+    let mine = TransportParams {
+        initial_scid: .Some(my_cid), original_dcid: .Some(a.before_retry ?? a.dcid), retry_scid
+        reset_token: .Some(ResetToken.for_cid(a.reset_key, my_cid)), ..terms.clone()
+    }
+    let options = ServerOptions { alpns: a.alpns.clone(), params: mine.encode(), terms: terms.terms() }
+    let tls = Tls.server(options, rng.tls_entropy())
+    let c = blank(.Server, a.config, move rng, move tls, mine, my_cid, a.dcid, a.reset_key, now)
+    let reach = new_reach(a.config, a.from, 0, 65527)
+    reach.peer_chose = true
+    // The client already proved its address if it brought our Retry token back.
+    reach.validated = a.before_retry.is_some()
+    c.paths.push(new_path(a.config, 0, now, move reach))
+    let _ = c.adopt_cid(0, my_cid)
+    c.peer_cid = .Some(a.peer_cid)
+    c.remote_cids.insert(0, remote_cids(RemoteCid { seq: 0, cid: a.peer_cid, token: .None }))
+    let started = try { c.initial = .Some(initial_keys(.Server, a.dcid)?) }
+    if started is .Err(e) { c.abort(now, e) }
+    c
+}
+
+/// Registers one of our connection IDs, returning its sequence number.
+priv fn Connection.adopt_cid(mut c: Connection, path: u32, cid: Cid) -> u64 {
+    let seq: u64 = 0
+    if !c.local_cids.contains(path) { c.local_cids.insert(path, LocalCids { live: Map.new(), next_seq: 0 }) }
+    let _ = c.local_cids.modify(path) { mut l =>
+        seq = l.next_seq
+        l.next_seq += 1
+        l.live.insert(seq, cid)
+    }
+    c.cid_owner.insert(cid, CidOwner { path, seq })
+    c.notes.push(.AddCid(cid))
+    seq
+}
+
+/// Gives the peer another connection ID for a path.
+fn Connection.issue_cid(mut c: Connection, path: u32) {
+    let cid = c.rng.cid()
+    let seq = c.adopt_cid(path, cid)
+    c.control.push(.NewCid(NewCidFrame {
+        path: c.path_label(path), seq, retire_before: 0, cid, token: ResetToken.for_cid(c.reset_key, cid)
+    }))
+}
+
+/// How frames name a path: not at all, unless there can be several.
+fn Connection.path_label(c: Connection, id: u32) -> Option<u32> { if c.multipath { .Some(id) } else { .None } }
+
+/// Gives the peer IDs for every path number both sides now allow.
+fn Connection.issue_path_cids(mut c: Connection) {
+    if !c.multipath { return }
+    let limit = std.num.min(c.peer.cid_limit, LOCAL_CID_LIMIT)
+    while c.cids_issued_to <= std.num.min(c.max_path, c.peer_max_path) {
+        let path = c.cids_issued_to
+        c.cids_issued_to += 1
+        if c.retired_paths.contains(path.to_u64()) { continue }
+        for _ in 0..limit { c.issue_cid(path) }
+    }
+}
+
+fn Connection.path_index(c: Connection, id: u32) -> Option<u64> {
+    for i in 0..c.paths.len() { if c.paths[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Connection.space_index(c: Connection, level: Level, path: u32) -> Option<u64> {
+    let want: Level = if level == .ZeroRtt { .OneRtt } else { level }
+    for i in 0..c.spaces.len() { if c.spaces[i].level == want && c.spaces[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Whether the connection still does more than say goodbye.
+fn Connection.is_open(c: Connection) -> bool { c.phase == .Handshaking || c.phase == .Established }
+
+// What the application can see.
+
+pub fn Connection.side(c: Connection) -> Side { c.side }
+
+pub fn Connection.phase(c: Connection) -> Phase { c.phase }
+
+/// Whether the peer is proven and the connection not closing.
+pub fn Connection.is_established(c: Connection) -> bool { c.phase == .Established }
+
+/// Why the connection ended, once it has.
+pub fn Connection.close_reason(c: Connection) -> Option<CloseReason> { c.closed.clone() }
+
+/// Who is on the other side. A client expects someone from the start; for a server this is
+/// `.None` until the client proved itself.
+pub fn Connection.peer(c: Connection) -> Option<iroh.base.EndpointId> { c.tls.peer() }
+
+/// The application protocol both sides settled on, empty until they have.
+pub fn Connection.protocol(c: Connection) -> Vec<u8> { c.tls.protocol() }
+
+/// Derives a secret only the two ends of this connection share (RFC 5705).
+pub fn Connection.export_secret(c: Connection, label: str, context: [u8], len: u64) -> Option<Vec<u8>> {
+    c.tls.export(label, context, len)
+}
+
+/// Whether data can be sent before the handshake completes.
+pub fn Connection.has_early_data(c: Connection) -> bool { c.early_state == .Offered || c.early_state == .Accepted }
+
+/// Whether the server took our early data; `.None` until it answers.
+pub fn Connection.early_data_accepted(c: Connection) -> Option<bool> {
+    match c.early_state { .Accepted => .Some(true), .Refused => .Some(false), _ => .None }
+}
+
+pub fn Connection.is_multipath(c: Connection) -> bool { c.multipath }
+
+pub fn Connection.take_events(mut c: Connection) -> Vec<Event> {
+    for e in c.streams.take_events() { c.events.push(.Stream(e)) }
+    std.mem.take(mut c.events)
+}
+
+pub fn Connection.take_notes(mut c: Connection) -> Vec<RouteNote> { std.mem.take(mut c.notes) }
+
+// Closing.
+
+/// Ends the connection at once. Data still in flight is not waited for.
+pub fn Connection.close(mut c: Connection, now: u64, code: u64, reason: [u8]) {
+    if !c.is_open() { return }
+    // A reason must fit in one packet.
+    let short = reason[0..std.num.min(reason.len(), 900)].to_vec()
+    c.start_closing(now, .Local { code, reason: reason.to_vec() }, .AppClose { code, reason: move short })
+}
+
+/// Ends the connection because it cannot go on.
+fn Connection.abort(mut c: Connection, now: u64, e: TransportError) {
+    if !c.is_open() { return }
+    c.start_closing(now, .Transport(e.clone()), .Close { code: e.code.to_u64(), frame: 0, reason: std.bytes.of_str(e.why) })
+}
+
+priv fn Connection.start_closing(mut c: Connection, now: u64, move reason: CloseReason, move frame: Frame) {
+    c.close_at = .Some(now + 3 * c.longest_pto())
+    c.phase = .Closing
+    c.close_frame = move frame
+    c.close_due = true
+    c.closed = .Some(reason.clone())
+    c.events.push(.Closed(move reason))
+}
+
+/// The peer closed: answer once, then wait for stragglers to die out.
+fn Connection.start_draining(mut c: Connection, now: u64, move reason: CloseReason) {
+    if c.phase == .Drained || c.phase == .Draining { return }
+    c.close_at = .Some(now + 3 * c.longest_pto())
+    // If we closed first, the peer's own notice needs no answer.
+    c.close_due = c.phase != .Closing
+    c.phase = .Draining
+    c.close_frame = .Close { code: 0, frame: 0, reason: [] }
+    if c.closed.is_none() {
+        c.closed = .Some(reason.clone())
+        c.events.push(.Closed(move reason))
+    }
+}
+
+/// Forgets the connection without telling the peer.
+fn Connection.die(mut c: Connection, move reason: CloseReason) {
+    if c.phase == .Drained { return }
+    c.phase = .Drained
+    if c.closed.is_none() {
+        c.closed = .Some(reason.clone())
+        c.events.push(.Closed(move reason))
+    }
+    for cid in c.cid_owner.keys_view().to_vec() { c.notes.push(.DropCid(cid)) }
+    let tokens: Vec<ResetToken> = []
+    c.remote_cids.for_each { _, r => if r.active.token is .Some(t) { tokens.push(t) } }
+    for t in tokens { c.notes.push(.DropReset(t)) }
+    c.notes.push(.Drained)
+}
+
+// Datagrams.
+
+@derive(Copy, Eq, Show)
+pub enum DatagramError {
+    /// The peer accepts none.
+    Unsupported
+    /// Larger than `max_datagram` allows.
+    TooLarge
+    /// The send buffer is full. A `DatagramRoom` event follows when it is not.
+    Blocked
+    Closed
+}
+
+/// The largest datagram that can be sent now, or `.None` if the peer accepts none. It changes with
+/// the paths in use.
+pub fn Connection.max_datagram(c: Connection) -> Option<u64> {
+    let .Some(peer_max) = c.peer.max_datagram else { return .None }
+    let mtu = std.u64.MAX
+    for p in c.paths { if !p.abandoned { mtu = std.num.min(mtu, p.reach.mtu.current) } }
+    if mtu == std.u64.MAX { mtu = MIN_MTU }
+    let id = if c.remote_cids.get_view(0) is .Some(r) { r.active.cid.len() } else { LOCAL_CID_LEN }
+    // Header with the longest packet number, tag, frame type and two-byte length.
+    let around = 1 + id + 4 + TAG_LEN + 3
+    .Some(std.num.min(mtu - around, peer_max - std.num.min(peer_max, 5)))
+}
+
+/// Queues a datagram: delivered once, soon, or never. With `make_room` the oldest unsent ones
+/// give way when the buffer is full.
+pub fn Connection.send_datagram(mut c: Connection, data: [u8], make_room: bool) fails { DatagramError } {
+    if !c.is_open() { fail .Closed }
+    let .Some(max) = c.max_datagram() else { fail .Unsupported }
+    if data.len() > max { fail .TooLarge }
+    let cap = c.config.datagram_send_buffer
+    while make_room && c.outbox_bytes + data.len() > cap {
+        let .Some(old) = c.outbox.pop_front() else { break }
+        c.outbox_bytes -= old.len()
+    }
+    if c.outbox_bytes + data.len() > cap {
+        c.wants_datagram_room = true
+        fail .Blocked
+    }
+    c.outbox_bytes += data.len()
+    c.outbox.push_back(data.to_vec())
+}
+
+/// Bytes of datagrams that can be queued before `send_datagram` blocks.
+pub fn Connection.datagram_room(c: Connection) -> u64 {
+    c.config.datagram_send_buffer - std.num.min(c.outbox_bytes, c.config.datagram_send_buffer)
+}
+
+pub fn Connection.receive_datagram(mut c: Connection) -> Option<Vec<u8>> {
+    let .Some(d) = c.inbox.pop_front() else { return .None }
+    c.inbox_bytes -= d.len()
+    .Some(move d)
+}
+
+// Paths.
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    /// The peer does not support multipath, or the handshake is not done.
+    NotNegotiated
+    /// Only the client opens paths.
+    WrongSide
+    /// The peer allows no more paths for now.
+    TooManyPaths
+    /// The peer has not yet given us IDs for another path.
+    NoCids
+    /// No such path, or no longer.
+    Unknown
+    /// The last path stays open as long as the connection.
+    LastPath
+}
+
+/// What there is to know about one path.
+pub struct PathInfo {
+    pub id: u32
+    pub remote: Route
+    /// The peer answered on it.
+    pub validated: bool
+    pub abandoned: bool
+    /// Our wish, and the peer's, to keep the path in reserve.
+    pub backup: bool
+    pub peer_backup: bool
+    pub observed: Option<iroh.base.IpPort>
+    pub stats: PathStats
+}
+
+fn Path.info(p: Path) -> PathInfo {
+    PathInfo {
+        id: p.id, remote: p.reach.remote, validated: p.reach.validated, abandoned: p.abandoned, backup: p.backup
+        peer_backup: p.peer_backup, observed: p.observed, stats: p.snapshot()
+    }
+}
+
+pub fn Connection.paths(c: Connection) -> Vec<PathInfo> { c.paths.map { p => p.info() } }
+
+pub fn Connection.path(c: Connection, id: u32) -> Option<PathInfo> {
+    if c.path_index(id) is .Some(i) { .Some(c.paths[i].info()) } else { .None }
+}
+
+/// Opens another path to the peer, to be used once it answers there.
+pub fn Connection.open_path(mut c: Connection, now: u64, to: Route, backup: bool) -> u32 fails { PathError } {
+    if !c.multipath || c.phase != .Established { fail .NotNegotiated }
+    if c.side == .Server { fail .WrongSide }
+    let top: u32 = 0
+    for p in c.paths { top = std.num.max(top, p.id) }
+    if !c.retired_paths.is_empty() {
+        top = std.num.max(top, (c.retired_paths.at(c.retired_paths.pieces() - 1).end - 1).to_u32())
+    }
+    let id = top + 1
+    if id > std.num.min(c.max_path, c.peer_max_path) {
+        c.control.push(.PathsBlocked(c.peer_max_path))
+        fail .TooManyPaths
+    }
+    if !c.remote_cids.contains(id) {
+        c.control.push(.PathCidsBlocked { path: id, next_seq: 0 })
+        fail .NoCids
+    }
+    c.add_path(now, id, to)
+    let i = c.paths.len() - 1
+    c.paths[i].backup = backup
+    c.paths[i].want_status = backup
+    id
+}
+
+/// The open path to `to`, opening one if there is none.
+pub fn Connection.ensure_path(mut c: Connection, now: u64, to: Route, backup: bool) -> u32 fails { PathError } {
+    for p in c.paths { if !p.abandoned && p.reach.remote == to { return p.id } }
+    c.open_path(now, to, backup)?
+}
+
+fn Connection.add_path(mut c: Connection, now: u64, id: u32, to: Route) {
+    // An address proven on one path is proven on all of them.
+    let proven = c.paths.any({ p => p.reach.validated && !p.abandoned && p.reach.remote == to })
+    let reach = new_reach(c.config, to, c.next_epoch, c.peer.max_udp_payload)
+    c.next_epoch += 1
+    reach.validated = proven
+    reach.peer_chose = c.side == .Server
+    reach.want_challenge = true
+    let p = new_path(c.config, id, now, move reach)
+    p.want_report = c.reports()
+    c.paths.push(move p)
+    c.spaces.push(new_space(.OneRtt, id))
+    c.no_path_at = .None
+    if c.remote_cids.get_view(id) is .Some(r) {
+        if r.active.token is .Some(t) { c.notes.push(.AddReset(t)) }
+    }
+}
+
+/// Whether we tell the peer its address: we offer to, and it asked.
+fn Connection.reports(c: Connection) -> bool { c.mine.reports_addresses && c.peer.wants_addresses }
+
+/// Stops using a path.
+pub fn Connection.close_path(mut c: Connection, id: u32, code: u64) fails { PathError } { c.leave_path(id, .Closed(code))? }
+
+fn Connection.leave_path(mut c: Connection, id: u32, reason: AbandonReason) fails { PathError } {
+    if !c.multipath { fail .NotNegotiated }
+    let .Some(i) = c.path_index(id) else { fail .Unknown }
+    if c.paths[i].abandoned { fail .Unknown }
+    if !c.paths.any({ p => p.id != id && !p.abandoned }) { fail .LastPath }
+    c.abandon(i, reason)
+}
+
+/// Marks a path as abandoned and tells the peer. The path lingers until the peer agrees, so that
+/// packets in flight still count.
+fn Connection.abandon(mut c: Connection, i: u64, reason: AbandonReason) {
+    let id = c.paths[i].id
+    c.paths[i].abandoned = true
+    c.paths[i].answers = []
+    c.paths[i].reach.asked = []
+    c.paths[i].reach.ask_at = .None
+    c.paths[i].reach.want_challenge = false
+    c.paths[i].prove_by = .None
+    let _ = c.retired_paths.insert(Run { start: id.to_u64(), end: id.to_u64() + 1 })
+    c.control.retain { f => !names_path(f, id) }
+    let code = match reason {
+        .Closed(code) => code
+        .TimedOut | .NetworkChanged => PATH_UNSTABLE
+        .Peer(_) => 0
+    }
+    c.control.push(.PathAbandon { path: id, code })
+    c.events.push(.PathAbandoned { path: id, reason })
+}
+
+/// Whether a frame only makes sense while path `id` is open.
+priv fn names_path(f: Frame, id: u32) -> bool {
+    match f {
+        .NewCid(n) => n.path == .Some(id)
+        .PathStatus { path, seq, backup } => path == id
+        _ => false
+    }
+}
+
+/// Removes every trace of a path both sides abandoned.
+fn Connection.discard_path(mut c: Connection, id: u32) {
+    let .Some(i) = c.path_index(id) else { return }
+    if c.space_index(.OneRtt, id) is .Some(si) {
+        while c.spaces[si].sent.pop_first() is .Some(entry) {
+            for f in entry.1.frames { c.requeue(f, .OneRtt) }
+        }
+        let _ = c.spaces.try_remove(si)
+    }
+    if c.local_cids.remove(id) is .Some(l) {
+        for seq in l.live.keys_view().to_vec() { if l.live.lookup(seq) is .Some(cid) { c.drop_local_cid(cid) } }
+    }
+    c.drop_remote_cids(id)
+    c.events.push(.PathClosed { path: id, stats: c.paths[i].snapshot() })
+    let _ = c.paths.try_remove(i)
+}
+
+fn Connection.drop_local_cid(mut c: Connection, cid: Cid) {
+    let _ = c.cid_owner.remove(cid)
+    c.notes.push(.DropCid(cid))
+}
+
+/// Forgets the peer's IDs for a path, after which nothing more can be sent on it.
+fn Connection.drop_remote_cids(mut c: Connection, id: u32) {
+    if c.remote_cids.remove(id) is .Some(r) {
+        if r.active.token is .Some(t) { c.notes.push(.DropReset(t)) }
+    }
+}
+
+/// Says whether a path should only be used while no other works.
+pub fn Connection.set_backup(mut c: Connection, id: u32, backup: bool) fails { PathError } {
+    if !c.multipath { fail .NotNegotiated }
+    let .Some(i) = c.path_index(id) else { fail .Unknown }
+    if c.paths[i].abandoned { fail .Unknown }
+    if c.paths[i].backup != backup {
+        c.paths[i].backup = backup
+        c.paths[i].want_status = true
+    }
+}
+
+/// Changes how long a path may stay silent, and how often to break the silence.
+pub fn Connection.set_path_timing(mut c: Connection, now: u64, id: u32, idle_timeout: Option<u64>, keep_alive: Option<u64>)
+    fails { PathError }
+{
+    let .Some(i) = c.path_index(id) else { fail .Unknown }
+    c.paths[i].idle_timeout = idle_timeout
+    c.paths[i].keep_alive = keep_alive
+    c.paths[i].active_at = now
+}
+
+/// Asks the peer for a sign of life, on one path or on whichever is best.
+pub fn Connection.ping(mut c: Connection, path: Option<u32>) {
+    let best: u32 = if c.best_path() is .Some(i) { c.paths[i].id } else { 0 }
+    let level: Level = if c.app.is_some() { .OneRtt } else if c.handshake.is_some() { .Handshake } else { .Initial }
+    if c.space_index(level, path ?? best) is .Some(si) { c.spaces[si].want_ping = true }
+}
+
+/// The path data goes out on: open, proven, and preferably not a backup.
+fn Connection.best_path(c: Connection) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..c.paths.len() {
+        let p = c.paths[i]
+        if p.abandoned || !p.reach.validated || !c.remote_cids.contains(p.id) { continue }
+        if !p.backup { return .Some(i) }
+        if best.is_none() { best = .Some(i) }
+    }
+    best
+}
+
+/// The device's network changed. `recoverable` says whether a route may still work; paths over the
+/// others are replaced by new ones to the same place.
+pub fn Connection.network_changed(mut c: Connection, now: u64, recoverable: |Route| -> bool) {
+    if !c.is_open() { return }
+    if c.phase == .Handshaking {
+        c.rotate_cid(0)
+        c.ping(.Some(0))
+        return
+    }
+    let keep: Vec<u32> = []
+    let lost: Vec<PathInfo> = []
+    for p in c.paths {
+        if p.abandoned { continue }
+        if !c.multipath || recoverable(p.reach.remote) { keep.push(p.id) } else { lost.push(p.info()) }
+    }
+    // With nothing left standing, the replacement has to come first.
+    let open_first = keep.is_empty()
+    for p in lost {
+        if open_first && !c.replace_path(now, p) {
+            keep.push(p.id)
+            continue
+        }
+        let left = try { c.leave_path(p.id, .NetworkChanged)? }
+        if left.is_err() {
+            keep.push(p.id)
+            continue
+        }
+        if !open_first { let _ = c.replace_path(now, p) }
+    }
+    for id in keep {
+        if c.space_index(.OneRtt, id) is .Some(si) {
+            c.spaces[si].want_ping = true
+            c.spaces[si].want_immediate_ack = c.peer.min_ack_delay_us.is_some()
+        }
+        if c.path_index(id) is .Some(i) { c.paths[i].pto_count = 0 }
+        c.rotate_cid(id)
+    }
+}
+
+/// Opens a fresh path to where `old` led; false if that is not possible now.
+priv fn Connection.replace_path(mut c: Connection, now: u64, old: PathInfo) -> bool {
+    let opened = try { c.open_path(now, old.remote, old.backup)? }
+    opened.is_ok()
+}
+
+/// Switches to a fresh ID for the peer, so that our old and new addresses cannot be linked.
+fn Connection.rotate_cid(mut c: Connection, id: u32) {
+    let retired: Option<u64> = .None
+    let old: Option<ResetToken> = .None
+    let new: Option<ResetToken> = .None
+    let _ = c.remote_cids.modify(id) { mut r =>
+        old = r.active.token
+        retired = r.rotate()
+        new = r.active.token
+    }
+    if retired is .Some(seq) {
+        c.control.push(.RetireCid { path: c.path_label(id), seq })
+        if old is .Some(t) { c.notes.push(.DropReset(t)) }
+        if new is .Some(t) { c.notes.push(.AddReset(t)) }
+    }
+}
+
+// NAT traversal.
+
+/// Offers an address of ours as a place the peer might reach us directly.
+pub fn Connection.add_nat_address(mut c: Connection, addr: iroh.base.IpPort) fails { NatError } {
+    if !c.nat.on { fail .NotNegotiated }
+    let news = c.nat.add_local(addr)?
+    if move news is .Some(f) { c.control.push(move f) }
+}
+
+pub fn Connection.remove_nat_address(mut c: Connection, addr: iroh.base.IpPort) fails { NatError } {
+    if !c.nat.on { fail .NotNegotiated }
+    let news = c.nat.remove_local(addr)
+    if move news is .Some(f) { c.control.push(move f) }
+}
+
+pub fn Connection.local_nat_addresses(c: Connection) -> Vec<iroh.base.IpPort> { c.nat.local.keys_view().to_vec() }
+
+/// The addresses the server offered.
+pub fn Connection.remote_nat_addresses(c: Connection) -> Vec<iroh.base.IpPort> {
+    if c.side == .Server { return [] }
+    c.nat.remote.map { r => r.addr }
+}
+
+/// Starts probing the server's addresses while it probes ours. Every address that answers becomes
+/// a backup path. Returns the addresses being tried.
+pub fn Connection.start_nat_round(mut c: Connection, now: u64) -> Vec<iroh.base.IpPort> fails { NatError } {
+    if !c.is_open() { fail .Closed }
+    if !c.nat.on { fail .NotNegotiated }
+    if c.side == .Server { fail .WrongSide }
+    let calls = c.nat.start_round(now, c.config.initial_rtt)?
+    c.control.retain { f => !(f is .ReachOut { .. }) }
+    for f in move calls { c.control.push(move f) }
+    c.nat.due.clone()
+}
+
+/// Opens paths to the addresses that answered, as far as the peer has room for them.
+fn Connection.open_answered(mut c: Connection, now: u64) {
+    while !c.nat.to_open.is_empty() {
+        let addr = c.nat.to_open[0]
+        let opened = try { c.ensure_path(now, .Ip(addr), true)? }
+        if opened is .Err(e) { if e == .TooManyPaths || e == .NoCids { return } }
+        let _ = c.nat.to_open.try_remove(0)
+    }
+}
+
+/// Replaces the 1-RTT keys, if the peer has kept up with the last replacement.
+pub fn Connection.update_keys(mut c: Connection, now: u64) -> bool {
+    if !c.confirmed || !c.app_in_use || c.drop_old_key_at.is_some() { return false }
+    let done = try { c.advance_keys(now)? }
+    if done is .Err(e) { c.abort(now, e) }
+    done.is_ok()
+}
+
+fn Connection.advance_keys(mut c: Connection, now: u64) fails { TransportError } {
+    let taken = c.app.take()
+    let .Some(k) = move taken else { return }
+    k.advance()?
+    c.app = .Some(move k)
+    c.app_sealed = 0
+    c.app_in_use = false
+    c.drop_old_key_at = .Some(now + 3 * c.longest_pto())
+}

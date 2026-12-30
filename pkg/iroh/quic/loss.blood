@@ -1,0 +1,361 @@
+namespace iroh.quic
+
+// What went missing: acknowledgements, loss detection and every timer (RFC 9002).
+
+/// Packets overtaken by this many later ones count as lost.
+priv const PACKET_THRESHOLD: u64 = 3
+
+/// Longest wait between two probes. Connections with short idle timeouts probe faster, to get
+/// several tries in before the timeout.
+priv const MAX_PROBE_GAP: u64 = 2_000_000
+priv const MAX_PROBE_GAP_FAST: u64 = 1_000_000
+priv const SHORT_IDLE: u64 = 25_000_000
+
+/// The most an idle timeout is stretched to let slow paths answer.
+priv const MAX_IDLE_STRETCH: u64 = 60_000_000
+
+fn Connection.peer_ack_delay(c: Connection) -> u64 { c.peer.max_ack_delay_ms * MILLIS }
+
+/// How long an answer on path `i` may take before it is overdue.
+fn Connection.pto(c: Connection, i: u64, level: Level) -> u64 {
+    c.paths[i].reach.rtt.pto_base() + (if level == .OneRtt { c.peer_ack_delay() } else { 0 })
+}
+
+fn Connection.longest_pto(c: Connection) -> u64 {
+    if c.paths.is_empty() { return Rtt.assume(c.config.initial_rtt).pto_base() + c.peer_ack_delay() }
+    let longest: u64 = 0
+    for i in 0..c.paths.len() { longest = std.num.max(longest, c.pto(i, if c.app.is_some() { .OneRtt } else { .Initial })) }
+    longest
+}
+
+/// Takes a packet out of the count of bytes in flight, unless its path has since moved elsewhere.
+fn Connection.leave_flight(mut c: Connection, path: u32, size: u64, epoch: u64) {
+    let .Some(i) = c.path_index(path) else { return }
+    if c.paths[i].reach.epoch != epoch { return }
+    c.paths[i].reach.in_flight -= std.num.min(size, c.paths[i].reach.in_flight)
+}
+
+fn Connection.on_ack(mut c: Connection, now: u64, level: Level, a: AckFrame) fails { TransportError } {
+    if a.path.is_some() && !c.multipath { fail violation("multipath was not negotiated") }
+    let id = a.path ?? 0
+    let .Some(si) = c.space_index(level, id) else {
+        if id > c.max_path { fail violation("path number above the limit") }
+        return
+    }
+    let newest = a.spans[0].last
+    if newest >= c.spaces[si].next { fail violation("acknowledges a packet never sent") }
+    if level != .Initial { c.server_knows_us = true }
+    let numbers: Vec<u64> = []
+    for s in a.spans {
+        c.spaces[si].sent.for_each_range(.Included { value: s.first }, .Included { value: s.last }) { n, _ => numbers.push(n) }
+    }
+    c.spaces[si].acked = .Some(std.num.max(c.spaces[si].acked ?? 0, newest))
+    if !c.spaces[si].blamed.is_empty() {
+        for s in a.spans { c.spaces[si].blamed.remove(Run { start: s.first, end: s.last + 1 }) }
+        if c.spaces[si].blamed.is_empty() {
+            // Everything we mourned turned up late: the slowdown was a mistake.
+            if c.path_index(id) is .Some(i) { c.paths[i].reach.congestion.undo_loss() }
+        }
+    }
+    if numbers.is_empty() { return }
+    // Only the newest packet says how long the round trip takes now.
+    if numbers[0] == newest || numbers.contains(newest) {
+        if c.spaces[si].sent.get_view(newest) is .Some(p) {
+            let sample = std.num.max(now - std.num.min(p.at, now), 1)
+            let epoch = p.epoch
+            let scale: u64 = 1u64 << c.peer.ack_delay_exponent
+            let told = if level == .OneRtt { std.num.min(a.delay, 1u64 << 40) * scale } else { 0 }
+            let delay = if c.confirmed { std.num.min(told, c.peer_ack_delay()) } else { told }
+            if c.path_index(id) is .Some(i) { if c.paths[i].reach.epoch == epoch { c.paths[i].reach.rtt.sample(sample, delay) } }
+        }
+    }
+    for n in numbers {
+        let gone = c.spaces[si].sent.remove(n)
+        let .Some(p) = move gone else { continue }
+        c.leave_flight(id, p.size, p.epoch)
+        if c.path_index(id) is .Some(i) {
+            if c.paths[i].reach.epoch == p.epoch {
+                if c.paths[i].reach.mtu.on_acked(n, p.size) {
+                    c.paths[i].reach.congestion.set_mtu(c.paths[i].reach.mtu.current)
+                }
+                if !p.probe {
+                    c.paths[i].reach.congestion.on_ack(now, p.at, p.size, c.paths[i].reach.app_limited, c.paths[i].reach.rtt)
+                }
+            }
+        }
+        for f in p.frames { c.settle(f, si) }
+    }
+    c.detect_losses(now, si)
+    if c.server_knows_us { if c.path_index(id) is .Some(i) { c.paths[i].pto_count = 0 } }
+}
+
+/// A frame we sent arrived.
+priv fn Connection.settle(mut c: Connection, f: SentFrame, si: u64) {
+    match f {
+        .Stream { id, start, end, fin } => c.streams.on_acked(id, start, end, fin)
+        .Crypto { start, end } => {
+            let slot = crypto_slot(c.spaces[si].level)
+            let _ = c.crypto_out[slot].on_acked(Run { start, end })
+        }
+        .Acked { path, up_to } => {
+            if c.space_index(c.spaces[si].level, path) is .Some(i) { c.spaces[i].to_ack.remove(Run { start: 0, end: up_to + 1 }) }
+        }
+        .Reset(id) => c.streams.on_reset_acked(id)
+        _ => {}
+    }
+}
+
+/// A frame we sent went missing. What it said is queued again, brought up to date.
+fn Connection.requeue(mut c: Connection, f: SentFrame, level: Level) {
+    match f {
+        .Stream { id, start, end, fin } => c.streams.on_lost(id, start, end, fin)
+        .Crypto { start, end } => c.crypto_out[crypto_slot(level)].on_lost(Run { start, end })
+        .Acked { .. } => {}
+        .Control(frame) => {
+            let stale = match frame {
+                .NewCid(n) => c.retired_paths.contains((n.path ?? 0).to_u64())
+                .PathStatus { path, seq, backup } => c.retired_paths.contains(path.to_u64()) || !c.is_latest_status(path, seq)
+                .MaxPathId(max) => max < c.max_path
+                .ReachOut { round, addr } => round < c.nat.round
+                _ => false
+            }
+            if !stale { c.control.push(frame.clone()) }
+        }
+        _ => c.streams.resend_control(f)
+    }
+}
+
+priv fn Connection.is_latest_status(c: Connection, path: u32, seq: u64) -> bool {
+    if c.path_index(path) is .Some(i) { c.paths[i].status_seq == seq + 1 } else { false }
+}
+
+/// Declares packets lost that were overtaken, or have been out too long since a later one arrived.
+priv fn Connection.detect_losses(mut c: Connection, now: u64, si: u64) {
+    c.spaces[si].loss_at = .None
+    let .Some(top) = c.spaces[si].acked else { return }
+    let id = c.spaces[si].path
+    let .Some(i) = c.path_index(id) else { return }
+    let rtt = c.paths[i].reach.rtt
+    let patience = std.num.max(std.num.max(rtt.latest, rtt.get()) * 9 / 8, MILLIS)
+    let lost: Vec<u64> = []
+    let next: Option<u64> = .None
+    c.spaces[si].sent.for_each_range(.Unbounded, .Excluded { value: top }) { n, p =>
+        if n + PACKET_THRESHOLD <= top || p.at + patience <= now {
+            lost.push(n)
+        } else {
+            next = .Some(std.num.min(next ?? std.u64.MAX, p.at + patience))
+        }
+    }
+    c.spaces[si].loss_at = next
+    if lost.is_empty() { return }
+    let level = c.spaces[si].level
+    let persistent = c.is_persistent(si, lost, i)
+    let last_sent: Option<u64> = .None
+    let blamed = RangeSet.new()
+    for n in lost {
+        let gone = c.spaces[si].sent.remove(n)
+        let .Some(p) = move gone else { continue }
+        c.leave_flight(id, p.size, p.epoch)
+        c.paths[i].stats.lost_packets += 1
+        c.paths[i].stats.lost_bytes += p.size
+        if c.paths[i].reach.epoch == p.epoch {
+            if c.paths[i].reach.mtu.on_lost(now, n, p.size) { c.paths[i].reach.congestion.set_mtu(MIN_MTU) }
+            // A lost MTU probe says something about size, not about congestion.
+            if !p.probe {
+                last_sent = .Some(p.at)
+                let _ = blamed.insert(Run { start: n, end: n + 1 })
+            }
+        }
+        for f in p.frames { c.requeue(f, level) }
+    }
+    if last_sent is .Some(at) {
+        let window = c.paths[i].reach.congestion.window()
+        c.paths[i].reach.congestion.on_loss(now, at, persistent)
+        if c.paths[i].reach.congestion.window() < window {
+            c.paths[i].stats.congestion_events += 1
+            c.spaces[si].blamed = move blamed
+        } else {
+            for r in 0..blamed.pieces() { let _ = c.spaces[si].blamed.insert(blamed.at(r)) }
+        }
+    }
+}
+
+/// Whether everything sent over a long stretch was lost (RFC 9002 section 7.6).
+priv fn Connection.is_persistent(c: Connection, si: u64, lost: Vec<u64>, i: u64) -> bool {
+    if !c.paths[i].reach.rtt.measured { return false }
+    let span = 3 * c.pto(i, .OneRtt)
+    let first: u64 = 0
+    let from: u64 = 0
+    for k in 0..lost.len() {
+        let at = if c.spaces[si].sent.get_view(lost[k]) is .Some(p) { p.at } else { continue }
+        if k == 0 || lost[k] != lost[k - 1] + 1 {
+            first = at
+            from = k
+        } else if k > from && at - std.num.min(first, at) > span {
+            return true
+        }
+    }
+    false
+}
+
+/// When path `i` should probe for lost acknowledgements, and in which number space.
+priv fn Connection.probe_time(c: Connection, i: u64) -> Option<(u64, u64)> {
+    let p = c.paths[i]
+    if p.abandoned || p.reach.allowance() == 0 { return .None }
+    let gap = if p.reach.rtt.get() > MAX_PROBE_GAP * 2 / 3 {
+        p.reach.rtt.get() * 3 / 2
+    } else if (p.idle_timeout ?? c.idle_timeout ?? std.u64.MAX) <= SHORT_IDLE {
+        MAX_PROBE_GAP_FAST
+    } else {
+        MAX_PROBE_GAP
+    }
+    let best: Option<(u64, u64)> = .None
+    for si in 0..c.spaces.len() {
+        let s = c.spaces[si]
+        if s.path != p.id || s.sent.is_empty() || s.probes > 0 { continue }
+        if s.level == .OneRtt && !c.confirmed { continue }
+        let base = c.pto(i, s.level)
+        let wait = base
+        for k in 1..=p.pto_count { wait = std.num.min(base << std.num.min(k, 16), wait + gap) }
+        let at = s.last_eliciting + wait
+        let sooner = if best is .Some(b) { at < b.0 } else { true }
+        if sooner { best = .Some((at, si)) }
+    }
+    if best.is_none() && p.id == 0 && !c.server_knows_us {
+        // The server may be waiting for more bytes before it may send again, so keep them coming.
+        let level: Level = if c.handshake.is_some() { .Handshake } else { .Initial }
+        if c.space_index(level, 0) is .Some(si) {
+            if c.spaces[si].probes == 0 {
+                let wait = std.num.min(p.reach.rtt.pto_base() << std.num.min(p.pto_count, 16), gap)
+                return .Some((p.last_sent + wait, si))
+            }
+        }
+    }
+    best
+}
+
+/// Acknowledgements stopped coming: send something that calls for one.
+priv fn Connection.probe(mut c: Connection, i: u64, si: u64) {
+    c.paths[i].pto_count += 1
+    c.spaces[si].probes = if c.paths[i].pto_count == 1 { 1 } else { 2 }
+    // Repeat the oldest thing in flight, which is what the peer is most likely missing.
+    let oldest = c.spaces[si].sent.pop_first()
+    if move oldest is .Some(entry) {
+        let (n, p) = move entry
+        for f in p.frames { c.requeue(f, c.spaces[si].level) }
+        c.spaces[si].sent.insert(n, move p)
+    }
+}
+
+/// How long the connection, or path `i`, may stay silent.
+priv fn stretch(timeout: u64, pto: u64) -> u64 { std.num.max(timeout, std.num.min(3 * pto, MAX_IDLE_STRETCH)) }
+
+/// The next time `on_timeout` must run, or `.None` if only a datagram or the application can change
+/// anything.
+pub fn Connection.next_timeout(c: Connection) -> Option<u64> {
+    if c.phase == .Drained { return .None }
+    if c.phase == .Closing || c.phase == .Draining { return c.close_at }
+    let next = std.u64.MAX
+    for t in [c.no_path_at, c.drop_old_key_at, c.nat.retry_at] { next = std.num.min(next, t ?? std.u64.MAX) }
+    if c.idle_timeout is .Some(t) { next = std.num.min(next, c.active_at + stretch(t, c.longest_pto())) }
+    if c.phase == .Established { if c.config.keep_alive is .Some(t) { next = std.num.min(next, c.alive_at + t) } }
+    for s in c.spaces { for t in [s.ack_at, s.loss_at] { next = std.num.min(next, t ?? std.u64.MAX) } }
+    for i in 0..c.paths.len() {
+        let p = c.paths[i]
+        for t in [p.drain_at, p.prove_by, p.pace_at, p.reach.ask_at] { next = std.num.min(next, t ?? std.u64.MAX) }
+        if c.probe_time(i) is .Some(t) { next = std.num.min(next, t.0) }
+        if c.multipath && !p.abandoned {
+            if p.idle_timeout is .Some(t) { if !c.is_last(p.id) { next = std.num.min(next, p.active_at + stretch(t, c.pto(i, .OneRtt))) } }
+            if p.keep_alive is .Some(t) { if c.phase == .Established { next = std.num.min(next, p.alive_at + t) } }
+        }
+    }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+/// Whether `id` is the only path left, which idleness alone does not end.
+priv fn Connection.is_last(c: Connection, id: u32) -> bool { !c.paths.any({ p => p.id != id && !p.abandoned }) }
+
+/// Does everything that was due by `now`. Calling it early or twice does no harm.
+pub fn Connection.on_timeout(mut c: Connection, now: u64) {
+    if c.phase == .Drained { return }
+    if c.phase == .Closing || c.phase == .Draining {
+        if is_due(c.close_at, now) { c.die(.TimedOut) }
+        return
+    }
+    if c.idle_timeout is .Some(t) {
+        if c.active_at + stretch(t, c.longest_pto()) <= now {
+            c.die(.TimedOut)
+            return
+        }
+    }
+    if is_due(c.no_path_at, now) {
+        c.no_path_at = .None
+        c.abort(now, TransportError.new(.NoViablePath, "the last path was abandoned and none replaced it"))
+        return
+    }
+    if is_due(c.drop_old_key_at, now) {
+        c.drop_old_key_at = .None
+        c.early = .None
+        let taken = c.app.take()
+        if move taken is .Some(k) {
+            k.old_read = .None
+            c.app = .Some(move k)
+        }
+    }
+    if is_due(c.nat.retry_at, now) { c.nat.retry(now, c.config.initial_rtt) }
+    if c.phase == .Established {
+        if c.config.keep_alive is .Some(t) {
+            if c.alive_at + t <= now {
+                c.alive_at = now
+                c.ping(.None)
+            }
+        }
+    }
+    let ids = c.paths.map { p => p.id }
+    for id in ids { c.on_path_timeout(now, id) }
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+priv fn Connection.on_path_timeout(mut c: Connection, now: u64, id: u32) {
+    let .Some(i) = c.path_index(id) else { return }
+    if is_due(c.paths[i].drain_at, now) {
+        c.discard_path(id)
+        return
+    }
+    if is_due(c.paths[i].pace_at, now) { c.paths[i].pace_at = .None }
+    if is_due(c.paths[i].prove_by, now) {
+        // The new address never answered, so the peer is not there. Go back to the old one.
+        c.paths[i].prove_by = .None
+        let taken = c.paths[i].before.take()
+        if move taken is .Some(old) { c.paths[i].reach = move old }
+    }
+    if is_due(c.paths[i].reach.ask_at, now) {
+        c.paths[i].reach.ask_at = .None
+        c.paths[i].reach.ask_tries += 1
+        c.paths[i].reach.want_challenge = true
+    }
+    if c.multipath && !c.paths[i].abandoned {
+        if c.paths[i].idle_timeout is .Some(t) {
+            if c.paths[i].active_at + stretch(t, c.pto(i, .OneRtt)) <= now && !c.is_last(id) {
+                c.abandon(i, .TimedOut)
+                return
+            }
+        }
+        if c.paths[i].keep_alive is .Some(t) {
+            if c.phase == .Established && c.paths[i].alive_at + t <= now {
+                c.paths[i].alive_at = now
+                c.ping(.Some(id))
+            }
+        }
+    }
+    let overdue = false
+    for si in 0..c.spaces.len() {
+        if c.spaces[si].path == id && is_due(c.spaces[si].loss_at, now) {
+            c.detect_losses(now, si)
+            overdue = true
+        }
+    }
+    if overdue { return }
+    if c.probe_time(i) is .Some(t) { if t.0 <= now { c.probe(i, t.1) } }
+}

@@ -31,6 +31,7 @@ pub struct AckFrame {
     pub ecn: Option<EcnCounts>
 }
 
+@derive(Copy)
 pub struct NewCidFrame {
     pub path: Option<u32>
     pub seq: u64

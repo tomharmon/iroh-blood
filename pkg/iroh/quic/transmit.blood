@@ -1,0 +1,485 @@
+namespace iroh.quic
+
+// What leaves: choosing a path, filling packets, and sealing them into datagrams.
+
+/// A datagram to put on the wire.
+pub struct Transmit {
+    pub to: Route
+    pub bytes: Vec<u8>
+}
+
+/// Datagrams that open a connection or prove a path are at least this long, which shows the path
+/// can carry QUIC at all.
+priv const FULL_SIZE: u64 = 1200
+
+/// The least room worth starting a packet in.
+priv const MIN_ROOM: u64 = 40
+
+/// The next datagram to send, or `.None` until something else happens. Call it again until then.
+pub fn Connection.next_transmit(mut c: Connection, now: u64) -> Option<Transmit> {
+    if c.is_open() {
+        let out = try { c.compose(now)? }
+        match move out {
+            .Ok(t) => {
+                if t.is_some() { return t }
+                // Whatever could not be acknowledged now is worth another look, but not at once.
+                for i in 0..c.spaces.len() { if is_due(c.spaces[i].ack_at, now) { c.spaces[i].ack_at = .Some(now + 10 * MILLIS) } }
+                return .None
+            }
+            .Err(e) => c.abort(now, e)
+        }
+    }
+    if !c.close_due || c.phase == .Drained { return .None }
+    c.close_due = false
+    let last = try { c.compose_close(now)? }
+    match move last { .Ok(t) => t, .Err(e) => .None }
+}
+
+priv fn Connection.compose(mut c: Connection, now: u64) -> Option<Transmit> fails { TransportError } {
+    if c.app.is_some() && c.app_sealed > SEAL_LIMIT { let _ = c.update_keys(now) }
+    if c.phase == .Established {
+        let aside = c.compose_aside(now)?
+        if aside.is_some() { return aside }
+    }
+    for i in 0..c.paths.len() {
+        let t = c.compose_on(now, i)?
+        if t.is_some() { return t }
+    }
+    if c.confirmed && c.config.mtu.is_some() {
+        for i in 0..c.paths.len() {
+            let t = c.compose_mtu_probe(now, i)?
+            if t.is_some() { return t }
+        }
+    }
+    .None
+}
+
+/// The header of the next packet on a path.
+priv fn Connection.head_for(c: Connection, level: Level, id: u32, si: u64) -> Option<OutHead> {
+    let .Some(r) = c.remote_cids.get_view(id) else { return .None }
+    let phase = if c.app is .Some(k) { k.phase } else { false }
+    let token: Vec<u8> = if level == .Initial { c.token.clone() } else { [] }
+    .Some(OutHead {
+        level, dcid: r.active.cid, scid: c.my_cid, token: move token, number: c.spaces[si].next, acked: c.spaces[si].acked
+        key_phase: phase, path: id
+    })
+}
+
+/// Seals `body` as the next packet of its number space, padded to `min_len`.
+priv fn Connection.seal(mut c: Connection, h: OutHead, si: u64, body: std.bytes.Bytes, min_len: u64, mut out: std.bytes.Bytes)
+    fails { TransportError }
+{
+    c.spaces[si].next += 1
+    if h.level == .OneRtt { c.app_sealed += 1 }
+    let sealed = try { c.seal_with(h, body, min_len, mut out)? }
+    if sealed.is_err() { fail internal("could not seal a packet") }
+}
+
+priv fn Connection.seal_with(c: Connection, h: OutHead, body: std.bytes.Bytes, min_len: u64, mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadError }
+{
+    match h.level {
+        .Initial => if c.initial is .Some(k) { seal_packet(h, body, min_len, k.write, mut out)? }
+        .Handshake => if c.handshake is .Some(k) { seal_packet(h, body, min_len, k.write, mut out)? }
+        .ZeroRtt => if c.early is .Some(k) { seal_packet(h, body, min_len, k, mut out)? }
+        .OneRtt => if c.app is .Some(k) { seal_packet(h, body, min_len, k.write, mut out)? }
+    }
+}
+
+/// Counts a datagram that left on path `i`.
+priv fn Connection.count_sent(mut c: Connection, now: u64, i: u64, size: u64) {
+    c.paths[i].reach.sent += size
+    c.paths[i].last_sent = now
+    c.paths[i].stats.sent_datagrams += 1
+    c.paths[i].stats.sent_bytes += size
+}
+
+/// A datagram of one 1-RTT packet that is not tracked: if it gets lost, something else will notice.
+priv fn Connection.untracked(mut c: Connection, now: u64, i: u64, frame: Frame, to: Route) -> Option<Transmit> fails { TransportError } {
+    let id = c.paths[i].id
+    let .Some(si) = c.space_index(.OneRtt, id) else { return .None }
+    let .Some(h) = c.head_for(.OneRtt, id, si) else { return .None }
+    let body = std.bytes.Bytes.new()
+    frame.encode(mut body)
+    let out = std.bytes.Bytes.with_capacity(FULL_SIZE)
+    c.seal(h, si, body, FULL_SIZE, mut out)?
+    c.count_sent(now, i, out.len())
+    .Some(Transmit { to, bytes: out.into_vec() })
+}
+
+/// Packets for addresses other than a path's own: answers to probes, and probes of our own.
+priv fn Connection.compose_aside(mut c: Connection, now: u64) -> Option<Transmit> fails { TransportError } {
+    for i in 0..c.paths.len() {
+        if c.paths[i].ask_old is .Some(old) {
+            // Whoever is really at the old address will object if the move was not theirs.
+            c.paths[i].ask_old = .None
+            return c.untracked(now, i, .PathChallenge(c.rng.u64()), old)?
+        }
+        let remote = c.paths[i].reach.remote
+        let .Some(k) = c.paths[i].answers.find_index({ a => a.1 != remote }) else { continue }
+        let .Some(a) = c.paths[i].answers.try_remove(k) else { continue }
+        return c.untracked(now, i, .PathResponse(a.0), a.1)?
+    }
+    if c.nat.due.is_empty() { return .None }
+    let .Some(i) = c.best_path() else { return .None }
+    let .Some(addr) = c.nat.due.try_remove(0) else { return .None }
+    let token = c.rng.u64()
+    c.nat.asked.insert(token, addr)
+    c.untracked(now, i, .PathChallenge(token), .Ip(addr))?
+}
+
+priv fn Connection.compose_mtu_probe(mut c: Connection, now: u64, i: u64) -> Option<Transmit> fails { TransportError } {
+    let id = c.paths[i].id
+    if c.paths[i].abandoned || !c.paths[i].reach.validated || c.spaces.is_empty() { return .None }
+    let .Some(options) = c.config.mtu else { return .None }
+    if c.paths[i].reach.in_flight + options.upper > c.paths[i].reach.congestion.window() { return .None }
+    let .Some(si) = c.space_index(.OneRtt, id) else { return .None }
+    let .Some(h) = c.head_for(.OneRtt, id, si) else { return .None }
+    let .Some(size) = c.paths[i].reach.mtu.next_probe(now) else { return .None }
+    let body = std.bytes.Bytes.new()
+    Frame.Ping.encode(mut body)
+    if c.peer.min_ack_delay_us.is_some() { Frame.ImmediateAck.encode(mut body) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    c.seal(h, si, body, size, mut out)?
+    c.paths[i].reach.mtu.probe_number = .Some(h.number)
+    c.track(now, i, si, h.number, out.len(), [], false, true)
+    c.count_sent(now, i, out.len())
+    .Some(Transmit { to: c.paths[i].reach.remote, bytes: out.into_vec() })
+}
+
+/// Remembers a packet that must be acknowledged.
+priv fn Connection.track(mut c: Connection, now: u64, i: u64, si: u64, number: u64, size: u64, move frames: Vec<SentFrame>, early: bool, probe: bool) {
+    let epoch = c.paths[i].reach.epoch
+    c.spaces[si].sent.insert(number, SentPacket { at: now, size, epoch, early, probe, frames: move frames })
+    c.spaces[si].last_eliciting = now
+    c.spaces[si].probes -= std.num.min(c.spaces[si].probes, 1)
+    c.paths[i].reach.in_flight += size
+    c.alive_at = now
+    c.paths[i].alive_at = now
+    if c.sending_counts {
+        c.sending_counts = false
+        c.active_at = now
+    }
+    if c.paths[i].sending_counts {
+        c.paths[i].sending_counts = false
+        c.paths[i].active_at = now
+    }
+}
+
+/// A packet being put together.
+priv struct Draft {
+    head: OutHead
+    si: u64
+    body: std.bytes.Bytes
+    sent: Vec<SentFrame>
+    eliciting: bool
+    /// The datagram must be of full size.
+    full: bool
+}
+
+/// What a path may carry besides its own upkeep.
+@derive(Copy)
+priv enum Duty {
+    /// Nothing at all.
+    Rest
+    /// Only frames about the path itself.
+    Upkeep
+    /// Those and the notice that the path is over, for want of any better path.
+    Farewell
+    /// Everything.
+    Work
+}
+
+priv fn Connection.duty(c: Connection, i: u64) -> Duty {
+    let p = c.paths[i]
+    if !c.remote_cids.contains(p.id) { return .Rest }
+    if c.phase == .Handshaking { return .Work }
+    let best = c.best_path()
+    if p.abandoned { return if p.reach.validated && best.is_none() { .Farewell } else { .Rest } }
+    if !p.reach.validated { return .Upkeep }
+    if !p.backup { return .Work }
+    // A backup path steps in only when no regular one works.
+    if best is .Some(b) { if c.paths[b].backup { .Work } else { .Upkeep } } else { .Work }
+}
+
+/// The next datagram for path `i`'s own address.
+priv fn Connection.compose_on(mut c: Connection, now: u64, i: u64) -> Option<Transmit> fails { TransportError } {
+    let duty = c.duty(i)
+    if duty is .Rest { return .None }
+    let id = c.paths[i].id
+    let size = std.num.min(c.paths[i].reach.mtu.current, c.paths[i].reach.allowance())
+    if size < MIN_ROOM { return .None }
+    let clear = c.is_clear(now, i)
+    let drafts: Vec<Draft> = []
+    let used: u64 = 0
+    for level in [Level.Initial, Level.Handshake, Level.OneRtt] {
+        if id != 0 && level != .OneRtt { continue }
+        let made = c.draft(now, i, level, size - used, duty, clear)
+        if move made is .Some(d) {
+            used += overhead(d.head) + std.num.max(d.body.len(), 4)
+            drafts.push(move d)
+        }
+    }
+    if drafts.is_empty() {
+        if clear { c.paths[i].reach.app_limited = true }
+        return .None
+    }
+    c.paths[i].reach.app_limited = false
+    let full = drafts.any({ d => d.full || (d.head.level == .Initial && (c.side == .Client || d.eliciting)) })
+    let out = std.bytes.Bytes.with_capacity(size)
+    let left = drafts.len()
+    let handshook = false
+    for d in move drafts {
+        left -= 1
+        let start = out.len()
+        let pad = if full && left == 0 && size >= FULL_SIZE { FULL_SIZE - std.num.min(start, FULL_SIZE) } else { 0 }
+        c.seal(d.head, d.si, d.body, pad, mut out)?
+        c.spaces[d.si].ack_sent()
+        if d.head.level == .Handshake { handshook = true }
+        let early = d.head.level == .ZeroRtt
+        let number = d.head.number
+        if d.eliciting { c.track(now, i, d.si, number, out.len() - start, d.sent, early, false) }
+    }
+    if clear { c.paths[i].reach.pacer.spend(out.len()) }
+    c.count_sent(now, i, out.len())
+    let to = c.paths[i].reach.remote
+    // Once a client speaks at the next level, the first one is over.
+    if handshook && c.side == .Client { c.drop_level(.Initial) }
+    c.bury()
+    .Some(Transmit { to, bytes: out.into_vec() })
+}
+
+/// Drops the peer's IDs for paths whose end it has now been told.
+priv fn Connection.bury(mut c: Connection) {
+    let over: Vec<u32> = []
+    for p in c.paths {
+        if p.abandoned && c.remote_cids.contains(p.id) && !c.control.any({ f => is_abandon_of(f, p.id) }) { over.push(p.id) }
+    }
+    for id in over { c.drop_remote_cids(id) }
+}
+
+priv fn is_abandon_of(f: Frame, id: u32) -> bool {
+    if f is .PathAbandon { path, code } { path == id } else { false }
+}
+
+/// Whether congestion control and pacing let path `i` send now.
+priv fn Connection.is_clear(mut c: Connection, now: u64, i: u64) -> bool {
+    let mtu = c.paths[i].reach.mtu.current
+    let window = c.paths[i].reach.congestion.window()
+    if c.paths[i].reach.in_flight + mtu > window { return false }
+    let rtt = c.paths[i].reach.rtt
+    let wait = c.paths[i].reach.pacer.delay(now, rtt, window, mtu)
+    // Waking up for the pacer is only worth it with something to send.
+    c.paths[i].pace_at = if c.has_backlog() { wait } else { .None }
+    wait.is_none()
+}
+
+priv fn Connection.has_backlog(c: Connection) -> bool {
+    c.streams.has_pending() || !c.outbox.is_empty() || !c.control.is_empty() || c.crypto_out.any({ b => b.has_pending() })
+}
+
+/// Fills a packet at `level` with what is due, or `.None` if nothing is.
+priv fn Connection.draft(mut c: Connection, now: u64, i: u64, level: Level, room: u64, duty: Duty, clear: bool) -> Option<Draft> {
+    let id = c.paths[i].id
+    let real: Level = if level == .OneRtt && c.app.is_none() { .ZeroRtt } else { level }
+    let ready = match real {
+        .Initial => c.initial.is_some()
+        .Handshake => c.handshake.is_some()
+        .ZeroRtt => c.early.is_some() && c.side == .Client
+        .OneRtt => true
+    }
+    if !ready { return .None }
+    let .Some(si) = c.space_index(level, id) else { return .None }
+    let .Some(head) = c.head_for(real, id, si) else { return .None }
+    let around = overhead(head)
+    if room < around + MIN_ROOM { return .None }
+    let d = Draft { head: move head, si, body: std.bytes.Bytes.new(), sent: [], eliciting: false, full: false }
+    let limit = room - around
+    let ack_due = false
+    if real != .ZeroRtt {
+        ack_due = is_due(c.spaces[si].ack_at, now)
+        if c.spaces[si].owed > 0 || ack_due { c.draft_ack(now, si, limit, mut d) }
+    }
+    let forced = c.spaces[si].probes > 0
+    if clear || forced {
+        if level == .OneRtt { c.draft_app(now, i, real, limit, duty, mut d) } else { c.draft_crypto(crypto_slot(level), limit, mut d) }
+        if (forced || c.spaces[si].want_ping) && !d.eliciting {
+            Frame.Ping.encode(mut d.body)
+            d.eliciting = true
+        }
+        if d.eliciting {
+            c.spaces[si].want_ping = false
+            if c.spaces[si].want_immediate_ack && real == .OneRtt && d.body.len() < limit {
+                Frame.ImmediateAck.encode(mut d.body)
+                c.spaces[si].want_immediate_ack = false
+            }
+        }
+    }
+    if !d.eliciting && !(ack_due && !d.body.is_empty()) { return .None }
+    .Some(move d)
+}
+
+priv fn Connection.draft_ack(mut c: Connection, now: u64, si: u64, limit: u64, mut d: Draft) {
+    let label: Option<u32> = if c.spaces[si].level == .OneRtt { c.path_label(c.spaces[si].path) } else { .None }
+    let made = c.spaces[si].ack_frame(now, label)
+    let .Some(a) = move made else { return }
+    let up_to = a.spans[0].last
+    let text = std.bytes.Bytes.new()
+    Frame.Ack(move a).encode(mut text)
+    if d.body.len() + text.len() > limit { return }
+    d.body.push_bytes(text)
+    d.sent.push(.Acked { path: c.spaces[si].path, up_to })
+}
+
+priv fn Connection.draft_crypto(mut c: Connection, slot: u64, limit: u64, mut d: Draft) {
+    // Type, offset and length take at most 13 bytes at the sizes a handshake reaches.
+    while c.crypto_out[slot].has_pending() && d.body.len() + 13 + 16 < limit {
+        let .Some(run) = c.crypto_out[slot].take(limit - d.body.len() - 13) else { break }
+        push_varint(mut d.body, 0x06)
+        push_varint(mut d.body, run.start)
+        push_varint(mut d.body, run.end - run.start)
+        c.crypto_out[slot].copy_to(run, mut d.body)
+        d.sent.push(.Crypto { start: run.start, end: run.end })
+        d.eliciting = true
+    }
+}
+
+/// Adds a frame if it fits.
+priv fn Draft.add(mut d: Draft, limit: u64, frame: Frame) -> bool {
+    let text = std.bytes.Bytes.new()
+    frame.encode(mut text)
+    if d.body.len() + text.len() > limit { return false }
+    d.body.push_bytes(text)
+    if frame.is_ack_eliciting() { d.eliciting = true }
+    true
+}
+
+priv fn Connection.draft_app(mut c: Connection, now: u64, i: u64, level: Level, limit: u64, duty: Duty, mut d: Draft) {
+    if level == .OneRtt { c.draft_upkeep(now, i, limit, mut d) }
+    if duty is .Upkeep { return }
+    if level == .OneRtt {
+        // Paths that are over can no longer acknowledge for themselves.
+        for si in 0..c.spaces.len() {
+            if si == d.si || c.spaces[si].level != .OneRtt || c.spaces[si].owed == 0 { continue }
+            let over = if c.path_index(c.spaces[si].path) is .Some(k) { c.paths[k].abandoned } else { false }
+            if over {
+                c.draft_ack(now, si, limit, mut d)
+                c.spaces[si].ack_sent()
+                d.eliciting = true
+            }
+        }
+        let k: u64 = 0
+        while k < c.control.len() {
+            if duty is .Farewell { if !(c.control[k] is .PathAbandon { .. }) { k += 1; continue } }
+            if !d.add(limit, c.control[k]) { break }
+            let .Some(frame) = c.control.try_remove(k) else { break }
+            d.sent.push(.Control(move frame))
+        }
+        if duty is .Farewell { return }
+        c.draft_crypto(2, limit, mut d)
+    }
+    while c.outbox.front() is .Some(next) {
+        let len = next.len()
+        if d.body.len() + 3 + len > limit {
+            // Paths differ in size, so one that fit when it was queued may not fit any more.
+            if d.body.is_empty() && !c.fits_somewhere(len) {
+                let _ = c.outbox.pop_front()
+                c.outbox_bytes -= len
+                continue
+            }
+            break
+        }
+        let .Some(data) = c.outbox.pop_front() else { break }
+        c.outbox_bytes -= len
+        d.eliciting = true
+        push_varint(mut d.body, 0x31)
+        push_varint(mut d.body, len)
+        d.body.push_bytes(data)
+        if c.wants_datagram_room {
+            c.wants_datagram_room = false
+            c.events.push(.DatagramRoom)
+        }
+    }
+    let before = d.body.len()
+    c.streams.fill(mut d.body, limit, mut d.sent)
+    if d.body.len() > before { d.eliciting = true }
+}
+
+priv fn Connection.fits_somewhere(c: Connection, len: u64) -> bool {
+    if c.max_datagram() is .Some(max) { len <= max } else { false }
+}
+
+/// Frames about path `i` itself.
+priv fn Connection.draft_upkeep(mut c: Connection, now: u64, i: u64, limit: u64, mut d: Draft) {
+    if c.paths[i].abandoned || c.phase == .Handshaking { return }
+    let id = c.paths[i].id
+    if c.paths[i].reach.want_challenge {
+        let token = c.rng.u64()
+        if d.add(limit, .PathChallenge(token)) {
+            c.paths[i].reach.want_challenge = false
+            c.paths[i].reach.asked.push(Challenge { token, at: now })
+            let wait = c.pto(i, .OneRtt) << std.num.min(c.paths[i].reach.ask_tries, 8)
+            c.paths[i].reach.ask_at = .Some(now + std.num.min(wait, MAX_PROBE_GAP))
+            d.full = true
+        }
+    }
+    let remote = c.paths[i].reach.remote
+    if c.paths[i].answers.find_index({ a => a.1 == remote }) is .Some(k) {
+        if d.add(limit, .PathResponse(c.paths[i].answers[k].0)) {
+            let _ = c.paths[i].answers.try_remove(k)
+            d.full = true
+        }
+    }
+    if c.paths[i].want_report {
+        c.paths[i].want_report = false
+        if remote is .Ip(addr) {
+            let seq = c.next_report
+            c.next_report += 1
+            if !d.add(limit, .ObservedAddr { seq, addr }) { c.paths[i].want_report = true }
+        }
+    }
+    if c.paths[i].want_status {
+        let frame = Frame.PathStatus { path: id, seq: c.paths[i].status_seq, backup: c.paths[i].backup }
+        if d.add(limit, frame) {
+            c.paths[i].want_status = false
+            c.paths[i].status_seq += 1
+            d.sent.push(.Control(move frame))
+        }
+    }
+}
+
+/// The closing notice, at every level the peer might be able to read.
+priv fn Connection.compose_close(mut c: Connection, now: u64) -> Option<Transmit> fails { TransportError } {
+    let target: Option<u64> = c.best_path()
+    for i in 0..c.paths.len() {
+        if target.is_none() && !c.paths[i].abandoned && c.remote_cids.contains(c.paths[i].id) { target = .Some(i) }
+    }
+    let .Some(i) = target else { return .None }
+    let id = c.paths[i].id
+    let size = std.num.min(c.paths[i].reach.mtu.current, c.paths[i].reach.allowance())
+    let out = std.bytes.Bytes.with_capacity(size)
+    let levels: Vec<Level> = []
+    if id == 0 && c.initial.is_some() && c.space_index(.Initial, 0).is_some() { levels.push(.Initial) }
+    if id == 0 && c.handshake.is_some() && c.space_index(.Handshake, 0).is_some() { levels.push(.Handshake) }
+    // A server's 1-RTT keys work before the client can read them; the client's do not exist till later.
+    if c.app.is_some() { levels.push(.OneRtt) }
+    let left = levels.len()
+    for level in levels {
+        left -= 1
+        let .Some(si) = c.space_index(level, id) else { continue }
+        let .Some(h) = c.head_for(level, id, si) else { continue }
+        let body = std.bytes.Bytes.new()
+        if level != .OneRtt && c.close_frame is .AppClose { .. } {
+            // What an application says is not for eyes the handshake has not cleared.
+            Frame.Close { code: TransportCode.Application.to_u64(), frame: 0, reason: [] }.encode(mut body)
+        } else {
+            c.close_frame.encode(mut body)
+        }
+        if out.len() + overhead(h) + body.len() > size { continue }
+        let pad = if left == 0 && levels[0] == .Initial && size >= FULL_SIZE { FULL_SIZE - std.num.min(out.len(), FULL_SIZE) } else { 0 }
+        c.seal(h, si, body, pad, mut out)?
+    }
+    if out.is_empty() { return .None }
+    c.count_sent(now, i, out.len())
+    .Some(Transmit { to: c.paths[i].reach.remote, bytes: out.into_vec() })
+}

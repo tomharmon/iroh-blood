@@ -1,0 +1,537 @@
+namespace iroh.quic
+
+// Whole connections over a simulated network. Everything derives from the seed, so any failure
+// replays exactly.
+
+/// A way between the two hosts: the client sees the server at `server` and the other way round.
+priv struct Link {
+    client: Route
+    server: Route
+    up: bool
+    latency: u64
+    mtu: u64
+    /// Behind NATs: a side can be reached only once it has sent something itself.
+    nat: bool
+    client_spoke: bool
+    server_spoke: bool
+}
+
+priv struct Flying {
+    at: u64
+    to_server: bool
+    from: Route
+    bytes: Vec<u8>
+}
+
+priv struct World {
+    now: u64
+    client: Connection
+    server: Option<Connection>
+    server_config: QuicConfig
+    vault: TicketVault
+    client_vault: TicketVault
+    links: Vec<Link>
+    flying: Vec<Flying>
+    rng: std.rand.Rng
+    /// Percent of datagrams lost, and the most extra delay any suffers.
+    loss: u64
+    jitter: u64
+    steps: u64
+    datagrams: u64
+    client_events: Vec<Event>
+    server_events: Vec<Event>
+}
+
+priv const CLIENT_SECRET: [u8; 32] = [1; 32]
+priv const SERVER_SECRET: [u8; 32] = [2; 32]
+
+priv fn ip(last: u8, port: u16) -> Route {
+    .Ip(iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0200 | last.to_u32()), port)))
+}
+
+priv fn as_ip(r: Route) -> iroh.base.IpPort {
+    match r { .Ip(a) => a, .Handle(n) => iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)) }
+}
+
+priv fn link(client: Route, server: Route) -> Link {
+    Link { client, server, up: true, latency: 20 * MILLIS, mtu: 1500, nat: false, client_spoke: false, server_spoke: false }
+}
+
+priv fn block(byte: u8, seed: u64) -> [u8; 32] {
+    let out: [u8; 32] = [byte; 32]
+    for i in 0..8 { out[i] = ((seed >> (i * 8)) & 0xff).to_u8() }
+    out
+}
+
+priv fn identity(seed: [u8; 32]) -> iroh.base.EndpointId {
+    let key = iroh.base.SecretKey.from_bytes(seed)
+    let id = key.public()
+    key.wipe()
+    id
+}
+
+priv fn dial(config: QuicConfig, seed: u64, now: u64, ticket: Option<Ticket>) -> Connection {
+    Connection.client(now, Dial {
+        config: config.clone(), to: ip(2, 200), server: identity(SERVER_SECRET), alpns: [b"test".to_vec()], ticket: ticket.clone(), token: []
+        reset_key: [3; 32], seed: block(4, seed)
+    })
+}
+
+priv fn world(config: QuicConfig, seed: u64) -> World {
+    World {
+        now: SECONDS, client: dial(config, seed, SECONDS, .None), server: .None, server_config: config.clone()
+        vault: TicketVault.new([5; 32]), client_vault: TicketVault.new([6; 32]), links: [link(ip(1, 100), ip(2, 200))]
+        flying: [], rng: std.rand.seeded(seed), loss: 0, jitter: 0, steps: 0, datagrams: 0, client_events: [], server_events: []
+    }
+}
+
+/// Puts a datagram on whichever link leads to `to`, if any.
+priv fn World.launch(mut w: World, to_server: bool, t: Transmit) {
+    w.datagrams += 1
+    for i in 0..w.links.len() {
+        if (if to_server { w.links[i].server } else { w.links[i].client }) != t.to { continue }
+        if to_server { w.links[i].client_spoke = true } else { w.links[i].server_spoke = true }
+        let through = !w.links[i].nat || (if to_server { w.links[i].server_spoke } else { w.links[i].client_spoke })
+        if !w.links[i].up || !through || t.bytes.len() > w.links[i].mtu || w.rng.below(100) < w.loss { return }
+        let late = if w.jitter > 0 { w.rng.below(w.jitter) } else { 0 }
+        let from = if to_server { w.links[i].client } else { w.links[i].server }
+        w.flying.push(Flying { at: w.now + w.links[i].latency + late, to_server, from, bytes: t.bytes.clone() })
+        return
+    }
+}
+
+priv fn World.flush(mut w: World) {
+    while w.client.next_transmit(w.now) is .Some(t) { w.launch(true, t) }
+    let taken = w.server.take()
+    if move taken is .Some(s) {
+        while s.next_transmit(w.now) is .Some(t) { w.launch(false, t) }
+        for e in move s.take_events() { w.server_events.push(move e) }
+        w.server = .Some(move s)
+    }
+    for e in move w.client.take_events() { w.client_events.push(move e) }
+}
+
+priv fn World.deliver(mut w: World, f: Flying, client_key: iroh.base.SecretKey, server_key: iroh.base.SecretKey) {
+    if !f.to_server {
+        w.client.receive(w.now, f.from, f.bytes, client_key, mut w.client_vault)
+        return
+    }
+    if w.server.is_none() {
+        let head = read_head(f.bytes, 0) catch { BadHeader.Malformed | BadHeader.UnsupportedVersion { .. } => return }
+        if head.kind != .Initial { return }
+        w.server = .Some(Connection.server(w.now, Answer {
+            config: w.server_config.clone(), from: f.from, alpns: [b"test".to_vec()], dcid: head.dcid, peer_cid: head.scid
+            before_retry: .None, reset_key: [7; 32], seed: block(8, w.now)
+        }))
+    }
+    let taken = w.server.take()
+    if move taken is .Some(s) {
+        s.receive(w.now, f.from, f.bytes, server_key, mut w.vault)
+        w.server = .Some(move s)
+    }
+}
+
+/// Lets time pass until `done`, or for at most `span`. Returns whether `done` came true.
+priv fn World.run(mut w: World, span: u64, done: |World| -> bool) -> bool {
+    let client_key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let server_key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    let end = w.now + span
+    let ok = false
+    loop {
+        w.flush()
+        if done(w) {
+            ok = true
+            break
+        }
+        w.steps += 1
+        if w.steps > 400_000 { break }
+        let next = std.num.min(w.client.next_timeout() ?? std.u64.MAX, if w.server is .Some(s) { s.next_timeout() ?? std.u64.MAX } else { std.u64.MAX })
+        let first: Option<u64> = .None
+        for i in 0..w.flying.len() {
+            // Datagrams sent at the same moment arrive in the order they left.
+            if w.flying[i].at < next || (first.is_none() && w.flying[i].at == next) {
+                first = .Some(i)
+                next = w.flying[i].at
+            }
+        }
+        if next > end { break }
+        w.now = std.num.max(w.now, next)
+        if first is .Some(i) {
+            let landed = w.flying.try_remove(i)
+            if move landed is .Some(f) { w.deliver(f, client_key, server_key) }
+            continue
+        }
+        w.client.on_timeout(w.now)
+        let taken = w.server.take()
+        if move taken is .Some(s) {
+            s.on_timeout(w.now)
+            w.server = .Some(move s)
+        }
+    }
+    client_key.wipe()
+    server_key.wipe()
+    if !ok { w.now = end }
+    ok
+}
+
+/// Does something to the server's connection.
+priv fn World.serve(mut w: World, act: |mut Connection| -> ()) {
+    let taken = w.server.take()
+    if move taken is .Some(s) {
+        act(mut s)
+        w.server = .Some(move s)
+    }
+}
+
+priv fn server_phase(w: World) -> Phase { if w.server is .Some(s) { s.phase() } else { .Handshaking } }
+
+priv fn World.connect(mut w: World) -> bool {
+    w.run(20 * SECONDS, { w => w.client.is_established() && w.client.confirmed && server_phase(w) == .Established })
+}
+
+priv fn saw(events: Vec<Event>, pred: |Event| -> bool) -> bool { events.any(pred) }
+
+/// Like `assert`, but says what the connections had to say for themselves.
+priv fn must(ok: bool, why: str) {
+    if !ok { let _ = dbg(why.clone()) }
+    assert(ok)
+}
+
+priv fn reasons(w: World) -> str {
+    let out = ""
+    if w.client.close_reason() is .Some(r) { out.push("client $r; ") }
+    if w.server is .Some(s) { if s.close_reason() is .Some(r) { out.push("server $r") } }
+    out
+}
+
+/// Sends `size` bytes each way over streams and checks that they arrive.
+priv fn World.exchange(mut w: World, size: u64, span: u64) -> bool {
+    let data = pattern(size)
+    let .Some(id) = w.client.streams.open(.Bi) else { return false }
+    let up: u64 = 0
+    let down: u64 = 0
+    let at_server: Vec<u8> = []
+    let at_client: Vec<u8> = []
+    let done_server = false
+    let done_client = false
+    let end = w.now + span
+    while w.now < end && !(done_server && done_client) {
+        w.serve() { mut s =>
+            push_some(mut s, id, data, mut down)
+            done_server = pull_some(mut s, id, mut at_server) || done_server
+        }
+        push_some(mut w.client, id, data, mut up)
+        done_client = pull_some(mut w.client, id, mut at_client) || done_client
+        w.client_events.clear()
+        w.server_events.clear()
+        if !w.run(end - w.now, { w => saw(w.client_events, is_stream) || saw(w.server_events, is_stream) }) { break }
+    }
+    done_server && done_client && at_server == data && at_client == data
+}
+
+priv fn is_stream(e: Event) -> bool { e is .Stream(_) }
+
+priv fn push_some(mut c: Connection, id: u64, data: Vec<u8>, mut at: u64) {
+    if at > data.len() { return }
+    while at < data.len() {
+        let n = c.streams.write(id, data.view_of()[at..data.len()]) catch { WriteError.Blocked | WriteError.Closed | WriteError.Stopped(_) => return }
+        at += n
+    }
+    let ended = try { c.streams.finish(id)? }
+    if ended.is_ok() { at = data.len() + 1 }
+}
+
+priv fn pull_some(mut c: Connection, id: u64, mut into: Vec<u8>) -> bool {
+    loop {
+        match c.streams.read(id, 65536) {
+            .Data(d) => into.push_bytes(d)
+            .Finished => return true
+            _ => return false
+        }
+    }
+}
+
+test "two endpoints connect, prove who they are, and agree on everything" {
+    let w = world(QuicConfig {}, 1)
+    must(w.connect(), reasons(w))
+    assert(w.client.peer() == .Some(identity(SERVER_SECRET)))
+    let .Some(s) = w.server else { return assert(false) }
+    assert(s.peer() == .Some(identity(CLIENT_SECRET)))
+    assert(s.protocol() == b"test".to_vec() && w.client.protocol() == b"test".to_vec())
+    assert(w.client.export_secret("x", b"ctx", 32) == s.export_secret("x", b"ctx", 32))
+    assert(w.client.export_secret("x", b"ctx", 32).is_some())
+    assert(w.client.is_multipath() && s.is_multipath())
+    assert(saw(w.client_events, { e => e is .Connected }) && saw(w.client_events, { e => e is .PathOpened(0) }))
+}
+
+test "streams carry data both ways" {
+    let w = world(QuicConfig {}, 2)
+    must(w.connect(), reasons(w))
+    must(w.exchange(300_000, 20 * SECONDS), reasons(w))
+    // MTU discovery had time to run on both sides.
+    let .Some(p) = w.client.path(0) else { return assert(false) }
+    assert(p.stats.mtu == 1452)
+    assert(p.stats.lost_packets == 0)
+    assert(p.stats.rtt >= 40 * MILLIS && p.stats.rtt < 60 * MILLIS)
+}
+
+test "connections survive loss and reordering" (seed: u64) {
+    let w = world(QuicConfig {}, seed)
+    w.loss = 10
+    w.jitter = 15 * MILLIS
+    must(w.connect(), reasons(w))
+    must(w.exchange(150_000, 120 * SECONDS), reasons(w))
+}
+
+test "an idle connection stays up, quietly" {
+    let w = world(QuicConfig {}, 3)
+    must(w.connect(), reasons(w))
+    let _ = w.run(10 * SECONDS, { _ => false })
+    let before = w.datagrams
+    let _ = w.run(120 * SECONDS, { _ => false })
+    must(w.client.is_established() && server_phase(w) == .Established, reasons(w))
+    // Keep-alives every five seconds, answered, and nothing else.
+    let sent = w.datagrams - before
+    must(sent >= 40 && sent <= 150, "$sent datagrams")
+}
+
+test "a dead link ends the connection on both sides" {
+    let w = world(QuicConfig {}, 4)
+    must(w.connect(), reasons(w))
+    w.links[0].up = false
+    assert(w.run(40 * SECONDS, { w => w.client.phase() == .Drained && server_phase(w) == .Drained }))
+    assert(w.client.close_reason() == .Some(.TimedOut))
+}
+
+test "closing tells the other side why" {
+    let w = world(QuicConfig {}, 5)
+    must(w.connect(), reasons(w))
+    w.client.close(w.now, 42, b"done here")
+    assert(w.run(5 * SECONDS, { w => w.client.phase() == .Drained && server_phase(w) == .Drained }))
+    let .Some(s) = w.server else { return assert(false) }
+    assert(s.close_reason() == .Some(.Remote { code: 42, reason: b"done here".to_vec() }))
+    assert(w.client.close_reason() == .Some(.Local { code: 42, reason: b"done here".to_vec() }))
+    assert(w.client.take_notes().contains(.Drained))
+}
+
+test "someone else's identity is refused" {
+    let w = world(QuicConfig {}, 6)
+    w.client = Connection.client(w.now, Dial {
+        config: QuicConfig {}, to: ip(2, 200), server: identity([9; 32]), alpns: [b"test".to_vec()], ticket: .None, token: []
+        reset_key: [3; 32], seed: [4; 32]
+    })
+    assert(!w.connect())
+    assert(w.client.close_reason() is .Some(.Transport(_)))
+}
+
+test "datagrams arrive, and too large ones are refused" {
+    let w = world(QuicConfig {}, 7)
+    must(w.connect(), reasons(w))
+    let .Some(max) = w.client.max_datagram() else { return assert(false) }
+    assert(max > 1100)
+    let big: Vec<u8> = Vec.filled(max + 1, 1)
+    let refused = try { w.client.send_datagram(big, false)? }
+    assert(refused == .Err(.TooLarge))
+    big.truncate(max)
+    w.client.send_datagram(big, false)?
+    w.client.send_datagram(b"small", false)?
+    assert(w.run(SECONDS, { w => saw(w.server_events, { e => e is .DatagramArrived }) }))
+    let _ = w.run(SECONDS, { _ => false })
+    let got: Vec<Vec<u8>> = []
+    w.serve() { mut s => while s.receive_datagram() is .Some(d) { got.push(d.clone()) } }
+    assert(got == [big, b"small".to_vec()])
+}
+
+test "keys can be replaced again and again" {
+    let w = world(QuicConfig {}, 8)
+    must(w.connect(), reasons(w))
+    let updates: u64 = 0
+    for _ in 0..12 {
+        if w.client.update_keys(w.now) { updates += 1 }
+        must(w.exchange(20_000, 10 * SECONDS), reasons(w))
+        w.serve() { mut s => let _ = s.update_keys(SECONDS) }
+    }
+    assert(updates >= 2)
+}
+
+test "a second path takes over when the first dies" {
+    let w = world(QuicConfig {}, 9)
+    w.links.push(link(ip(11, 100), ip(12, 200)))
+    must(w.connect(), reasons(w))
+    let _ = w.run(SECONDS, { _ => false })
+    let id = w.client.open_path(w.now, ip(12, 200), false)?
+    assert(id == 1)
+    assert(w.run(5 * SECONDS, { w => saw(w.client_events, { e => e is .PathOpened(1) }) && saw(w.server_events, { e => e is .PathOpened(1) }) }))
+    w.links[0].up = false
+    must(w.exchange(100_000, 60 * SECONDS), reasons(w))
+    let _ = w.run(20 * SECONDS, { _ => false })
+    must(w.client.path(0).is_none(), "the dead path is still there")
+    assert(w.client.is_established() && w.client.paths().len() == 1)
+}
+
+test "backup paths stay quiet until they are needed" {
+    let w = world(QuicConfig {}, 10)
+    w.links.push(link(ip(11, 100), ip(12, 200)))
+    must(w.connect(), reasons(w))
+    let _ = w.run(SECONDS, { _ => false })
+    let id = w.client.open_path(w.now, ip(12, 200), true)?
+    must(w.run(5 * SECONDS, { w => saw(w.server_events, { e => e is .PeerPathStatus { path: 1, backup: true } }) }), reasons(w))
+    must(w.exchange(100_000, 20 * SECONDS), reasons(w))
+    let .Some(p) = w.client.path(id) else { return assert(false) }
+    must(p.stats.sent_bytes < 20_000, "${p.stats.sent_bytes} bytes on the backup")
+    // Turned into a regular path, and the first closed, it does all the work.
+    w.client.set_backup(id, false)?
+    w.client.close_path(0, 7)?
+    must(w.run(5 * SECONDS, { w => saw(w.client_events, { e => e is .PathClosed { path: 0, .. } }) }), reasons(w))
+    assert(saw(w.server_events, { e => e is .PathAbandoned { path: 0, reason: .Peer(7) } }))
+    must(w.exchange(100_000, 20 * SECONDS), reasons(w))
+    let last = try { w.client.close_path(id, 0)? }
+    assert(last == .Err(.LastPath))
+}
+
+test "path numbers never run out" {
+    let w = world(QuicConfig {}, 11)
+    w.links.push(link(ip(11, 100), ip(12, 200)))
+    must(w.connect(), reasons(w))
+    let last: u32 = 0
+    for _ in 0..20 {
+        let _ = w.run(2 * SECONDS, { _ => false })
+        last = w.client.open_path(w.now, ip(12, 200), true)?
+        let _ = w.run(SECONDS, { _ => false })
+        w.client.close_path(last, 0)?
+    }
+    assert(last == 20)
+    must(w.exchange(10_000, 20 * SECONDS), reasons(w))
+}
+
+test "a client that changes address is followed" {
+    let w = world(QuicConfig {}, 12)
+    must(w.connect(), reasons(w))
+    must(w.exchange(10_000, 10 * SECONDS), reasons(w))
+    w.links[0].client = ip(33, 4444)
+    must(w.exchange(100_000, 20 * SECONDS), reasons(w))
+    let .Some(s) = w.server else { return assert(false) }
+    let .Some(p) = s.path(0) else { return assert(false) }
+    assert(p.remote == ip(33, 4444) && p.validated)
+}
+
+test "NAT traversal finds a direct path where neither side could connect alone" {
+    let w = world(QuicConfig {}, 13)
+    // The first link is a relay; the second leads through both NATs.
+    w.links[0].client = .Handle(1)
+    w.links[0].server = ip(2, 200)
+    w.links.push(link(ip(11, 100), ip(12, 200)))
+    w.links[1].nat = true
+    w.links[1].latency = 5 * MILLIS
+    must(w.connect(), reasons(w))
+    w.serve() { mut s => let _ = try { s.add_nat_address(as_ip(ip(12, 200)))? } }
+    w.client.add_nat_address(as_ip(ip(11, 100)))?
+    must(w.run(2 * SECONDS, { w => saw(w.client_events, { e => e is .NatAddressAdded(_) }) }), reasons(w))
+    let probing = w.client.start_nat_round(w.now)?
+    assert(probing == [as_ip(ip(12, 200))])
+    must(w.run(5 * SECONDS, { w => saw(w.client_events, { e => e is .PathOpened(1) }) }), reasons(w))
+    let .Some(p) = w.client.path(1) else { return assert(false) }
+    assert(p.remote == ip(12, 200) && p.backup)
+}
+
+test "each side learns how the other sees it" {
+    let w = world(QuicConfig { report_addresses: true, learn_addresses: true }, 14)
+    must(w.connect(), reasons(w))
+    must(w.run(2 * SECONDS, { w => saw(w.client_events, { e => e is .ObservedAddr { .. } }) }), reasons(w))
+    let .Some(p) = w.client.path(0) else { return assert(false) }
+    assert(p.observed == .Some(as_ip(ip(1, 100))))
+}
+
+test "a returning client sends data in its first packet" {
+    let w = world(QuicConfig {}, 15)
+    must(w.connect(), reasons(w))
+    must(w.run(2 * SECONDS, { w => saw(w.client_events, { e => e is .Resumable(_) }) }), reasons(w))
+    let ticket: Option<Ticket> = .None
+    for e in w.client_events { if e is .Resumable(t) { ticket = .Some(t.clone()) } }
+    // Start again with the same server, which kept its vault.
+    w.client = dial(QuicConfig {}, 99, w.now, ticket)
+    w.server = .None
+    w.flying.clear()
+    w.server_events.clear()
+    assert(w.client.has_early_data())
+    let .Some(id) = w.client.streams.open(.Uni) else { return assert(false) }
+    let _ = w.client.streams.write(id, b"early bird")?
+    w.client.streams.finish(id)?
+    let started = w.now
+    must(w.run(SECONDS, { w => saw(w.server_events, is_stream) }), reasons(w))
+    must(w.now - started == 20 * MILLIS, "early data took ${w.now - started}")
+    let got: Vec<u8> = []
+    w.serve() { mut s => let _ = pull_some(mut s, id, mut got) }
+    assert(got == b"early bird".to_vec())
+    must(w.connect(), reasons(w))
+    assert(w.client.early_data_accepted() == .Some(true))
+}
+
+test "refused early data is reported, and the connection goes on" {
+    let w = world(QuicConfig {}, 16)
+    must(w.connect(), reasons(w))
+    must(w.run(2 * SECONDS, { w => saw(w.client_events, { e => e is .Resumable(_) }) }), reasons(w))
+    let ticket: Option<Ticket> = .None
+    for e in w.client_events { if e is .Resumable(t) { ticket = .Some(t.clone()) } }
+    w.client = dial(QuicConfig {}, 98, w.now, ticket)
+    w.server = .None
+    w.vault = TicketVault.new([77; 32])
+    w.flying.clear()
+    let .Some(id) = w.client.streams.open(.Uni) else { return assert(false) }
+    let _ = w.client.streams.write(id, b"lost bird")?
+    must(w.connect(), reasons(w))
+    assert(w.client.early_data_accepted() == .Some(false))
+    assert(saw(w.client_events, { e => e is .EarlyDataRefused }))
+    must(w.exchange(10_000, 10 * SECONDS), reasons(w))
+}
+
+test "garbage does no harm" (seed: u64) {
+    let w = world(QuicConfig {}, seed)
+    must(w.connect(), reasons(w))
+    let key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let real: Vec<u8> = []
+    w.client.ping(.None)
+    if w.client.next_transmit(w.now) is .Some(t) { real = t.bytes.clone() }
+    for _ in 0..200 {
+        let bad = real.clone()
+        for _ in 0..1 + w.rng.below(4) { bad[w.rng.below(bad.len())] = w.rng.below(256).to_u8() }
+        bad.truncate(1 + w.rng.below(bad.len()))
+        w.client.receive(w.now, ip(2, 200), bad, key, mut w.client_vault)
+    }
+    key.wipe()
+    must(w.exchange(10_000, 20 * SECONDS), reasons(w))
+}
+
+test "after a network change, lost paths are replaced and the rest kept" {
+    let w = world(QuicConfig {}, 17)
+    w.links.push(link(ip(11, 100), ip(12, 200)))
+    must(w.connect(), reasons(w))
+    let _ = w.run(SECONDS, { _ => false })
+    let _ = w.client.open_path(w.now, ip(12, 200), true)?
+    let _ = w.run(2 * SECONDS, { _ => false })
+    // Only the first route survives; the client's address on the second is now another.
+    w.links[1].client = ip(44, 100)
+    let lost = ip(12, 200)
+    w.client.network_changed(w.now, { r => r != lost })
+    must(w.run(5 * SECONDS, { w => saw(w.client_events, { e => e is .PathOpened(2) }) }), reasons(w))
+    assert(saw(w.client_events, { e => e is .PathAbandoned { path: 1, reason: .NetworkChanged } }))
+    let .Some(p) = w.client.path(2) else { return assert(false) }
+    assert(p.backup && p.remote == lost)
+    // Everything lost at once: replacements come first, so the connection never stands without a path.
+    w.client.network_changed(w.now, { _ => false })
+    let _ = w.run(5 * SECONDS, { _ => false })
+    must(w.exchange(50_000, 20 * SECONDS), reasons(w))
+    assert(w.client.paths().len() == 2)
+}
+
+test "paths without an answer give up, and the connection with the last of them" {
+    let w = world(QuicConfig {}, 18)
+    must(w.connect(), reasons(w))
+    let _ = w.run(SECONDS, { _ => false })
+    // Nobody lives there.
+    let id = w.client.open_path(w.now, ip(99, 1), false)?
+    must(w.exchange(50_000, 5 * SECONDS), reasons(w))
+    let _ = w.run(20 * SECONDS, { _ => false })
+    assert(saw(w.client_events, { e => e is .PathAbandoned { path: 1, reason: .TimedOut } }))
+    assert(id == 1 && w.client.is_established())
+}

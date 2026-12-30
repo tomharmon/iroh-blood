@@ -1,0 +1,67 @@
+namespace iroh.quic
+
+/// The connection IDs we gave the peer for one path.
+struct LocalCids {
+    live: Map<u64, Cid>
+    next_seq: u64
+}
+
+/// An ID the peer gave us to address it by.
+@derive(Copy)
+struct RemoteCid {
+    seq: u64
+    cid: Cid
+    /// Unknown only for the IDs of a handshake.
+    token: Option<ResetToken>
+}
+
+/// The connection IDs the peer gave us for one path. We use one at a time, and switch when our
+/// address changes, so that an onlooker cannot link the two.
+struct RemoteCids {
+    active: RemoteCid
+    /// Unused ones, oldest first.
+    spare: Vec<RemoteCid>
+    /// Sequence numbers we already gave up.
+    gone: RangeSet
+}
+
+priv fn remote_cids(first: RemoteCid) -> RemoteCids { RemoteCids { active: first, spare: [], gone: RangeSet.new() } }
+
+fn RemoteCids.retire(mut r: RemoteCids, seq: u64) { let _ = r.gone.insert(Run { start: seq, end: seq + 1 }) }
+
+/// Switches to the next ID, returning the retired sequence number, or `.None` without a spare.
+fn RemoteCids.rotate(mut r: RemoteCids) -> Option<u64> {
+    let .Some(next) = r.spare.try_remove(0) else { return .None }
+    let old = r.active.seq
+    r.retire(old)
+    r.active = next
+    .Some(old)
+}
+
+/// Takes in a newly issued ID, returning the sequence numbers to retire in answer.
+fn RemoteCids.add(mut r: RemoteCids, new: RemoteCid, retire_before: u64) -> Vec<u64> fails { TransportError } {
+    if r.active.seq == new.seq {
+        if r.active.cid != new.cid { fail violation("connection ID number reused") }
+        return []
+    }
+    for s in r.spare {
+        if s.seq == new.seq {
+            if s.cid != new.cid { fail violation("connection ID number reused") }
+            return []
+        }
+    }
+    let retired: Vec<u64> = []
+    if r.gone.contains(new.seq) { return [new.seq] }
+    r.spare.push(new)
+    r.spare.sort_by_key { s => s.seq }
+    while !r.spare.is_empty() && r.spare[0].seq < retire_before {
+        let .Some(old) = r.spare.try_remove(0) else { break }
+        r.retire(old.seq)
+        retired.push(old.seq)
+    }
+    if r.active.seq < retire_before {
+        if r.rotate() is .Some(old) { retired.push(old) }
+    }
+    if r.spare.len() + 1 > REMOTE_CID_LIMIT { fail TransportError.new(.ConnectionIdLimit, "too many connection IDs") }
+    retired
+}

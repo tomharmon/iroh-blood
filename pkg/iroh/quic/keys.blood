@@ -1,0 +1,85 @@
+namespace iroh.quic
+
+/// Keys for both directions at one encryption level.
+struct LevelKeys {
+    read: DirectionKeys
+    write: DirectionKeys
+}
+
+priv fn internal(why: str) -> TransportError { TransportError.new(.Internal, why) }
+
+priv fn direction_keys(suite: Suite, secret: [u8]) -> DirectionKeys fails { TransportError } {
+    DirectionKeys.derive(suite, secret) catch { _ => fail internal("could not derive keys") }
+}
+
+/// The keys either side starts from, which anyone who saw the first packet can compute.
+priv fn initial_keys(side: Side, dcid: Cid) -> LevelKeys fails { TransportError } {
+    let id = dcid.to_vec()
+    LevelKeys {
+        read: direction_keys(.Aes128Gcm, initial_secret(id, side == .Server))?
+        write: direction_keys(.Aes128Gcm, initial_secret(id, side == .Client))?
+    }
+}
+
+/// 1-RTT keys, which either side may replace while the connection runs (RFC 9001 section 6).
+struct AppKeys {
+    suite: Suite
+    read: DirectionKeys
+    write: DirectionKeys
+    read_secret: Vec<u8>
+    write_secret: Vec<u8>
+    /// Ready before it is needed, so that a forged packet costs no more time than a real one.
+    next_read: PacketKey
+    /// Still accepted for packets that were overtaken by the update.
+    old_read: Option<PacketKey>
+    phase: bool
+}
+
+/// Packets one AES key may protect, with room to spare below the limit of 2^23.
+priv const SEAL_LIMIT: u64 = 8_000_000
+
+priv fn next_secret(suite: Suite, secret: [u8]) -> Vec<u8> { suite.expand_label(secret, "quic ku", [], suite.hash_len()) }
+
+priv fn next_packet_key(suite: Suite, secret: [u8]) -> PacketKey fails { TransportError } {
+    PacketKey.derive(suite, next_secret(suite, secret)) catch { _ => fail internal("could not derive the next keys") }
+}
+
+priv fn app_keys(suite: Suite, read: Vec<u8>, write: Vec<u8>) -> AppKeys fails { TransportError } {
+    AppKeys {
+        suite, read: direction_keys(suite, read)?, write: direction_keys(suite, write)?
+        next_read: next_packet_key(suite, read)?, old_read: .None, phase: false
+        read_secret: read.clone(), write_secret: write.clone()
+    }
+}
+
+/// Moves both directions to the next generation. Header keys never change.
+fn AppKeys.advance(mut k: AppKeys) fails { TransportError } {
+    let write = next_packet_key(k.suite, k.write_secret)?
+    k.write_secret = next_secret(k.suite, k.write_secret)
+    k.read_secret = next_secret(k.suite, k.read_secret)
+    let after = next_packet_key(k.suite, k.read_secret)?
+    k.write.packet = move write
+    let current = std.mem.replace(mut k.next_read, move after)
+    k.old_read = .Some(std.mem.replace(mut k.read.packet, move current))
+    k.phase = !k.phase
+}
+
+/// What opening a 1-RTT packet revealed about its keys.
+@derive(Copy, Eq)
+enum KeyAge { Current, Old, Next }
+
+/// Decrypts a packet, working out which generation of keys sealed it.
+fn AppKeys.open(k: AppKeys, phase: bool, path: u32, number: u64, header: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> KeyAge
+    fails { Undecryptable }
+{
+    if phase == k.phase {
+        k.read.packet.open(path, number, header, sealed, mut out)?
+        return .Current
+    }
+    if k.old_read is .Some(old) {
+        let opened = try old.open(path, number, header, sealed, mut out)
+        if opened.is_ok() { return .Old }
+    }
+    k.next_read.open(path, number, header, sealed, mut out)?
+    .Next
+}
