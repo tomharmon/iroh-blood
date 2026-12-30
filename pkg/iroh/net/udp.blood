@@ -4,7 +4,17 @@ namespace iroh.net
 pub struct Udp {
     priv fd: std.os.Fd
     priv port: u16
+    /// The system takes many datagrams at a time, and hands them over so.
+    priv in_bulk: bool
 }
+
+/// What to ask of the system for a socket's buffers; the same as upstream. Systems have limits of their own.
+priv const BUFFER_SIZE: u32 = 7_340_032
+/// The most datagrams that systems accept in one lot, and the most bytes, whatever the IP version.
+pub const MAX_LOT: u64 = 64
+pub const MAX_LOT_SIZE: u64 = 65_000
+/// How long to wait, up to three times, for room in a full send buffer.
+priv const ROOM_MS: u64 = 20
 
 pub fn Udp.bind(addr: std.sys.SocketAddr) -> Udp needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.socket(addr.family(), .Datagram)?
@@ -16,7 +26,7 @@ pub fn Udp.bind(addr: std.sys.SocketAddr) -> Udp needs { std.sys.Net } fails { s
         std.sys.Net.local_port(fd)?
     }
     match ready {
-        .Ok(port) => Udp { fd, port }
+        .Ok(port) => Udp { fd, port, in_bulk: false }
         .Err(e) => {
             std.sys.Net.close_quiet(move fd)
             fail e
@@ -41,6 +51,63 @@ pub fn Udp.receive(u: Udp, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAd
         }
     }
     .None
+}
+
+/// Prepares for bulk transfers: larger buffers, and many datagrams at a time where the system can.
+/// From then on, receive with `receive_lot` only.
+pub fn Udp.speed_up(mut u: Udp) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_buffer_sizes(u.fd, BUFFER_SIZE, BUFFER_SIZE)
+    u.in_bulk = (try std.sys.Net.set_receive_merging(u.fd, true)).is_ok()
+}
+
+/// Appends datagrams of one sender to `into`, one or many. Answers the sender, and the size of each
+/// datagram but the last, which may be shorter.
+pub fn Udp.receive_lot(u: Udp, mut into: std.bytes.Bytes) -> Option<(std.sys.SocketAddr, u64)> needs { std.sys.Net } {
+    if !u.in_bulk {
+        let start = into.len()
+        let .Some(from) = u.receive(mut into) else { return .None }
+        return .Some((from, into.len() - start))
+    }
+    // As in `receive`.
+    for _ in 0..16 {
+        match try std.sys.Net.recv_segments(u.fd, mut into) {
+            .Ok(info) => return .Some((info.addr, info.segment))
+            .Err(e) => if e.kind == .WouldBlock { return .None }
+        }
+    }
+    .None
+}
+
+/// Sends the datagrams that lie end to end in `lot`, each of `size` bytes but the last, which may be
+/// shorter: at most `MAX_LOT` of them, and `MAX_LOT_SIZE` bytes if there are several. Waits a little if
+/// there is no room, since a whole lot is too much to lose for that.
+pub fn Udp.send_lot(u: Udp, to: std.sys.SocketAddr, lot: [u8], size: u64) needs { std.sys.Net, std.sys.Poll } {
+    if size == 0 { return }
+    if u.in_bulk && lot.len() > size {
+        for _ in 0..3 {
+            match try std.sys.Net.send_segments(u.fd, to, lot, size.to_u16()) {
+                .Ok(_) => return
+                // Some routes and network cards cannot have it so. One by one may still do.
+                .Err(e) => if e.kind == .WouldBlock { u.wait_for_room() } else { break }
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < lot.len() {
+        let end = std.num.min(at + size, lot.len())
+        let _ = u.send(to, lot[at..end])
+        at = end
+    }
+}
+
+priv fn Udp.wait_for_room(u: Udp) needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let _: Option<()> = try {
+        let source = slot.io(u.fd.borrow(), std.sys.Interest.of(.Writable))?
+        let _ = std.sync.wait_any(mut slot, [source], .Some(after_ms(ROOM_MS)))?
+        let _ = slot.remove(source)?
+    }
+    slot.close() ?? ()
 }
 
 /// Has `slot` watch for arriving datagrams.

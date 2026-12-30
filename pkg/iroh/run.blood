@@ -92,6 +92,7 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
     let perch = Perch.at(endpoint, .Driver)
     let sources = sockets.watch(mut perch.slot) catch { std.sys.IoError { .. } => [] }
     let arrived = Arrivals.new()
+    let lot = std.bytes.Bytes.new()
     loop {
         let departing: Vec<(iroh.base.IpPort, Vec<u8>)> = []
         let is_busy = false
@@ -109,7 +110,7 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
             key_log = std.mem.take(mut turn.key_log)
         }
         for line in key_log { Hooks.log_key(line) }
-        for d in departing { let _ = sockets.send(d.0, d.1) }
+        sockets.send(departing, mut lot)
         if is_done { break }
         if renew {
             for src in sources { let _ = perch.slot.remove(src) ?? false }

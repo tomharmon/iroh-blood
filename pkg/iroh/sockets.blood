@@ -47,6 +47,11 @@ priv linear struct Bound {
     wish: Bind
 }
 
+priv fn ready(move udp: iroh.net.Udp, wish: Bind) -> Bound needs { std.sys.Net } {
+    udp.speed_up()
+    Bound { udp, wish }
+}
+
 linear struct Sockets { all: Vec<Bound> }
 
 /// Binds every socket, or none if a required one fails.
@@ -58,7 +63,7 @@ fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { Bind
     let failure: Option<BindError> = .None
     for w in wishes {
         match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-            .Ok(udp) => all.push_linear(Bound { udp, wish: w })
+            .Ok(udp) => all.push_linear(ready(move udp, w))
             .Err(e) => if w.is_required && failure.is_none() { failure = .Some(.Failed { addr: w.addr, why: "$e" }) }
         }
     }
@@ -80,8 +85,31 @@ fn Sockets.addrs(s: Sockets) -> Vec<iroh.base.IpPort> {
     out
 }
 
-/// Sends a datagram from the socket that suits its destination best.
-fn Sockets.send(s: Sockets, to: iroh.base.IpPort, datagram: [u8]) -> bool needs { std.sys.Net } {
+/// Sends datagrams in their order, each from the socket that suits its destination best. Those that
+/// follow each other to one address, and have one size, leave together; a shorter one can be their last.
+/// `lot` is scratch space, passed in so that it need not be made anew each time.
+fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let at: u64 = 0
+    while at < datagrams.len() {
+        let to = datagrams[at].0
+        let size = datagrams[at].1.len()
+        let end = at + 1
+        lot.clear()
+        lot.push_bytes(datagrams[at].1)
+        while end < datagrams.len() && end - at < iroh.net.MAX_LOT {
+            let len = datagrams[end].1.len()
+            if len == 0 || len > size || lot.len() + len > iroh.net.MAX_LOT_SIZE || datagrams[end].0 != to { break }
+            lot.push_bytes(datagrams[end].1)
+            end += 1
+            if len < size { break }
+        }
+        if s.pick(to) is .Some(i) { s.all.view_linear()[i].udp.send_lot(to.socket_addr(), lot, size) }
+        at = end
+    }
+}
+
+/// The socket that suits a destination best.
+priv fn Sockets.pick(s: Sockets, to: iroh.base.IpPort) -> Option<u64> {
     let best: Option<u64> = .None
     let best_len: u64 = 0
     for i in 0..s.all.len_linear() {
@@ -95,8 +123,7 @@ fn Sockets.send(s: Sockets, to: iroh.base.IpPort, datagram: [u8]) -> bool needs 
             best_len = len
         }
     }
-    let .Some(i) = best else { return false }
-    s.all.view_linear()[i].udp.send(to.socket_addr(), datagram)
+    best
 }
 
 /// Datagrams that have arrived, end to end in one buffer that is used again and again.
@@ -118,14 +145,22 @@ fn Arrivals.each(a: Arrivals, take: |iroh.base.IpPort, [u8]| -> ()) {
     }
 }
 
-/// Puts datagrams that have arrived in place of those in `into`, up to about `max` of them.
+/// Puts datagrams that have arrived in place of those in `into`, up to about `max` of them. Empty ones,
+/// which mean nothing to us, are left out.
 fn Sockets.receive(s: Sockets, mut into: Arrivals, max: u64) needs { std.sys.Net } {
     into.bytes.clear()
     into.marks.clear()
     for i in 0..s.all.len_linear() {
-        while into.marks.len() < max {
-            let .Some(from) = s.all.view_linear()[i].udp.receive(mut into.bytes) else { break }
-            into.marks.push((iroh.base.IpPort.new(from), into.bytes.len()))
+        // Empty datagrams count here, or a flood of them would keep us forever.
+        for _ in 0..max {
+            if into.marks.len() >= max { break }
+            let at = into.bytes.len()
+            let .Some((from, size)) = s.all.view_linear()[i].udp.receive_lot(mut into.bytes) else { break }
+            let who = iroh.base.IpPort.new(from)
+            while at < into.bytes.len() {
+                at = std.num.min(at + size, into.bytes.len())
+                into.marks.push((who, at))
+            }
         }
     }
 }
@@ -160,9 +195,9 @@ fn Sockets.renew(move s: Sockets) -> Sockets needs { std.sys.Net } {
         let w = wishes[i]
         let again = try iroh.net.Udp.bind(ports[i].socket_addr())
         match move again {
-            .Ok(udp) => made.push_linear(Bound { udp, wish: w })
+            .Ok(udp) => made.push_linear(ready(move udp, w))
             .Err(_) => match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-                .Ok(udp) => made.push_linear(Bound { udp, wish: w })
+                .Ok(udp) => made.push_linear(ready(move udp, w))
                 .Err(_) => {}
             }
         }

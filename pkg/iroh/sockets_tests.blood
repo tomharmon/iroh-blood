@@ -1,0 +1,80 @@
+namespace iroh.sockets_tests
+
+// Real sockets on this machine, with whatever the system does to move many datagrams at a time.
+
+priv fn one_socket() -> iroh.Sockets needs { std.sys.Net } fails { iroh.BindError } {
+    iroh.open_sockets([iroh.Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }])?
+}
+
+/// A datagram of `len` bytes that all say `n`.
+priv fn datagram(n: u64, len: u64) -> Vec<u8> { Vec.filled(len, n.to_u8()) }
+
+/// Receives until nothing has come for a while: the number and the length of each datagram.
+priv fn drain(s: iroh.Sockets, from: iroh.base.IpPort) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Clock } {
+    let out: Vec<(u64, u64)> = []
+    let arrived = iroh.Arrivals.new()
+    let quiet: u64 = 0
+    while quiet < 20 {
+        s.receive(mut arrived, 64)
+        if arrived.is_empty() {
+            quiet += 1
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        quiet = 0
+        arrived.each { who, d =>
+            assert who == from
+            for b in d { assert b == d[0] }
+            out.push((d[0].to_u64(), d.len()))
+        }
+    }
+    out
+}
+
+test "datagrams that leave together arrive as they were, and in order" {
+    provide { std.sys.Host } {
+        let a = one_socket()?
+        defer a.close()
+        let b = one_socket()?
+        defer b.close()
+        let c = one_socket()?
+        defer c.close()
+        let (to_b, to_c) = (b.addrs()[0], c.addrs()[0])
+
+        // Runs that end with a shorter one, with a longer one, with another address and at the limit.
+        let sizes: Vec<u64> = [1200, 1200, 1200, 300, 300, 1200, 1, 1, 1452, 1452]
+        let sent: Vec<(iroh.base.IpPort, Vec<u8>)> = []
+        let for_b: Vec<(u64, u64)> = []
+        let for_c: Vec<(u64, u64)> = []
+        for i in 0..sizes.len() {
+            sent.push((to_b, datagram(i, sizes[i])))
+            for_b.push((i, sizes[i]))
+        }
+        for i in 100..103 {
+            sent.push((to_c, datagram(i, 1452)))
+            for_c.push((i, 1452))
+        }
+        for i in 110..190 {
+            sent.push((to_b, datagram(i, 1000)))
+            for_b.push((i, 1000))
+        }
+        let lot = std.bytes.Bytes.new()
+        a.send(sent, mut lot)
+        assert drain(b, a.addrs()[0]) == for_b
+        assert drain(c, a.addrs()[0]) == for_c
+    }
+}
+
+test "empty datagrams are passed over" {
+    provide { std.sys.Host } {
+        let a = iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer a.close()
+        let b = one_socket()?
+        defer b.close()
+        let to = b.addrs()[0].socket_addr()
+        for _ in 0..3 { assert a.send(to, b"") }
+        assert a.send(to, b"\x07\x07")
+        let from = iroh.base.IpPort.new(std.sys.SocketAddr.localhost(a.port()))
+        assert drain(b, from) == [(7, 2)]
+    }
+}
