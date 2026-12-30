@@ -1,0 +1,86 @@
+namespace iroh.quic
+
+// AES in the forward direction on single blocks, which is all QUIC header protection asks for and
+// the one AES form `std.crypto` does not expose. The S-box is computed, never looked up, so timing
+// does not depend on the key.
+
+/// An expanded AES-128 or AES-256 key.
+pub struct AesBlock {
+    /// Round keys back to back, 16 bytes each.
+    priv schedule: [u8; 240]
+    priv rounds: u64
+}
+
+/// Doubling in GF(2^8), without a branch on the operand.
+priv fn gf_double(x: u8) -> u8 {
+    let wide: u32 = x.to_u32() << 1
+    ((wide ^ ((wide >> 8) * 0x11b)) & 0xff).to_u8()
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let acc: u8 = 0
+    let power = a
+    for bit in 0..8 {
+        let on: u8 = (b >> bit.to_u8()) & 1
+        acc = acc ^ (power * on)
+        power = gf_double(power)
+    }
+    acc
+}
+
+/// x^254, the inverse of x (and 0 for 0), followed by the affine map.
+priv fn sub_byte(x: u8) -> u8 {
+    let x2 = gf_mul(x, x)
+    let x3 = gf_mul(x2, x)
+    let x6 = gf_mul(x3, x3)
+    let x12 = gf_mul(x6, x6)
+    let x15 = gf_mul(x12, x3)
+    let x30 = gf_mul(x15, x15)
+    let x60 = gf_mul(x30, x30)
+    let x120 = gf_mul(x60, x60)
+    let x126 = gf_mul(x120, x6)
+    let x127 = gf_mul(x126, x)
+    let inv = gf_mul(x127, x127)
+    inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63
+}
+
+pub fn AesBlock.new(key: [u8]) -> AesBlock requires key.len == 16 || key.len == 32 {
+    let words: u64 = key.len() / 4
+    let rounds: u64 = words + 6
+    let w: [u8; 240] = [0; 240]
+    for i in 0..key.len() { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in words..(rounds + 1) * 4 {
+        let t: [u8; 4] = [w[i * 4 - 4], w[i * 4 - 3], w[i * 4 - 2], w[i * 4 - 1]]
+        if i % words == 0 {
+            t = [sub_byte(t[1]) ^ rcon, sub_byte(t[2]), sub_byte(t[3]), sub_byte(t[0])]
+            rcon = gf_double(rcon)
+        } else if words == 8 && i % 8 == 4 {
+            t = [sub_byte(t[0]), sub_byte(t[1]), sub_byte(t[2]), sub_byte(t[3])]
+        }
+        for b in 0..4 { w[i * 4 + b] = w[(i - words) * 4 + b] ^ t[b] }
+    }
+    AesBlock { schedule: w, rounds }
+}
+
+pub fn AesBlock.encrypt(k: AesBlock, block: [u8; 16]) -> [u8; 16] {
+    let s = block
+    for i in 0..16 { s[i] = s[i] ^ k.schedule[i] }
+    for round in 1..=k.rounds {
+        let t: [u8; 16] = [0; 16]
+        // Row r of the column-major state shifts left by r columns.
+        for i in 0..16 { t[i] = sub_byte(s[(i + 4 * (i % 4)) % 16]) }
+        for c in 0..4 {
+            let a: [u8; 4] = [t[c * 4], t[c * 4 + 1], t[c * 4 + 2], t[c * 4 + 3]]
+            for r in 0..4 {
+                let mixed: u8 = if round == k.rounds {
+                    a[r]
+                } else {
+                    gf_double(a[r] ^ a[(r + 1) % 4]) ^ a[(r + 1) % 4] ^ a[(r + 2) % 4] ^ a[(r + 3) % 4]
+                }
+                s[c * 4 + r] = mixed ^ k.schedule[round * 16 + c * 4 + r]
+            }
+        }
+    }
+    s
+}

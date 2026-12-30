@@ -1,0 +1,209 @@
+namespace iroh.quic
+
+// Packet protection, RFC 9001 section 5, with the per-path nonce of the multipath draft.
+
+pub const TAG_LEN: u64 = 16
+
+/// The TLS 1.3 cipher suites this endpoint speaks.
+@derive(Copy, Eq, Show)
+pub enum Suite { Aes128Gcm, Aes256Gcm, ChaCha20 }
+
+pub fn Suite.code(s: Suite) -> u16 {
+    match s { .Aes128Gcm => 0x1301, .Aes256Gcm => 0x1302, .ChaCha20 => 0x1303 }
+}
+
+pub fn Suite.from_code(code: u16) -> Option<Suite> {
+    match code {
+        0x1301 => .Some(.Aes128Gcm)
+        0x1302 => .Some(.Aes256Gcm)
+        0x1303 => .Some(.ChaCha20)
+        _ => .None
+    }
+}
+
+pub fn Suite.key_len(s: Suite) -> u64 { if s is .Aes128Gcm { 16 } else { 32 } }
+
+pub fn Suite.hash_len(s: Suite) -> u64 { if s is .Aes256Gcm { 48 } else { 32 } }
+
+/// HKDF-Extract with the suite's hash.
+pub fn Suite.extract(s: Suite, salt: [u8], ikm: [u8]) -> Vec<u8> {
+    let prk: Vec<u8> = Vec.filled(s.hash_len(), 0)
+    if s is .Aes256Gcm {
+        std.crypto.hkdf_sha384_extract_into(salt, ikm, mut prk.items.slice_mut(0, 48))
+    } else {
+        std.crypto.hkdf_sha256_extract_into(salt, ikm, mut prk.items.slice_mut(0, 32))
+    }
+    prk
+}
+
+/// HKDF-Expand-Label of RFC 8446 section 7.1.
+pub fn Suite.expand_label(s: Suite, secret: [u8], label: str, context: [u8], len: u64) -> Vec<u8>
+    requires len <= 255 && context.len <= 255 && label.len <= 249
+{
+    let info = std.bytes.Bytes.with_capacity(10 + label.len() + context.len())
+    info.push_u16_be(len.to_u16())
+    info.push_byte((6 + label.len()).to_u8())
+    info.push_str("tls13 ")
+    info.push_str(label)
+    info.push_byte(context.len().to_u8())
+    info.push_bytes(context)
+    // At most 255 bytes were asked for, far below HKDF's own ceiling.
+    if s is .Aes256Gcm {
+        std.crypto.hkdf_sha384_expand(secret, info, len) ?? []
+    } else {
+        std.crypto.hkdf_sha256_expand(secret, info, len) ?? []
+    }
+}
+
+priv enum PacketCipher {
+    Aes(std.crypto.AesGcmKey)
+    ChaCha([u8; 32])
+}
+
+priv enum MaskCipher {
+    Aes(AesBlock)
+    ChaCha([u8; 32])
+}
+
+/// Keys that protect one direction of traffic at one encryption level.
+pub struct PacketKey {
+    priv cipher: PacketCipher
+    priv iv: [u8; 12]
+}
+
+pub struct HeaderKey { priv cipher: MaskCipher }
+
+/// A packet whose tag did not match. Such packets are dropped, never answered.
+@derive(Copy, Eq, Show)
+pub struct Undecryptable {}
+
+priv fn fixed32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+/// Expands a traffic secret. The only failure is a key length AES does not have, which no
+/// `Suite` produces; it is still reported rather than papered over with a usable key.
+pub fn PacketKey.derive(suite: Suite, secret: [u8]) -> PacketKey fails { std.crypto.AeadError } {
+    let key = suite.expand_label(secret, "quic key", [], suite.key_len())
+    let iv_bytes = suite.expand_label(secret, "quic iv", [], 12)
+    if key.len() != suite.key_len() || iv_bytes.len() != 12 { fail .InvalidKeyLength }
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..12 { iv[i] = iv_bytes[i] }
+    if suite is .ChaCha20 { return PacketKey { cipher: .ChaCha(fixed32(key)), iv } }
+    PacketKey { cipher: .Aes(std.crypto.AesGcmKey.new(key)?), iv }
+}
+
+/// The nonce of one packet: path number, then packet number, laid over the IV. Path 0 gives the
+/// plain RFC 9001 nonce, so single-path connections need no special case.
+priv fn PacketKey.nonce(k: PacketKey, path: u32, number: u64) -> [u8; 12] {
+    let nonce = k.iv
+    for i in 0..4 { nonce[i] = nonce[i] ^ ((path >> (24 - i * 8).to_u32()) & 0xff).to_u8() }
+    for i in 0..8 { nonce[4 + i] = nonce[4 + i] ^ ((number >> (56 - i * 8)) & 0xff).to_u8() }
+    nonce
+}
+
+/// Appends the ciphertext and tag of `plain` to `out`, authenticating `header`.
+pub fn PacketKey.seal(k: PacketKey, path: u32, number: u64, header: [u8], plain: [u8], mut out: std.bytes.Bytes)
+    fails { std.crypto.AeadError }
+{
+    let nonce = k.nonce(path, number)
+    match k.cipher {
+        .Aes(key) => key.seal(nonce, header, plain, mut out)?
+        .ChaCha(key) => {
+            std.crypto.chacha20_poly1305_seal(key, nonce, header, plain, mut out) catch {
+                std.crypto.AeadSealError.InputTooLong => fail .InputTooLong
+            }
+        }
+    }
+}
+
+/// Appends the plaintext of `sealed` to `out`, or leaves `out` as it was.
+pub fn PacketKey.open(k: PacketKey, path: u32, number: u64, header: [u8], sealed: [u8], mut out: std.bytes.Bytes)
+    fails { Undecryptable }
+{
+    let nonce = k.nonce(path, number)
+    let before = out.len()
+    try {
+        match k.cipher {
+            .Aes(key) => key.open(nonce, header, sealed, mut out)?
+            .ChaCha(key) => std.crypto.chacha20_poly1305_open(key, nonce, header, sealed, mut out)?
+        }
+    } catch {
+        std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong | std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => {
+            out.truncate(before)
+            fail Undecryptable {}
+        }
+    }
+}
+
+pub fn HeaderKey.derive(suite: Suite, secret: [u8]) -> HeaderKey fails { std.crypto.AeadError } {
+    let key = suite.expand_label(secret, "quic hp", [], suite.key_len())
+    if key.len() != suite.key_len() { fail .InvalidKeyLength }
+    if suite is .ChaCha20 { return HeaderKey { cipher: .ChaCha(fixed32(key)) } }
+    HeaderKey { cipher: .Aes(AesBlock.new(key)) }
+}
+
+/// The five bytes that hide a packet's first byte and packet number.
+pub fn HeaderKey.mask(k: HeaderKey, sample: [u8]) -> [u8; 5] requires sample.len == 16 {
+    let out: [u8; 5] = [0; 5]
+    match k.cipher {
+        .Aes(key) => {
+            let block: [u8; 16] = [0; 16]
+            for i in 0..16 { block[i] = sample[i] }
+            let hidden = key.encrypt(block)
+            for i in 0..5 { out[i] = hidden[i] }
+        }
+        .ChaCha(key) => {
+            let nonce: [u8; 12] = [0; 12]
+            for i in 0..12 { nonce[i] = sample[4 + i] }
+            let stream: [u8; 64] = [0; 64]
+            std.crypto.chacha20_block(key, std.bytes.load_u32_le(sample, 0), nonce, mut stream)
+            for i in 0..5 { out[i] = stream[i] }
+        }
+    }
+    out
+}
+
+/// Both keys for one direction.
+pub struct DirectionKeys {
+    pub packet: PacketKey
+    pub header: HeaderKey
+}
+
+pub fn DirectionKeys.derive(suite: Suite, secret: [u8]) -> DirectionKeys fails { std.crypto.AeadError } {
+    DirectionKeys { packet: PacketKey.derive(suite, secret)?, header: HeaderKey.derive(suite, secret)? }
+}
+
+const INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+    0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+]
+
+/// The secret one side derives from the client's first destination connection ID. It keeps
+/// middleboxes honest rather than keeping anything secret.
+pub fn initial_secret(dcid: [u8], from_client: bool) -> Vec<u8> {
+    let common = Suite.Aes128Gcm.extract(INITIAL_SALT, dcid)
+    Suite.Aes128Gcm.expand_label(common, if from_client { "client in" } else { "server in" }, [], 32)
+}
+
+const RETRY_KEY: [u8; 16] = [
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+]
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+/// The tag that ties a Retry packet to the connection attempt it answers.
+pub fn retry_tag(original_dcid: [u8], packet: [u8]) -> std.bytes.Bytes
+    fails { std.crypto.AeadError }
+    requires original_dcid.len <= 20
+{
+    let aad = std.bytes.Bytes.with_capacity(1 + original_dcid.len() + packet.len())
+    aad.push_byte(original_dcid.len().to_u8())
+    aad.push_bytes(original_dcid)
+    aad.push_bytes(packet)
+    let tag = std.bytes.Bytes.with_capacity(TAG_LEN)
+    std.crypto.aes_gcm_seal(RETRY_KEY, RETRY_NONCE, aad, [], mut tag)?
+    tag
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "iroh.quic"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "iroh.base" }]
+}

@@ -1,0 +1,86 @@
+namespace iroh.quic
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+priv fn block16(text: str) -> [u8; 16] fails { std.Malformed } {
+    let out: [u8; 16] = [0; 16]
+    let bytes = unhex(text)?
+    for i in 0..16 { out[i] = bytes[i] }
+    out
+}
+
+test "varints use the shortest form and round-trip" {
+    // The samples of RFC 9000 appendix A.1.
+    let samples: Vec<(u64, str)> = [
+        (37, "25"),
+        (15_293, "7bbd"),
+        (494_878_333, "9d7f3e7d"),
+        (151_288_809_941_952_652, "c2197c5eff14e88c"),
+    ]
+    for sample in samples {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, sample.0)
+        assert std.enc.hex_str(out) == sample.1
+        let r = std.bytes.Reader.new(out)
+        assert read_varint(mut r)? == sample.0
+        assert r.is_empty()
+    }
+}
+
+test "a varint cut short is refused" {
+    let r = std.bytes.Reader.new(b"\xc2\x19")
+    assert (try read_varint(mut r)).is_err()
+}
+
+test "AES matches the FIPS 197 examples" {
+    let plain = block16("00112233445566778899aabbccddeeff")?
+    let short = AesBlock.new(unhex("000102030405060708090a0b0c0d0e0f")?)
+    assert std.enc.hex_str(short.encrypt(plain)) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let long = AesBlock.new(unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?)
+    assert std.enc.hex_str(long.encrypt(plain)) == "8ea2b7ca516745bfeafc49904b496089"
+}
+
+test "initial keys match RFC 9001 appendix A.1" {
+    let dcid = unhex("8394c8f03e515708")?
+    let suite = Suite.Aes128Gcm
+    let client = initial_secret(dcid, true)
+    assert std.enc.hex_str(suite.expand_label(client, "quic key", [], 16)) == "1f369613dd76d5467730efcbe3b1a22d"
+    assert std.enc.hex_str(suite.expand_label(client, "quic iv", [], 12)) == "fa044b2f42a3fd3b46fb255c"
+    assert std.enc.hex_str(suite.expand_label(client, "quic hp", [], 16)) == "9f50449e04a0e810283a1e9933adedd2"
+    let server = initial_secret(dcid, false)
+    assert std.enc.hex_str(suite.expand_label(server, "quic key", [], 16)) == "cf3a5331653c364c88f0f379b6067e37"
+    let mask = HeaderKey.derive(suite, client)?.mask(unhex("d1b1c98dd7689fb8ec11d242b123dc9b")?)
+    assert std.enc.hex_str(mask) == "437b9aec36"
+}
+
+test "a ChaCha20 packet matches RFC 9001 appendix A.5" {
+    let secret = unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
+    let keys = DirectionKeys.derive(.ChaCha20, secret)?
+    let sealed = std.bytes.Bytes.new()
+    keys.packet.seal(0, 654_360_564, unhex("4200bff4")?, b"\x01", mut sealed)?
+    assert std.enc.hex_str(sealed) == "655e5cd55c41f69080575d7999c25a5bfb"
+    assert std.enc.hex_str(keys.header.mask(sealed.view_range(1, 17))) == "aefefe7d03"
+}
+
+test "a packet opens only with its own path, number and header" {
+    for suite in [Suite.Aes128Gcm, Suite.Aes256Gcm, Suite.ChaCha20] {
+        let secret: Vec<u8> = Vec.filled(suite.hash_len(), 9)
+        let key = PacketKey.derive(suite, secret)?
+        let sealed = std.bytes.Bytes.new()
+        key.seal(3, 77, b"head", b"payload", mut sealed)?
+        assert sealed.len() == 7 + TAG_LEN
+        let plain = std.bytes.Bytes.new()
+        key.open(3, 77, b"head", sealed, mut plain)?
+        assert plain.to_str()? == "payload"
+        assert (try key.open(2, 77, b"head", sealed, mut plain)).is_err()
+        assert (try key.open(3, 78, b"head", sealed, mut plain)).is_err()
+        assert (try key.open(3, 77, b"HEAD", sealed, mut plain)).is_err()
+        assert plain.len() == 7
+    }
+}
+
+test "the Retry tag matches RFC 9001 appendix A.4" {
+    let packet = unhex("ff000000010008f067a5502a4262b5746f6b656e")?
+    let tag = retry_tag(unhex("8394c8f03e515708")?, packet)?
+    assert std.enc.hex_str(tag) == "04a265ba2eff4d829058fb3f0f2496ba"
+}
