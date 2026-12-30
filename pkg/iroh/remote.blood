@@ -82,32 +82,55 @@ pub struct PathSample {
     pub rtt: u64
 }
 
-/// How much faster IPv6 is taken to be than measured: it seldom has a NAT in the way.
-priv const V6_HEAD_START: u64 = 3_000
-/// How much faster another path must be to be worth switching to.
-priv const WORTH_SWITCHING: u64 = 5_000
-
-/// The path to use for an endpoint, given the one in use and all that are open: a direct one if there
-/// is any, else a relay, and among equals the fastest, without flapping between near ties.
-pub fn fastest_path(current: Option<iroh.base.TransportAddr>, paths: [PathSample]) -> Option<iroh.base.TransportAddr> {
-    let best: Option<PathSample> = .None
-    let best_score: (bool, u64) = (true, std.u64.MAX)
-    let current_score: Option<(bool, u64)> = .None
-    for p in paths {
-        let score = path_score(p)
-        if best.is_none() || score < best_score {
-            best = .Some(p.clone())
-            best_score = score
-        }
-        if current == .Some(p.addr.clone()) && (current_score is .None || current_score > .Some(score)) { current_score = .Some(score) }
-    }
-    let .Some(b) = move best else { return .None }
-    if current_score is .Some(c) { if c.0 == best_score.0 && best_score.1 + WORTH_SWITCHING > c.1 { return current.clone() } }
-    .Some(b.addr.clone())
+/// How to weigh one kind of address against others.
+@derive(Copy)
+pub struct Bias {
+    /// Use it only while nothing else works.
+    pub is_backup: bool = false
+    /// Microseconds taken off its round-trip time.
+    pub head_start: u64 = 0
 }
 
-/// Lower is better: first whether it is a relay, then the time, shifted so that it stays positive.
-priv fn path_score(p: PathSample) -> (bool, u64) {
-    let is_v6 = if p.addr is .Ip(ip) { ip.is_v6() } else { false }
-    (p.addr.is_relay(), if is_v6 { p.rtt } else { p.rtt + V6_HEAD_START })
+/// How to pick the best of several open paths. What is not a backup beats what is, however slow; among
+/// equals the fastest wins.
+pub struct PathPolicy {
+    pub v4: Bias = Bias {}
+    /// IPv6 seldom has a NAT in the way.
+    pub v6: Bias = Bias { head_start: 3_000 }
+    pub relay: Bias = Bias { is_backup: true }
+    /// By transport number. Others count as they are measured.
+    pub custom: Map<u64, Bias> = no_biases()
+    /// How much faster another path must be to be worth switching to, lest we flap between near ties.
+    pub margin: u64 = 5_000
+}
+
+priv fn no_biases() -> Map<u64, Bias> { Map.new() }
+
+fn PathPolicy.bias(p: PathPolicy, addr: iroh.base.TransportAddr) -> Bias {
+    match addr {
+        .Ip(ip) => if ip.is_v6() { p.v6 } else { p.v4 }
+        .Relay(_) => p.relay
+        .Custom(c) => p.custom.lookup(c.transport) ?? Bias {}
+    }
+}
+
+/// The path to use, given the one in use and all that are open.
+pub fn PathPolicy.choose(p: PathPolicy, current: Option<iroh.base.TransportAddr>, paths: [PathSample]) -> Option<iroh.base.TransportAddr> {
+    let most = std.num.max(std.num.max(p.v4.head_start, p.v6.head_start), p.relay.head_start)
+    p.custom.for_each { _, b => most = std.num.max(most, b.head_start) }
+    let best: Option<iroh.base.TransportAddr> = .None
+    let best_score: (bool, u64) = (true, std.u64.MAX)
+    let current_score: Option<(bool, u64)> = .None
+    for s in paths {
+        let bias = p.bias(s.addr)
+        // Lower is better. Counted from the longest head start, so that nothing falls below zero.
+        let score = (bias.is_backup, s.rtt + (most - bias.head_start))
+        if best.is_none() || score < best_score {
+            best = .Some(s.addr.clone())
+            best_score = score
+        }
+        if current == .Some(s.addr.clone()) && (current_score.is_none() || current_score > .Some(score)) { current_score = .Some(score) }
+    }
+    if current_score is .Some(c) { if c.0 == best_score.0 && best_score.1 + p.margin > c.1 { return current.clone() } }
+    best
 }

@@ -1,0 +1,290 @@
+namespace iroh
+
+// Everything that the endpoints of a process share, behind one lock, and how to wait for a change in it.
+//
+// `Endpoint`, `Connection` and the like are only numbers that name something in here. That makes them
+// free to copy and to hand to other tasks, and leaves one place that owns everything there is to
+// release: the layer that provides `Iroh`.
+
+/// Holds the endpoints of a process. Provide `Iroh.Live` once, and do everything within `run`.
+pub shareable service Iroh {
+    /// Runs `act` with the shared state, which nobody else sees meanwhile.
+    fn with(act: |mut State| -> ()) -> ()
+}
+
+pub layer Iroh.Live(): Iroh needs { std.sys.Net } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(new_state())
+    defer drop_state(move state)
+    fn with(act: |mut State| -> ()) -> () { state.with_mutex { mut s => act(mut s) } }
+}
+
+/// Where someone waits: a topic of an endpoint.
+@derive(Eq, Hash)
+struct Spot {
+    endpoint: u64
+    topic: Topic
+}
+
+/// Something for the supervisor to have done in a task of its own.
+enum Job {
+    /// Move an endpoint's datagrams.
+    Drive(u64)
+    Relay { endpoint: u64, url: iroh.base.RelayUrl }
+    Lookup { endpoint: u64, id: iroh.base.EndpointId }
+    /// Find out about the network whenever that is due.
+    Survey(u64)
+    /// Keep our addresses published.
+    Publish(u64)
+    /// Keep a port of the router forwarded.
+    Portmap(u64)
+}
+
+/// What an endpoint has besides its node.
+struct Seat {
+    options: Options
+    relays: iroh.relay.RelayMap
+    /// The ports its sockets got, once they are bound.
+    bound: Vec<iroh.base.IpPort>
+    /// The application closed it, and since when its last words are being said.
+    closing_at: Option<u64>
+    /// The network changed under its sockets.
+    wants_new_sockets: bool
+}
+
+fn new_seat(options: Options, relays: iroh.relay.RelayMap, bound: Vec<iroh.base.IpPort>) -> Seat {
+    Seat { options: options.clone(), relays: relays.clone(), bound: bound.clone(), closing_at: .None, wants_new_sockets: false }
+}
+
+pub struct State {
+    priv next: u64
+    nodes: Map<u64, Node>
+    seats: Map<u64, Seat>
+    /// Secret keys, and the endpoints they belong to.
+    priv keys: Vec<iroh.base.SecretKey>
+    priv key_owners: Vec<u64>
+    /// Sockets on their way to the task that drives them.
+    priv sockets: Vec<Sockets>
+    priv socket_owners: Vec<u64>
+    priv bells: iroh.net.Bells
+    priv waiting: Map<Spot, Vec<u64>>
+    priv spots: Map<u64, Spot>
+    jobs: std.VecDeque<Job>
+    /// How many of them no task was started for yet.
+    new_jobs: u64
+    /// The body of `run` is done, and everything is being wound up.
+    is_over: bool
+}
+
+fn new_state() -> State {
+    State {
+        next: 1, nodes: Map.new(), seats: Map.new(), keys: Vec.new_linear<iroh.base.SecretKey>(), key_owners: []
+        sockets: Vec.new_linear<Sockets>(), socket_owners: [], bells: iroh.net.Bells.new(), waiting: Map.new(), spots: Map.new()
+        jobs: std.VecDeque.new(), new_jobs: 0, is_over: false
+    }
+}
+
+fn drop_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Net } {
+    s.release_mutex_with { move st =>
+        let State { keys, sockets, bells, .. } = move st
+        keys.drain_with { move k => k.wipe() }
+        sockets.drain_with { move x => x.close() }
+        bells.close()
+    }
+}
+
+/// Now, in microseconds of a clock that never goes back.
+fn now_us() -> u64 { iroh.net.now_ns() / 1_000 }
+
+fn State.fresh(mut s: State) -> u64 {
+    s.next += 1
+    s.next - 1
+}
+
+/// Has the supervisor see to something.
+fn State.job(mut s: State, move job: Job) {
+    s.jobs.push_back(move job)
+    s.new_jobs += 1
+    s.ring(0, .Endpoint)
+}
+
+// Endpoints.
+
+fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base.SecretKey, move sockets: Sockets) -> u64 {
+    let id = s.fresh()
+    s.nodes.insert(id, move node)
+    s.seats.insert(id, move seat)
+    s.keys.push_linear(move key)
+    s.key_owners.push(id)
+    s.sockets.push_linear(move sockets)
+    s.socket_owners.push(id)
+    s.job(.Drive(id))
+    id
+}
+
+fn State.take_sockets(mut s: State, endpoint: u64) -> Option<Sockets> {
+    for i in 0..s.socket_owners.len() {
+        if s.socket_owners[i] != endpoint { continue }
+        let _ = s.socket_owners.swap_remove(i) catch { NotFound => return .None }
+        let got = s.sockets.swap_remove(i) catch { NotFound => return .None }
+        return .Some(move got)
+    }
+    .None
+}
+
+/// Forgets an endpoint, along with everything that waits for it.
+fn State.remove(mut s: State, endpoint: u64) {
+    let _ = s.nodes.remove(endpoint)
+    let _ = s.seats.remove(endpoint)
+    for i in 0..s.key_owners.len() {
+        if s.key_owners[i] != endpoint { continue }
+        let _ = s.key_owners.swap_remove(i) catch { NotFound => break }
+        let key = s.keys.swap_remove(i) catch { NotFound => break }
+        key.wipe()
+        break
+    }
+    for spot in s.waiting.keys_view().to_vec() { if spot.endpoint == endpoint { s.ring(endpoint, spot.topic) } }
+    s.ring(0, .Endpoint)
+}
+
+/// Another copy of an endpoint's key, for a task that needs it often.
+fn State.key(s: State, endpoint: u64) -> Option<iroh.base.SecretKey> {
+    for i in 0..s.key_owners.len() { if s.key_owners[i] == endpoint { return .Some(s.keys.view_linear()[i].duplicate()) } }
+    .None
+}
+
+/// Runs `act` on an endpoint's node, and tells whoever cares. False if the endpoint is closed.
+fn State.on_node(mut s: State, endpoint: u64, act: |mut Node, u64| -> ()) -> bool {
+    let .Some(i) = s.nodes.index_of_opt(endpoint) else { return false }
+    let now = now_us()
+    s.nodes.with_value_mut(i) { mut n => act(mut n, now) }
+    s.spread(endpoint)
+    true
+}
+
+/// The same, for something that gives the node datagrams to send.
+fn State.stir(mut s: State, endpoint: u64, act: |mut Node, u64| -> ()) -> bool {
+    let done = s.on_node(endpoint, act)
+    if done { s.ring(endpoint, .Driver) }
+    done
+}
+
+/// Passes on what a node has to tell and to ask.
+fn State.spread(mut s: State, endpoint: u64) {
+    let .Some(i) = s.nodes.index_of_opt(endpoint) else { return }
+    let news = s.nodes.values_view()[i].news.clone()
+    let errands = s.nodes.values_view()[i].errands.clone()
+    if news.is_empty() && errands.is_empty() { return }
+    s.nodes.with_value_mut(i) { mut n =>
+        n.news.clear()
+        n.errands.clear()
+    }
+    for topic in news { s.ring(endpoint, topic) }
+    for e in errands {
+        match e {
+            .Relay(url) => s.job(.Relay { endpoint, url: url.clone() })
+            .Lookup(id) => s.job(.Lookup { endpoint, id })
+            .Publish => s.ring(endpoint, .Publisher)
+        }
+    }
+}
+
+// Waiting.
+
+/// Hangs a bell that rings when something happens at the topic. Take it down with the number returned.
+fn State.hang(mut s: State, endpoint: u64, topic: Topic, move signal: std.sync.InboxSignal) -> u64 {
+    let id = s.fresh()
+    s.bells.hang(id, move signal)
+    let spot = Spot { endpoint, topic: topic.clone() }
+    s.spots.insert(id, spot.clone())
+    let others = s.waiting.remove(spot) ?? []
+    others.push(id)
+    s.waiting.insert(move spot, move others)
+    id
+}
+
+fn State.unhang(mut s: State, bell: u64) {
+    s.bells.take_down(bell)
+    let .Some(spot) = s.spots.remove(bell) else { return }
+    let left = s.waiting.remove(spot) ?? []
+    left.retain { b => b != bell }
+    if !left.is_empty() { s.waiting.insert(move spot, move left) }
+}
+
+/// Wakes those who wait at a topic.
+fn State.ring(mut s: State, endpoint: u64, topic: Topic) {
+    if topic is .Whole(connection) {
+        for spot in s.waiting.keys_view().to_vec() {
+            if spot.endpoint != endpoint { continue }
+            match spot.topic {
+                .Connection(c) => if c == connection { s.ring(endpoint, spot.topic) }
+                .Stream { connection: c, id: _ } => if c == connection { s.ring(endpoint, spot.topic) }
+                _ => {}
+            }
+        }
+        return
+    }
+    if s.waiting.get_view(Spot { endpoint, topic: topic.clone() }) is .Some(bells) {
+        for b in bells { let _ = s.bells.ring(b) }
+    }
+}
+
+/// The wait was cut short, because the scope around it was cancelled or the system failed.
+@derive(Copy, Eq, Show)
+pub struct Interrupted {}
+
+/// Waits until `ready` says so, asking again whenever something happens at the topic. Answers false if
+/// the deadline, in nanoseconds of `iroh.net.now_ns`, comes first.
+fn wait_until(endpoint: u64, topic: Topic, deadline: Option<u64>, ready: |mut State| -> bool) -> bool
+    needs { Iroh, std.sys.Poll } fails { Interrupted }
+{
+    let done = false
+    Iroh.with { mut s => done = ready(mut s) }
+    if done { return true }
+    let slot = std.sync.IoSlot.new()
+    defer slot.close() ?? ()
+    let src = slot.inbox()
+    let bell: u64 = 0
+    Iroh.with { mut s => if slot.inbox_signal(src) is .Some(sig) { bell = s.hang(endpoint, topic, move sig) } }
+    defer take_down(bell)
+    loop {
+        // Asked after the bell was hung, so that nothing slips through between the two.
+        Iroh.with { mut s => done = ready(mut s) }
+        if done { return true }
+        let rang = std.sync.wait_any(mut slot, [src], deadline) catch {
+            std.tasks.Cancelled {} | std.sys.IoError { .. } => fail Interrupted {}
+        }
+        if rang.is_none() { return false }
+    }
+}
+
+fn take_down(bell: u64) needs { Iroh } { Iroh.with { mut s => s.unhang(bell) } }
+
+/// A place to wait for a topic along with other things, for tasks that do so over and over.
+linear struct Perch {
+    slot: std.sync.IoSlot
+    inbox: std.sync.WaitSource
+    bell: u64
+}
+
+fn Perch.at(endpoint: u64, topic: Topic) -> Perch needs { Iroh } {
+    let slot = std.sync.IoSlot.new()
+    let inbox = slot.inbox()
+    let bell: u64 = 0
+    Iroh.with { mut s => if slot.inbox_signal(inbox) is .Some(sig) { bell = s.hang(endpoint, topic, move sig) } }
+    Perch { slot, inbox, bell }
+}
+
+/// Waits for the topic or one of the `others`, until the deadline. False when there is no point in
+/// going on.
+fn Perch.wait(mut p: Perch, others: Vec<std.sync.WaitSource>, deadline: Option<u64>) -> bool needs { std.sys.Poll } {
+    let all = [p.inbox].to_vec()
+    for o in others { all.push(o) }
+    let _ = std.sync.wait_any(mut p.slot, all, deadline) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => return false }
+    true
+}
+
+fn Perch.leave(move p: Perch) needs { Iroh, std.sys.Poll } {
+    let Perch { slot, bell, .. } = move p
+    take_down(bell)
+    slot.close() ?? ()
+}

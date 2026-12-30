@@ -1,0 +1,120 @@
+namespace iroh
+
+// Serving protocols: a task for every connection, and for every stream if need be.
+//
+// The handlers are closures that several tasks run at once, so they can use what is around them but
+// not change it. They return once what they serve is done with. An endpoint that speaks several
+// protocols tells them apart with `match`:
+//
+//     ep.serve { c =>
+//         let alpn = c.alpn()
+//         if alpn == PING { ping(c) } else { chat(c, room) }
+//     }
+
+/// What to do with someone who wants to connect.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Accept
+    /// Have them prove their address first, if they have not yet. If they have, turn them away.
+    Retry
+    Refuse
+    Ignore
+}
+
+/// Accepts connections until the endpoint is closed, and runs `handle` on each in a task of its own.
+/// Returns when all of those have ended too.
+pub fn Endpoint.serve(e: Endpoint, handle: |Connection| -> ()) needs { Iroh, Hooks, std.tasks.Tasks, std.sys.Poll } {
+    e.serve_some({ _ => .Accept }, handle)
+}
+
+/// Like `serve`, but asks `judge` first whether to let them in.
+pub fn Endpoint.serve_some(e: Endpoint, judge: |Visitor| -> Verdict, handle: |Connection| -> ())
+    needs { Iroh, Hooks, std.tasks.Tasks, std.sys.Poll }
+{
+    scope {
+        let running = new_crew()
+        defer running.dismiss()
+        while (e.accept() ?? .None) is .Some(next) {
+            let id = next.id
+            running.reap()
+            running.tasks.push_linear(fork { attend(Incoming { endpoint: e, id }, judge, handle) })
+        }
+    }
+}
+
+priv fn attend(i: Incoming, judge: |Visitor| -> Verdict, handle: |Connection| -> ()) needs { Iroh, Hooks, std.sys.Poll } {
+    let .Some(v) = i.visitor() else { return }
+    match judge(v) {
+        .Refuse => i.refuse()
+        .Ignore => i.ignore()
+        .Retry => if !i.retry() { i.refuse() }
+        .Accept => if (try i.accept()) is .Ok(c) { handle(c) }
+    }
+}
+
+/// Runs `handle` on every connection attempt in a task of its own, until the endpoint is closed. This
+/// leaves it all to you: whom to accept, with what settings, and whether to use early data.
+pub fn Endpoint.serve_incoming(e: Endpoint, handle: |Incoming| -> ()) needs { Iroh, std.tasks.Tasks, std.sys.Poll } {
+    scope {
+        let running = new_crew()
+        defer running.dismiss()
+        while (e.accept() ?? .None) is .Some(next) {
+            let id = next.id
+            running.reap()
+            running.tasks.push_linear(fork { handle(Incoming { endpoint: e, id }) })
+        }
+    }
+}
+
+/// Runs `handle` on every stream that the other side opens for both to write to, each in a task of its
+/// own, until the connection ends. Returns why it did.
+pub fn Connection.serve_bi(c: Connection, handle: |SendStream, RecvStream| -> ()) -> ConnectionError
+    needs { Iroh, std.tasks.Tasks, std.sys.Poll }
+{
+    scope {
+        let running = new_crew()
+        defer running.dismiss()
+        loop {
+            let id = c.await_stream(.Bi) catch { why => return why.clone() }
+            running.reap()
+            running.tasks.push_linear(fork { handle(SendStream { connection: c, id }, RecvStream { connection: c, id }) })
+        }
+    }
+}
+
+/// The same for streams that only the other side writes to.
+pub fn Connection.serve_uni(c: Connection, handle: |RecvStream| -> ()) -> ConnectionError
+    needs { Iroh, std.tasks.Tasks, std.sys.Poll }
+{
+    scope {
+        let running = new_crew()
+        defer running.dismiss()
+        loop {
+            let id = c.await_stream(.Uni) catch { why => return why.clone() }
+            running.reap()
+            running.tasks.push_linear(fork { handle(RecvStream { connection: c, id }) })
+        }
+    }
+}
+
+/// Tasks that are running.
+linear struct Crew { tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> }
+
+fn new_crew() -> Crew { Crew { tasks: Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>() } }
+
+/// Lets go of those that have finished.
+fn Crew.reap(mut c: Crew) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < c.tasks.len_linear() {
+        if c.tasks.view_linear()[i].is_finished() {
+            let t = c.tasks.swap_remove(i) catch { NotFound => break }
+            t.join_ok()
+        } else { i += 1 }
+    }
+}
+
+/// Waits for the rest.
+fn Crew.dismiss(move c: Crew) needs { std.tasks.Tasks } {
+    let Crew { tasks } = move c
+    tasks.drain_with { move t => t.join_ok() }
+}

@@ -1,0 +1,333 @@
+namespace iroh
+
+/// An endpoint of ours: an identity, and connections to others.
+///
+/// Like `Connection` and the streams, it is only a name for something that `Iroh` holds, so copy it
+/// and hand it around as you please. It lives until `close`, or until `run` returns.
+@derive(Copy, Eq, Hash)
+pub struct Endpoint {
+    priv number: u64
+    priv id: iroh.base.EndpointId
+}
+
+/// Sets up an endpoint with a new identity.
+pub fn Endpoint.bind(options: Options) -> Endpoint needs { Iroh, std.sys.Net, std.sys.Random } fails { BindError } {
+    let key = iroh.base.SecretKey.generate() catch { std.os.Errno { .. } => fail .NoRandomness }
+    let made = try Endpoint.bind_as(key, options)
+    key.wipe()
+    match move made {
+        .Ok(e) => e
+        .Err(why) => fail why
+    }
+}
+
+/// Sets up an endpoint with the identity `key`.
+pub fn Endpoint.bind_as(key: iroh.base.SecretKey, options: Options) -> Endpoint
+    needs { Iroh, std.sys.Net, std.sys.Random } fails { BindError }
+{
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .NoRandomness }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    let relays = options.relays.map()
+    let id = key.public()
+    let number: u64 = 0
+    let failure: Option<BindError> = .None
+    Iroh.with { mut s =>
+        match move try open_sockets(options.binds) {
+            .Err(e) => { failure = .Some(e.clone()) }
+            .Ok(sockets) => {
+                let bound = sockets.addrs()
+                let node = Node.new(NodeOptions {
+                    id, quic: sane(options.quic), alpns: options.alpns.clone(), seed, policy: options.path_policy.clone()
+                    has_lookup: !options.lookups.is_empty(), has_ip: !bound.is_empty(), has_relays: !(options.relays is .Off)
+                    custom: options.transports.clone()
+                })
+                number = s.add(move node, new_seat(options, relays, bound), key.duplicate(), move sockets)
+            }
+        }
+    }
+    if failure is .Some(e) { fail e.clone() }
+    Endpoint { number, id }
+}
+
+/// Its public identity, by which others connect to it.
+pub fn Endpoint.id(e: Endpoint) -> iroh.base.EndpointId { e.id }
+
+/// How others can reach it right now. That takes a moment to find out after `bind`, see `wait_online`
+/// and `addr_change`.
+pub fn Endpoint.addr(e: Endpoint) -> iroh.base.EndpointAddr needs { Iroh } {
+    let out = iroh.base.EndpointAddr.new(e.id)
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.addr() } }
+    out
+}
+
+/// Waits until its address is another than `known`, and answers that. `.None` if the endpoint closes
+/// first.
+pub fn Endpoint.addr_change(e: Endpoint, known: iroh.base.EndpointAddr) -> Option<iroh.base.EndpointAddr>
+    needs { Iroh, std.sys.Poll } fails { Interrupted }
+{
+    let out: Option<iroh.base.EndpointAddr> = .None
+    let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
+        let .Some(n) = s.nodes.get_view(e.number) else { return true }
+        let now = n.addr()
+        let changed = now != known
+        if changed { out = .Some(move now) }
+        changed
+    }?
+    out
+}
+
+/// The addresses its sockets are bound to.
+pub fn Endpoint.bound_addrs(e: Endpoint) -> Vec<iroh.base.IpPort> needs { Iroh } {
+    let out: Vec<iroh.base.IpPort> = []
+    Iroh.with { mut s => if s.seats.get_view(e.number) is .Some(seat) { out = seat.bound.clone() } }
+    out
+}
+
+/// Changes which protocols it accepts connections for from now on.
+pub fn Endpoint.set_alpns(e: Endpoint, alpns: Vec<Vec<u8>>) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.on_node(e.number) { mut n, _ => if !n.is_closing { n.quic.set_alpns(alpns) } } } }
+}
+
+pub fn Endpoint.metrics(e: Endpoint) -> Metrics needs { Iroh } {
+    let out = Metrics {}
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.metrics.clone() } }
+    out
+}
+
+/// Closes every connection with code 0, and waits until the other sides had the chance to hear of it.
+/// To give a better reason, close the connections yourself before.
+pub fn Endpoint.close(e: Endpoint) needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    Iroh.with { mut s => s.close(e.number) }
+    e.wait_closed()?
+}
+
+pub fn Endpoint.is_closed(e: Endpoint) -> bool needs { Iroh } {
+    let out = true
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.is_closing } }
+    out
+}
+
+/// Waits until someone closes the endpoint and that is done.
+pub fn Endpoint.wait_closed(e: Endpoint) needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let _ = wait_until(e.number, .Endpoint, .None) { mut s => !s.nodes.contains(e.number) }?
+}
+
+// Reaching others.
+
+/// What is known about another endpoint.
+pub struct Acquaintance {
+    pub id: iroh.base.EndpointId
+    /// Its addresses, and whether each is in use by some connection.
+    pub addrs: Vec<(iroh.base.TransportAddr, bool)>
+    /// The address we currently send to.
+    pub selected: Option<iroh.base.TransportAddr>
+}
+
+/// What we know about an endpoint that we have, or lately had, dealings with.
+pub fn Endpoint.acquaintance(e: Endpoint, id: iroh.base.EndpointId) -> Option<Acquaintance> needs { Iroh } {
+    let out: Option<Acquaintance> = .None
+    Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.acquaintance(id) } }
+    out
+}
+
+pub struct ConnectOptions {
+    /// The protocols to offer, best first. The other side picks one.
+    pub alpns: Vec<Vec<u8>>
+    /// In place of the endpoint's own settings.
+    pub quic: Option<iroh.quic.QuicConfig> = .None
+}
+
+@derive(Eq)
+pub enum ConnectError {
+    /// Our endpoint is closed.
+    EndpointClosed
+    /// No protocol was named, or one with an empty name.
+    NoProtocol
+    /// An endpoint cannot connect to itself.
+    Oneself
+    /// The hooks did not want it.
+    Rejected
+    NoAddress(LookupFailure)
+    Failed(iroh.quic.CloseReason)
+    Interrupted
+}
+
+impl Show for ConnectError {
+    fn show(e: ConnectError, mut out: str) {
+        match e {
+            .EndpointClosed => out.push("endpoint is closed")
+            .NoProtocol => out.push("no protocol given")
+            .Oneself => out.push("cannot connect to oneself")
+            .Rejected => out.push("rejected by a hook")
+            .NoAddress(why) => out.push(std.text.show(why))
+            .Failed(why) => out.push("connecting failed: $why")
+            .Interrupted => out.push("interrupted")
+        }
+    }
+}
+
+/// Connects to another endpoint to speak the protocol `alpn`. Its identity is enough if address lookup
+/// can find it; any addresses given are tried as well.
+pub fn Endpoint.connect(e: Endpoint, to: iroh.base.EndpointAddr, alpn: [u8]) -> Connection
+    needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError }
+{
+    e.dial(to, ConnectOptions { alpns: [alpn.to_vec()] })?.wait()?
+}
+
+/// Starts connecting. `wait` for the connection, or use it `early`.
+pub fn Endpoint.dial(e: Endpoint, to: iroh.base.EndpointAddr, how: ConnectOptions) -> Dialing
+    needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError }
+{
+    if how.alpns.is_empty() || how.alpns.any({ a => a.is_empty() }) { fail .NoProtocol }
+    if !Hooks.before_connect(e, to, how.alpns) { fail .Rejected }
+    if to.id == e.id { fail .Oneself }
+    let is_open = false
+    Iroh.with { mut s => is_open = s.on_node(e.number) { mut n, now => if !n.is_closing { n.seek(now, to) } } }
+    if !is_open { fail .EndpointClosed }
+    let failure: Option<ConnectError> = .None
+    let conn: Option<iroh.quic.ConnId> = .None
+    let _ = wait_until(e.number, .Remote(to.id), .None) { mut s =>
+        failure = .Some(.EndpointClosed)
+        let settled = true
+        let _ = s.stir(e.number) { mut n, now =>
+            if n.is_closing { return }
+            match n.standing(to.id) {
+                .Sought => {
+                    settled = false
+                    failure = .None
+                }
+                .Lost(why) => { failure = .Some(.NoAddress(why.clone())) }
+                .Reachable => {
+                    failure = .None
+                    let quic: Option<iroh.quic.QuicConfig> = if how.quic is .Some(q) { .Some(sane(q)) } else { .None }
+                    conn = .Some(n.dial(now, to.id, how.alpns, quic))
+                }
+            }
+        }
+        settled
+    } catch { Interrupted {} => fail .Interrupted }
+    if failure is .Some(f) { fail f.clone() }
+    let .Some(id) = conn else { fail .EndpointClosed }
+    Dialing { connection: Connection { endpoint: e, id } }
+}
+
+/// A connection attempt of ours.
+@derive(Copy, Eq)
+pub struct Dialing { priv connection: Connection }
+
+/// The connection before the other side has answered, if an earlier one left us what that takes. What
+/// is sent now gets there a round trip sooner, but someone who recorded it could send it again: only
+/// send what does no harm twice. `Connection.wait_handshake` tells whether it was taken.
+pub fn Dialing.early(d: Dialing) -> Option<Connection> needs { Iroh } {
+    let ok = false
+    Iroh.with { mut s => if s.connection(d.connection) is .Some(c) { ok = c.has_early_data() } }
+    if ok { .Some(d.connection) } else { .None }
+}
+
+/// Waits for the other side to answer and prove who it is.
+pub fn Dialing.wait(d: Dialing) -> Connection needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError } { d.connection.settle()? }
+
+/// Waits for the handshake and asks the hooks.
+fn Connection.settle(c: Connection) -> Connection needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError } {
+    let _ = c.wait_handshake() catch {
+        ConnectionError.Lost(why) => fail .Failed(why.clone())
+        ConnectionError.Interrupted => fail .Interrupted
+    }
+    if Hooks.after_handshake(c) is .Some(r) {
+        c.close(r.code, r.reason)
+        fail .Rejected
+    }
+    c
+}
+
+// Being reached.
+
+/// Waits for the next connection attempt. `.None` once the endpoint is closed.
+pub fn Endpoint.accept(e: Endpoint) -> Option<Incoming> needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let out: Option<u64> = .None
+    let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
+        let is_closed = true
+        let _ = s.on_node(e.number) { mut n, _ =>
+            is_closed = n.is_closing
+            // Some may have given up waiting.
+            while out.is_none() && !n.visitors.is_empty() {
+                let next = n.visitors.pop_front()
+                if next is .Some(v) { if n.quic.incoming(v).is_some() { out = .Some(v) } }
+            }
+        }
+        out.is_some() || is_closed
+    }?
+    if out is .Some(id) { .Some(Incoming { endpoint: e, id }) } else { .None }
+}
+
+/// Someone who wants to connect. Decide within 30 seconds, or they are ignored.
+@derive(Copy, Eq)
+pub struct Incoming {
+    priv endpoint: Endpoint
+    priv id: u64
+}
+
+/// What a connection attempt says about itself. None of it is proven yet.
+pub struct Visitor {
+    pub from: iroh.base.TransportAddr
+    /// The endpoint that a relay says this is, if it came by relay.
+    pub relayed_id: Option<iroh.base.EndpointId>
+    /// They have shown that they receive what we send to `from`.
+    pub is_validated: bool
+    /// The protocols they offer, if known by now.
+    pub alpns: Option<Vec<Vec<u8>>>
+}
+
+/// `.None` if it is over already.
+pub fn Incoming.visitor(i: Incoming) -> Option<Visitor> needs { Iroh } {
+    let out: Option<Visitor> = .None
+    Iroh.with { mut s => if s.nodes.get_view(i.endpoint.number) is .Some(n) { out = n.visitor(i.id) } }
+    out
+}
+
+/// Lets them in, and waits for them to prove who they are.
+pub fn Incoming.accept(i: Incoming) -> Connection needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError } { i.start(.None)?.wait()? }
+
+/// Lets them in, with `quic` in place of the endpoint's own settings if given.
+pub fn Incoming.start(i: Incoming, quic: Option<iroh.quic.QuicConfig>) -> Accepting needs { Iroh } fails { ConnectError } {
+    let conn: Option<iroh.quic.ConnId> = .None
+    Iroh.with { mut s =>
+        let .Some(key) = s.key(i.endpoint.number) else { return }
+        let how: Option<iroh.quic.QuicConfig> = if quic is .Some(q) { .Some(sane(q)) } else { .None }
+        let _ = s.stir(i.endpoint.number) { mut n, now => conn = n.quic.accept(now, i.id, how, key) }
+        key.wipe()
+    }
+    let .Some(id) = conn else { fail .Failed(.TimedOut) }
+    Accepting { connection: Connection { endpoint: i.endpoint, id } }
+}
+
+/// Turns them away, and tells them.
+pub fn Incoming.refuse(i: Incoming) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.stir(i.endpoint.number) { mut n, _ => n.quic.refuse(i.id) } } }
+}
+
+/// Drops them without a word.
+pub fn Incoming.ignore(i: Incoming) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.stir(i.endpoint.number) { mut n, _ => n.quic.ignore(i.id) } } }
+}
+
+/// Has them come back with proof of their address, as a guard against floods from made-up addresses.
+/// False if they already have it, in which case they are still waiting.
+pub fn Incoming.retry(i: Incoming) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => { let _ = s.stir(i.endpoint.number) { mut n, now => out = n.quic.retry(now, i.id) } } }
+    out
+}
+
+/// A connection attempt that we let in.
+@derive(Copy, Eq)
+pub struct Accepting { priv connection: Connection }
+
+/// The connection before the other side has proven who it is. Data may arrive already, from someone
+/// unknown and perhaps not for the first time. What we send can only be read by whoever completes the
+/// handshake.
+pub fn Accepting.early(a: Accepting) -> Connection { a.connection }
+
+/// Waits for them to prove who they are.
+pub fn Accepting.wait(a: Accepting) -> Connection needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError } { a.connection.settle()? }

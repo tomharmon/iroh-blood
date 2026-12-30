@@ -76,7 +76,7 @@ fn World.add(mut w: World, nat: NatKind) -> u64 {
     let n = w.hosts.len()
     let seed = (n + 1).to_u8()
     let node = Node.new(NodeOptions {
-        id: test_id(seed), quic: iroh.quic.QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed + 100; 32], choose_path: fastest_path
+        id: test_id(seed), quic: iroh.quic.QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed + 100; 32], policy: PathPolicy {}
         custom: [7]
     })
     let outside = test_ip("203.0.113.${n + 1}:4000")

@@ -59,32 +59,44 @@ test "an address that worked is not unusable when it stops" {
 test "direct paths beat relays however slow" {
     let relay = relay_addr("relay.example")?
     let paths = [PathSample { addr: relay.clone(), rtt: 1_000 }, PathSample { addr: at(1), rtt: 900_000 }]
-    assert fastest_path(.None, paths) == .Some(at(1))
-    assert fastest_path(.Some(relay), paths) == .Some(at(1))
+    assert PathPolicy {}.choose(.None, paths) == .Some(at(1))
+    assert PathPolicy {}.choose(.Some(relay), paths) == .Some(at(1))
 }
 
 test "a path is kept until another is clearly faster" {
     let near = [PathSample { addr: at(1), rtt: 20_000 }, PathSample { addr: at(2), rtt: 16_000 }]
-    assert fastest_path(.Some(at(1)), near) == .Some(at(1))
-    assert fastest_path(.None, near) == .Some(at(2))
+    assert PathPolicy {}.choose(.Some(at(1)), near) == .Some(at(1))
+    assert PathPolicy {}.choose(.None, near) == .Some(at(2))
     let far = [PathSample { addr: at(1), rtt: 20_000 }, PathSample { addr: at(2), rtt: 15_000 }]
-    assert fastest_path(.Some(at(1)), far) == .Some(at(2))
+    assert PathPolicy {}.choose(.Some(at(1)), far) == .Some(at(2))
 }
 
 test "the fastest connection speaks for a path that several use" {
     let paths = [PathSample { addr: at(1), rtt: 90_000 }, PathSample { addr: at(2), rtt: 20_000 }, PathSample { addr: at(1), rtt: 18_000 }]
-    assert fastest_path(.Some(at(2)), paths) == .Some(at(2))
-    assert fastest_path(.Some(at(1)), paths) == .Some(at(1))
+    assert PathPolicy {}.choose(.Some(at(2)), paths) == .Some(at(2))
+    assert PathPolicy {}.choose(.Some(at(1)), paths) == .Some(at(1))
 }
 
 test "IPv6 wins near ties" {
     let six = v6(1)?
     let paths = [PathSample { addr: at(1), rtt: 10_000 }, PathSample { addr: six.clone(), rtt: 12_000 }]
-    assert fastest_path(.None, paths) == .Some(six)
+    assert PathPolicy {}.choose(.None, paths) == .Some(six)
 }
 
 test "a path that is gone is replaced, and nothing comes of nothing" {
     let paths = [PathSample { addr: at(2), rtt: 50_000 }]
-    assert fastest_path(.Some(at(1)), paths) == .Some(at(2))
-    assert fastest_path(.Some(at(1)), []) == .None
+    assert PathPolicy {}.choose(.Some(at(1)), paths) == .Some(at(2))
+    assert PathPolicy {}.choose(.Some(at(1)), []) == .None
+}
+
+test "a policy can favour a transport or hold it back" {
+    let nearby = iroh.base.TransportAddr.Custom(iroh.base.CustomAddr { transport: 9, data: [] })
+    let paths = [PathSample { addr: at(1), rtt: 10_000 }, PathSample { addr: nearby.clone(), rtt: 40_000 }]
+    assert PathPolicy {}.choose(.None, paths) == .Some(at(1))
+    let fond: Map<u64, Bias> = Map.new()
+    fond.insert(9, Bias { head_start: 50_000 })
+    assert PathPolicy { custom: move fond }.choose(.None, paths) == .Some(nearby)
+    let relay = relay_addr("relay.example")?
+    let slow = [PathSample { addr: at(1), rtt: 10_000 }, PathSample { addr: relay.clone(), rtt: 1_000 }]
+    assert PathPolicy { v4: Bias { is_backup: true }, relay: Bias {} }.choose(.None, slow) == .Some(relay)
 }

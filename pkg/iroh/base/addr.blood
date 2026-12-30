@@ -181,3 +181,13 @@ pub fn EndpointAddr.relays(a: EndpointAddr) -> Vec<RelayUrl> {
     a.addrs.for_each { addr => if addr is .Relay(url) { out.push(url.clone()) } }
     out
 }
+
+/// Whether the first `bits` bits of both addresses agree. Never across families.
+pub fn IpPort.shares_prefix(a: IpPort, b: IpPort, bits: u64) -> bool {
+    if a.v6 != b.v6 { return false }
+    if !a.v6 { return same_bits(a.lo << 32, b.lo << 32, std.num.min(bits, 32)) }
+    same_bits(a.hi, b.hi, std.num.min(bits, 64)) && (bits <= 64 || same_bits(a.lo, b.lo, std.num.min(bits - 64, 64)))
+}
+
+/// Compares the highest `bits` bits.
+priv fn same_bits(a: u64, b: u64, bits: u64) -> bool { bits == 0 || (a ^ b) >> (64 - bits) == 0 }

@@ -47,6 +47,18 @@ test "address scopes" {
     assert IpPort.parse("127.0.0.1:1")?.is_loopback()
 }
 
+test "addresses share the network they are in" {
+    let a = IpPort.parse("10.1.2.3:1")?
+    assert a.shares_prefix(IpPort.parse("10.1.2.99:7")?, 24)
+    assert !a.shares_prefix(IpPort.parse("10.1.3.3:1")?, 24)
+    assert a.shares_prefix(IpPort.parse("99.1.3.3:1")?, 0)
+    assert !a.shares_prefix(IpPort.parse("[::1]:1")?, 0)
+    let six = IpPort.parse("[2001:db8:0:1:8000::1]:1")?
+    assert six.shares_prefix(IpPort.parse("[2001:db8:0:1:9000::1]:1")?, 67)
+    assert !six.shares_prefix(IpPort.parse("[2001:db8:0:1:9000::1]:1")?, 68)
+    assert !six.shares_prefix(IpPort.parse("[2001:db8:0:2::1]:1")?, 64)
+}
+
 test "an endpoint address collects distinct ways in, relays first" {
     let key = SecretKey.from_bytes([3; 32])
     let id = key.public()

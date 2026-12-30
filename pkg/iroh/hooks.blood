@@ -1,0 +1,23 @@
+namespace iroh
+
+/// Why a connection was turned down, as told to the other side.
+pub struct Rejection {
+    pub code: u64
+    pub reason: Vec<u8> = []
+}
+
+/// A say in which connections there are, for all endpoints of the process. Provide a layer of your
+/// own in place of `Hooks.Open` to watch or restrict them.
+pub shareable service Hooks default Hooks.Open {
+    /// Asked before we connect to someone. Answering false makes that fail.
+    fn before_connect(e: Endpoint, to: iroh.base.EndpointAddr, alpns: Vec<Vec<u8>>) -> bool;
+    /// Asked once a connection is up and both sides have proven who they are, whoever started it.
+    /// Answer why to close it at once, before the application gets to see it.
+    fn after_handshake(c: Connection) -> Option<Rejection>;
+}
+
+/// Lets everything pass.
+pub layer Hooks.Open(): Hooks {
+    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool { true }
+    fn after_handshake(_c: Connection) -> Option<Rejection> { .None }
+}

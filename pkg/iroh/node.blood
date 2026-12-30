@@ -19,6 +19,12 @@ enum Topic {
     Remote(iroh.base.EndpointId)
     Relay(iroh.base.RelayUrl)
     Custom(u64)
+    /// The tasks that move the endpoint's datagrams, publish its addresses, survey the network and
+    /// look after the router.
+    Driver
+    Publisher
+    Surveyor
+    Portmapper
 }
 
 /// Work that needs more than a `Node` has.
@@ -125,7 +131,7 @@ struct NodeOptions {
     quic: iroh.quic.QuicConfig
     alpns: Vec<Vec<u8>>
     seed: [u8; 32]
-    choose_path: fn(Option<iroh.base.TransportAddr>, [PathSample]) -> Option<iroh.base.TransportAddr>
+    policy: PathPolicy
     has_lookup: bool = false
     has_ip: bool = true
     has_relays: bool = true
@@ -141,7 +147,7 @@ struct Node {
     direct: Vec<DirectAddr>
     home: Option<iroh.base.RelayUrl>
     lines: Map<iroh.base.RelayUrl, RelayLine>
-    choose_path: fn(Option<iroh.base.TransportAddr>, [PathSample]) -> Option<iroh.base.TransportAddr>
+    policy: PathPolicy
     has_lookup: bool
     has_ip: bool
     has_relays: bool
@@ -178,7 +184,7 @@ fn Node.new(o: NodeOptions) -> Node {
     Node {
         id: o.id, quic: iroh.quic.Endpoint.new(iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed })
         places: Places.new(), remotes: Map.new(), links: Map.new(), direct: [], home: .None, lines: Map.new()
-        choose_path: o.choose_path, has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
+        policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
         udp: std.VecDeque.new(), custom: move custom, visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
         is_closing: false, metrics: Metrics {}
     }
@@ -735,6 +741,34 @@ fn Node.path_events(n: Node, id: iroh.quic.ConnId, from: u64) -> (Vec<PathEvent>
     (out, end)
 }
 
+/// The open paths of a connection.
+fn Node.paths(n: Node, id: iroh.quic.ConnId) -> Vec<PathView> {
+    let out: Vec<PathView> = []
+    let .Some(l) = n.links.get_view(id.raw) else { return out }
+    let .Some(c) = n.quic.get(id) else { return out }
+    l.paths.for_each { path, addr =>
+        if c.path(path) is .Some(info) {
+            out.push(PathView { id: path, addr: addr.clone(), is_selected: l.selected == .Some(addr.clone()), stats: info.stats.clone() })
+        }
+    }
+    out
+}
+
+fn Node.acquaintance(n: Node, id: iroh.base.EndpointId) -> Option<Acquaintance> {
+    let .Some(r) = n.remotes.get_view(id) else { return .None }
+    let addrs = r.ways.addrs().map { a => (a.clone(), r.ways.state(a) == .Some(.Open)) }
+    .Some(Acquaintance { id, addrs, selected: r.selected.clone() })
+}
+
+/// What a waiting client says about itself.
+fn Node.visitor(n: Node, id: u64) -> Option<Visitor> {
+    let .Some(i) = n.quic.incoming(id) else { return .None }
+    let .Some(place) = n.places.place(i.from) else { return .None }
+    let .Some(from) = place.addr() else { return .None }
+    let relayed_id: Option<iroh.base.EndpointId> = if place is .Relay { url: _, id: who } { .Some(who) } else { .None }
+    .Some(Visitor { from, relayed_id, is_validated: i.validated, alpns: i.alpns.clone() })
+}
+
 /// The open paths of a connection with their round-trip times.
 priv fn Node.samples(n: Node, raw: u64) -> Vec<PathSample> {
     let out: Vec<PathSample> = []
@@ -751,8 +785,7 @@ priv fn Node.select(mut n: Node, now: u64, id: iroh.base.EndpointId) {
     let all: Vec<PathSample> = []
     for link in n.links_of(id) { for s in n.samples(link) { all.push(s.clone()) } }
     let current: Option<iroh.base.TransportAddr> = if n.remotes.get_view(id) is .Some(r) { r.selected.clone() } else { .None }
-    let choose = n.choose_path
-    let choice = choose(current, all)
+    let choice = n.policy.choose(current, all)
     let best: iroh.base.TransportAddr = if choice is .Some(a) { a.clone() } else if current is .Some(a) { a.clone() } else { return }
     let _ = n.remotes.modify(id) { mut r => r.selected = .Some(best.clone()) }
     for link in n.links_of(id) { n.prefer(now, link, best) }

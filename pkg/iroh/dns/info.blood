@@ -58,14 +58,14 @@ pub fn EndpointInfo.to_addr(i: EndpointInfo) -> iroh.base.EndpointAddr {
 }
 
 /// Which addresses to publish.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum AddrFilter {
     All
     RelayOnly
     /// Everything but relays.
     DirectOnly
-    /// Any choice, and any order; what comes first survives longest where space is short.
-    Custom(fn(Vec<iroh.base.TransportAddr>) -> Vec<iroh.base.TransportAddr>)
+    /// Any choice of kinds. Private addresses are those that mean nothing outside our own network.
+    Pick { relays: bool, public: bool, private: bool, custom: bool }
 }
 
 pub fn AddrFilter.apply(f: AddrFilter, info: EndpointInfo) -> EndpointInfo {
@@ -73,7 +73,11 @@ pub fn AddrFilter.apply(f: AddrFilter, info: EndpointInfo) -> EndpointInfo {
         .All => info.addrs.clone()
         .RelayOnly => info.addrs.filter { a => a.is_relay() }
         .DirectOnly => info.addrs.filter { a => !a.is_relay() }
-        .Custom(choose) => choose(info.addrs).clone()
+        .Pick { relays, public, private, custom } => info.addrs.filter { a => match a {
+            .Relay(_) => relays
+            .Ip(ip) => if ip.is_private() || ip.is_loopback() || ip.is_link_local() { private } else { public }
+            .Custom(_) => custom
+        } }
     }
     let out = EndpointInfo { id: info.id, addrs: [], user_data: info.user_data.clone() }
     for a in addrs { out.add(a) }

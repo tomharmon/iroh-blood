@@ -1,0 +1,81 @@
+namespace iroh
+
+// Endpoints on this machine, over real sockets.
+
+fn loopback_options(alpn: str) -> Options {
+    let any = iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0))
+    Options { alpns: [std.bytes.of_str(alpn)], binds: [Bind { addr: any }], ..direct_options() }
+}
+
+fn local_addr(e: Endpoint) -> iroh.base.EndpointAddr needs { Iroh } {
+    let out = iroh.base.EndpointAddr.new(e.id())
+    for a in e.bound_addrs() { out = out.with(.Ip(a)) }
+    out
+}
+
+/// Sends back whatever comes on the streams of a connection.
+fn echo(c: Connection) needs { Iroh, std.tasks.Tasks, std.sys.Poll } {
+    let _ = c.serve_bi { send, recv => { let _ = try echo_stream(send, recv) } }
+}
+
+fn echo_stream(send: SendStream, recv: RecvStream) needs { Iroh, std.sys.Poll } fails { StreamTrouble } {
+    while (recv.read(65_536) catch { e => fail .Read(e) }) is .Some(d) { send.write(d) catch { e => fail .Write(e) } }
+    send.finish() catch { e => fail .Write(e) }
+}
+
+enum StreamTrouble { Read(ReadError), Write(WriteError) }
+
+test "two endpoints talk over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            scope {
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(local_addr(server), b"echo")?
+                assert c.remote_id() == .Some(server.id())
+                assert c.alpn() == b"echo".to_vec()
+                let (send, recv) = c.open_bi()?
+                send.write(b"hello")?
+                send.finish()?
+                assert recv.read_to_end(100)? == b"hello".to_vec()
+                c.close(3, b"done")
+            }
+        }
+    }
+}
+
+test "many streams at once, and one long one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("echo"))?
+            let client = Endpoint.bind(loopback_options("none"))?
+            scope {
+                let serving = fork { server.serve { c => echo(c) } }
+                defer serving.join_ok()
+                defer server.close() ?? ()
+                let c = client.connect(local_addr(server), b"echo")?
+                std.tasks.for_n_unordered(300, 64) { i =>
+                    let done = try {
+                        let (send, recv) = c.open_bi() catch { e => fail e }
+                        send.write(b"$i")  ?? ()
+                        send.finish() ?? ()
+                        recv.read_to_end(100) ?? []
+                    }
+                    let got = done.ok() ?? []
+                    must(got == b"$i".to_vec(), "stream $i")
+                }
+                let (send, recv) = c.open_bi()?
+                let data = Vec.from_fn(20_000_000) { i => ((i * 7 + i / 251) & 0xff).to_u8() }
+                let writing = fork {
+                    send.write(data) ?? ()
+                    send.finish() ?? ()
+                }
+                defer writing.join_ok()
+                must(recv.read_to_end(30_000_000)? == data, "20 MB came back different")
+            }
+        }
+    }
+}

@@ -1,0 +1,556 @@
+namespace iroh
+
+/// A connection to another endpoint, or a name for one that has ended.
+///
+/// It stays open until one side closes it or falls silent for too long. Being a mere name, it is not
+/// closed by anyone forgetting about it.
+@derive(Copy, Eq, Hash)
+pub struct Connection {
+    priv endpoint: Endpoint
+    priv id: iroh.quic.ConnId
+}
+
+/// Why a connection is of no more use.
+@derive(Eq)
+pub enum ConnectionError {
+    Lost(iroh.quic.CloseReason)
+    Interrupted
+}
+
+impl Show for ConnectionError {
+    fn show(e: ConnectionError, mut out: str) {
+        match e {
+            .Lost(why) => out.push(std.text.show(why))
+            .Interrupted => out.push("interrupted")
+        }
+    }
+}
+
+/// The engine's side of a connection, unless it is long gone.
+fn State.connection(s: State, c: Connection) -> Option<view iroh.quic.Connection> {
+    let .Some(n) = s.nodes.get_view(c.endpoint.number) else { return .None }
+    n.quic.get(c.id)
+}
+
+/// Why a connection has ended, or `.None` while it has not.
+fn State.ending(s: State, c: Connection) -> Option<iroh.quic.CloseReason> {
+    let .Some(n) = s.nodes.get_view(c.endpoint.number) else { return .Some(.Local { code: 0, reason: [] }) }
+    if n.quic.get(c.id) is .Some(q) { return q.close_reason() }
+    // So long ago that nothing is left of it.
+    .Some(.Reset)
+}
+
+/// Has `act` work on a connection, and the result sent.
+fn State.work(mut s: State, c: Connection, act: |mut iroh.quic.Connection, u64| -> ()) -> bool {
+    let found = false
+    let _ = s.stir(c.endpoint.number) { mut n, now => found = n.quic.with(c.id) { mut q => act(mut q, now) } }
+    found
+}
+
+pub fn Connection.endpoint(c: Connection) -> Endpoint { c.endpoint }
+
+/// A number that no other connection of the endpoint ever has.
+pub fn Connection.number(c: Connection) -> u64 { c.id.raw }
+
+/// Who is on the other side. `.None` only before the handshake is done.
+pub fn Connection.remote_id(c: Connection) -> Option<iroh.base.EndpointId> needs { Iroh } {
+    let out: Option<iroh.base.EndpointId> = .None
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.peer() } }
+    out
+}
+
+/// The protocol both sides agreed on.
+pub fn Connection.alpn(c: Connection) -> Vec<u8> needs { Iroh } {
+    let out: Vec<u8> = []
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.protocol() } }
+    out
+}
+
+/// Whether we were the one to connect.
+pub fn Connection.is_client(c: Connection) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.side() == .Client } }
+    out
+}
+
+/// Waits until the other side has proven who it is. False if it did not take our early data, in which
+/// case all streams opened before are gone.
+pub fn Connection.wait_handshake(c: Connection) -> bool needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let why: Option<iroh.quic.CloseReason> = .None
+    let taken = true
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        why = s.ending(c)
+        if why.is_some() { return true }
+        let .Some(q) = s.connection(c) else { return true }
+        taken = q.early_data_accepted() ?? true
+        q.is_established()
+    } catch { Interrupted {} => fail .Interrupted }
+    if why is .Some(w) { fail .Lost(w.clone()) }
+    taken
+}
+
+/// Ends the connection at once, telling the other side `code` and `reason`. Whatever has not arrived
+/// is lost, so have the other side confirm what matters first.
+pub fn Connection.close(c: Connection, code: u64, reason: [u8]) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(c) { mut q, now => q.close(now, code, reason) } } }
+}
+
+pub fn Connection.close_reason(c: Connection) -> Option<iroh.quic.CloseReason> needs { Iroh } {
+    let out: Option<iroh.quic.CloseReason> = .None
+    Iroh.with { mut s => out = s.ending(c) }
+    out
+}
+
+/// Waits until the connection has ended, and answers why.
+pub fn Connection.wait_closed(c: Connection) -> iroh.quic.CloseReason needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let out: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        out = s.ending(c)
+        out.is_some()
+    }?
+    if out is .Some(why) { why.clone() } else { .TimedOut }
+}
+
+/// Derives `len` bytes that only the two sides know, different for each `label` and `context`. `.None`
+/// before the handshake is done.
+pub fn Connection.export_secret(c: Connection, label: str, context: [u8], len: u64) -> Option<Vec<u8>> needs { Iroh } {
+    let out: Option<Vec<u8>> = .None
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.export_secret(label, context, len) } }
+    out
+}
+
+// Paths.
+
+/// An open way to the other side.
+pub struct PathView {
+    pub id: u32
+    pub addr: iroh.base.TransportAddr
+    /// Data goes this way. The others stand by.
+    pub is_selected: bool
+    pub stats: iroh.quic.PathStats
+}
+
+pub fn Connection.paths(c: Connection) -> Vec<PathView> needs { Iroh } {
+    let out: Vec<PathView> = []
+    Iroh.with { mut s => if s.nodes.get_view(c.endpoint.number) is .Some(n) { out = n.paths(c.id) } }
+    out
+}
+
+/// Waits for something to happen to the paths, and answers everything since the first `seen` events,
+/// oldest first. Counts `seen` on, so call it again with the same variable. Nothing comes once the
+/// connection has ended.
+pub fn Connection.path_events(c: Connection, mut seen: u64) -> Vec<PathEvent> needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let out: Vec<PathEvent> = []
+    let next = seen
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        let is_over = s.ending(c).is_some()
+        if s.nodes.get_view(c.endpoint.number) is .Some(n) {
+            let got = n.path_events(c.id, next)
+            out = got.0.clone()
+            next = got.1
+        }
+        !out.is_empty() || is_over
+    }?
+    seen = next
+    out
+}
+
+/// The round-trip time of the path in use, in microseconds.
+pub fn Connection.rtt(c: Connection) -> Option<u64> needs { Iroh } {
+    let paths = c.paths()
+    if paths.find({ p => p.is_selected }) is .Some(p) { return .Some(p.stats.rtt) }
+    if paths.is_empty() { .None } else { .Some(paths[0].stats.rtt) }
+}
+
+// Datagrams.
+
+/// The largest datagram that can be sent right now. `.None` if the other side takes none.
+pub fn Connection.max_datagram(c: Connection) -> Option<u64> needs { Iroh } {
+    let out: Option<u64> = .None
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.max_datagram() } }
+    out
+}
+
+/// How many bytes of datagrams can be sent before older ones have to give way.
+pub fn Connection.datagram_room(c: Connection) -> u64 needs { Iroh } {
+    let out: u64 = 0
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.datagram_room() } }
+    out
+}
+
+/// Why a datagram cannot be sent.
+@derive(Eq)
+pub enum DatagramError {
+    /// The other side takes none.
+    Unsupported
+    TooLarge
+    Lost(iroh.quic.CloseReason)
+    Interrupted
+}
+
+impl Show for DatagramError {
+    fn show(e: DatagramError, mut out: str) {
+        match e {
+            .Unsupported => out.push("the peer takes no datagrams")
+            .TooLarge => out.push("datagram too large")
+            .Lost(why) => out.push(std.text.show(why))
+            .Interrupted => out.push("interrupted")
+        }
+    }
+}
+
+/// Sends a datagram, which may get lost or overtake others. If too many wait to be sent, the oldest of
+/// them are dropped.
+pub fn Connection.send_datagram(c: Connection, data: [u8]) needs { Iroh } fails { DatagramError } {
+    let failure: Option<DatagramError> = .None
+    Iroh.with { mut s =>
+        if s.ending(c) is .Some(why) {
+            failure = .Some(.Lost(why.clone()))
+            return
+        }
+        let _ = s.work(c) { mut q, _ => failure = datagram_failure(try q.send_datagram(data, true)) }
+    }
+    if failure is .Some(f) { fail f.clone() }
+}
+
+/// Sends a datagram once there is room for it, so that none of ours have to be dropped.
+pub fn Connection.send_datagram_wait(c: Connection, data: [u8]) needs { Iroh, std.sys.Poll } fails { DatagramError } {
+    let failure: Option<DatagramError> = .None
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        failure = .None
+        if s.ending(c) is .Some(why) {
+            failure = .Some(.Lost(why.clone()))
+            return true
+        }
+        let blocked = false
+        let _ = s.work(c) { mut q, _ =>
+            let sent = try q.send_datagram(data, false)
+            blocked = sent == .Err(.Blocked)
+            failure = datagram_failure(sent)
+        }
+        !blocked
+    } catch { Interrupted {} => fail .Interrupted }
+    if failure is .Some(f) { fail f.clone() }
+}
+
+priv fn datagram_failure(r: Result<(), iroh.quic.DatagramError>) -> Option<DatagramError> {
+    let .Err(e) = r else { return .None }
+    match e {
+        .Unsupported => .Some(.Unsupported)
+        .TooLarge => .Some(.TooLarge)
+        .Closed => .Some(.Lost(.TimedOut))
+        .Blocked => .None
+    }
+}
+
+/// Waits for a datagram.
+pub fn Connection.read_datagram(c: Connection) -> Vec<u8> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let got: Option<Vec<u8>> = .None
+    let why: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q => got = q.receive_datagram() } } }
+        if got.is_none() { why = s.ending(c) }
+        got.is_some() || why.is_some()
+    } catch { Interrupted {} => fail .Interrupted }
+    if got is .Some(d) { return d.clone() }
+    if why is .Some(w) { fail .Lost(w.clone()) }
+    fail .Interrupted
+}
+
+// Streams.
+
+/// The sending half of a stream.
+@derive(Copy, Eq, Hash)
+pub struct SendStream {
+    priv connection: Connection
+    priv id: u64
+}
+
+/// The receiving half of a stream.
+@derive(Copy, Eq, Hash)
+pub struct RecvStream {
+    priv connection: Connection
+    priv id: u64
+}
+
+/// Opens a stream that only we write to, waiting until the other side allows it. It learns of the
+/// stream with the first data.
+pub fn Connection.open_uni(c: Connection) -> SendStream needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    SendStream { connection: c, id: c.open(.Uni)? }
+}
+
+/// Opens a stream that both sides write to.
+pub fn Connection.open_bi(c: Connection) -> (SendStream, RecvStream) needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let id = c.open(.Bi)?
+    (SendStream { connection: c, id }, RecvStream { connection: c, id })
+}
+
+/// Waits for the other side to open a stream that only it writes to.
+pub fn Connection.accept_uni(c: Connection) -> RecvStream needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    RecvStream { connection: c, id: c.await_stream(.Uni)? }
+}
+
+/// Waits for the other side to open a stream that both sides write to.
+pub fn Connection.accept_bi(c: Connection) -> (SendStream, RecvStream) needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let id = c.await_stream(.Bi)?
+    (SendStream { connection: c, id }, RecvStream { connection: c, id })
+}
+
+priv fn Connection.open(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let got: Option<u64> = .None
+    let why: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        why = s.ending(c)
+        if why.is_none() { let _ = s.work(c) { mut q, _ => got = q.streams.open(dir) } }
+        got.is_some() || why.is_some()
+    } catch { Interrupted {} => fail .Interrupted }
+    if why is .Some(w) { fail .Lost(w.clone()) }
+    got ?? 0
+}
+
+fn Connection.await_stream(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let got: Option<u64> = .None
+    let why: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
+        let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q => got = q.streams.accept(dir) } } }
+        // Streams that made it here before the end are still good.
+        if got.is_none() { why = s.ending(c) }
+        got.is_some() || why.is_some()
+    } catch { Interrupted {} => fail .Interrupted }
+    if got is .Some(id) { return id }
+    if why is .Some(w) { fail .Lost(w.clone()) }
+    fail .Interrupted
+}
+
+/// Changes how many streams of a kind the other side may have open at once.
+pub fn Connection.set_max_streams(c: Connection, dir: iroh.quic.Dir, max: u64) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(c) { mut q, _ => q.streams.set_limit(dir, max) } } }
+}
+
+@derive(Eq)
+pub enum WriteError {
+    /// The other side wants no more, for a reason that this code tells the application.
+    Stopped(u64)
+    /// The stream was finished or reset before.
+    Ended
+    Lost(iroh.quic.CloseReason)
+    Interrupted
+}
+
+impl Show for WriteError {
+    fn show(e: WriteError, mut out: str) {
+        match e {
+            .Stopped(code) => out.push("the peer stopped the stream with code $code")
+            .Ended => out.push("the stream has ended")
+            .Lost(why) => out.push(std.text.show(why))
+            .Interrupted => out.push("interrupted")
+        }
+    }
+}
+
+pub fn SendStream.number(s: SendStream) -> u64 { s.id }
+
+/// Writes all of `data`, waiting for room as needed. That it was written does not mean that it
+/// arrived.
+pub fn SendStream.write(w: SendStream, data: [u8]) needs { Iroh, std.sys.Poll } fails { WriteError } {
+    let at: u64 = 0
+    let failure: Option<WriteError> = .None
+    let c = w.connection
+    let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: w.id }, .None) { mut s =>
+        if s.ending(c) is .Some(why) {
+            failure = .Some(.Lost(why.clone()))
+            return true
+        }
+        let _ = s.work(c) { mut q, _ =>
+            loop {
+                match try q.streams.write(w.id, data[at..]) {
+                    .Ok(n) => {
+                        at += n
+                        if at == data.len() { break }
+                    }
+                    .Err(.Blocked) => break
+                    .Err(.Stopped(code)) => {
+                        failure = .Some(.Stopped(code))
+                        break
+                    }
+                    .Err(.Closed) => {
+                        failure = .Some(.Ended)
+                        break
+                    }
+                }
+            }
+        }
+        failure.is_some() || at == data.len()
+    } catch { Interrupted {} => fail .Interrupted }
+    if failure is .Some(f) { fail f.clone() }
+}
+
+/// Says that nothing more follows. What was written still gets there, if the connection lasts.
+pub fn SendStream.finish(w: SendStream) needs { Iroh } fails { WriteError } {
+    let failure: Option<WriteError> = .None
+    let c = w.connection
+    Iroh.with { mut s =>
+        if s.ending(c) is .Some(why) {
+            failure = .Some(.Lost(why.clone()))
+            return
+        }
+        let _ = s.work(c) { mut q, _ =>
+            match try q.streams.finish(w.id) {
+                .Ok(_) => {}
+                .Err(.Stopped(code)) => { failure = .Some(.Stopped(code)) }
+                .Err(.Closed) | .Err(.Blocked) => { failure = .Some(.Ended) }
+            }
+        }
+    }
+    if failure is .Some(f) { fail f.clone() }
+}
+
+/// Gives the stream up; the other side learns the code. Whatever has not arrived never will.
+pub fn SendStream.reset(w: SendStream, code: u64) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(w.connection) { mut q, _ => { let _ = try q.streams.reset(w.id, code) } } } }
+}
+
+/// Waits until the other side has everything of a finished stream, or wants no more of it. Answers the
+/// code in the second case.
+pub fn SendStream.wait_done(w: SendStream) -> Option<u64> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+    let c = w.connection
+    let code: Option<u64> = .None
+    let why: Option<iroh.quic.CloseReason> = .None
+    let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: w.id }, .None) { mut s =>
+        let .Some(q) = s.connection(c) else {
+            why = s.ending(c)
+            return true
+        }
+        code = q.streams.stopped(w.id)
+        if code.is_some() || !q.streams.is_sending(w.id) { return true }
+        why = q.close_reason()
+        why.is_some()
+    } catch { Interrupted {} => fail .Interrupted }
+    if why is .Some(x) { fail .Lost(x.clone()) }
+    code
+}
+
+/// Streams of higher priority get to send first. All start at 0.
+pub fn SendStream.set_priority(w: SendStream, priority: i64) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(w.connection) { mut q, _ => { let _ = q.streams.set_priority(w.id, priority) } } } }
+}
+
+@derive(Eq)
+pub enum ReadError {
+    /// The other side gave the stream up, for a reason that this code tells the application.
+    Reset(u64)
+    /// We stopped the stream, or read its end, before.
+    Ended
+    /// The stream ended before everything asked for was there. Holds how much was.
+    TooShort(u64)
+    /// The stream is longer than the limit given.
+    TooLong
+    Lost(iroh.quic.CloseReason)
+    Interrupted
+}
+
+impl Show for ReadError {
+    fn show(e: ReadError, mut out: str) {
+        match e {
+            .Reset(code) => out.push("the peer reset the stream with code $code")
+            .Ended => out.push("the stream has ended")
+            .TooShort(n) => out.push("the stream ended after $n bytes")
+            .TooLong => out.push("the stream is too long")
+            .Lost(why) => out.push(std.text.show(why))
+            .Interrupted => out.push("interrupted")
+        }
+    }
+}
+
+pub fn RecvStream.number(r: RecvStream) -> u64 { r.id }
+
+/// Waits for data and answers up to `max` bytes of it, or `.None` at the end of the stream.
+pub fn RecvStream.read(r: RecvStream, max: u64) -> Option<Vec<u8>> needs { Iroh, std.sys.Poll } fails { ReadError } {
+    let c = r.connection
+    let got: Option<Vec<u8>> = .None
+    let failure: Option<ReadError> = .None
+    let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: r.id }, .None) { mut s =>
+        let done = true
+        let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q =>
+            match move q.streams.read(r.id, max) {
+                .Data(d) => { got = .Some(move d) }
+                .Finished => {}
+                .Reset(code) => { failure = .Some(.Reset(code)) }
+                .Closed => { failure = .Some(.Ended) }
+                .Blocked => { done = false }
+            }
+        } } }
+        if !done || !s.nodes.contains(c.endpoint.number) {
+            if s.ending(c) is .Some(why) {
+                failure = .Some(.Lost(why.clone()))
+                return true
+            }
+        }
+        // Reading makes room, which the other side wants to know.
+        if got.is_some() { s.ring(c.endpoint.number, .Driver) }
+        done
+    } catch { Interrupted {} => fail .Interrupted }
+    if failure is .Some(f) { fail f.clone() }
+    got
+}
+
+/// Fills a buffer of `len` bytes.
+pub fn RecvStream.read_exact(r: RecvStream, len: u64) -> Vec<u8> needs { Iroh, std.sys.Poll } fails { ReadError } {
+    let out: Vec<u8> = []
+    while out.len() < len {
+        let got = r.read(len - out.len())?
+        let .Some(more) = got else { fail .TooShort(out.len()) }
+        out.append_cloned(more)
+    }
+    out
+}
+
+/// Reads everything up to the end of the stream, which may be at most `limit` bytes away.
+pub fn RecvStream.read_to_end(r: RecvStream, limit: u64) -> Vec<u8> needs { Iroh, std.sys.Poll } fails { ReadError } {
+    let out: Vec<u8> = []
+    loop {
+        let got = r.read(65_536)?
+        let .Some(more) = got else { return out }
+        if out.len() + more.len() > limit {
+            r.stop(0)
+            fail .TooLong
+        }
+        out.append_cloned(more)
+    }
+}
+
+/// Reads whatever has arrived without waiting for what is missing before it: the offset of the data and
+/// the data, or `.None` once the stream has ended. Do not use `read` on the same stream.
+pub fn RecvStream.read_unordered(r: RecvStream, max: u64) -> Option<(u64, Vec<u8>)> needs { Iroh, std.sys.Poll } fails { ReadError } {
+    let c = r.connection
+    let got: Option<(u64, Vec<u8>)> = .None
+    let failure: Option<ReadError> = .None
+    let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: r.id }, .None) { mut s =>
+        let done = true
+        let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q =>
+            got = q.streams.read_unordered(r.id, max)
+            // Nothing there: `read` knows whether that is the end.
+            if got.is_none() { match q.streams.read(r.id, 0) {
+                .Finished | .Data(_) => {}
+                .Reset(code) => { failure = .Some(.Reset(code)) }
+                .Closed => { failure = .Some(.Ended) }
+                .Blocked => { done = false }
+            } }
+        } } }
+        if !done || !s.nodes.contains(c.endpoint.number) {
+            if s.ending(c) is .Some(why) {
+                failure = .Some(.Lost(why.clone()))
+                return true
+            }
+        }
+        if got.is_some() { s.ring(c.endpoint.number, .Driver) }
+        done
+    } catch { Interrupted {} => fail .Interrupted }
+    if failure is .Some(f) { fail f.clone() }
+    got
+}
+
+/// Tells the other side to send no more, and the code to its application.
+pub fn RecvStream.stop(r: RecvStream, code: u64) needs { Iroh } {
+    Iroh.with { mut s => { let _ = s.work(r.connection) { mut q, _ => { let _ = q.streams.stop(r.id, code) } } } }
+}

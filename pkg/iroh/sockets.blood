@@ -1,0 +1,150 @@
+namespace iroh
+
+// The UDP sockets of an endpoint.
+
+/// A socket to bind.
+pub struct Bind {
+    pub addr: iroh.base.IpPort
+    /// The network this socket serves, as the number of leading bits of `addr` that make it up.
+    /// Datagrams go out of the socket with the narrowest network their destination is in.
+    pub prefix_len: u8 = 0
+    /// Whether datagrams that no other socket serves may go out here. One per family can say so.
+    pub is_default: bool = true
+    /// Whether the endpoint is any good without this socket.
+    pub is_required: bool = true
+}
+
+/// Any free port, on IPv4 and, where the system has it, IPv6.
+pub fn any_port() -> Vec<Bind> {
+    [
+        Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0)) }
+        Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.unspecified_v6(0)), is_required: false }
+    ]
+}
+
+@derive(Eq)
+pub enum BindError {
+    /// Two sockets of the same family want to be the default.
+    TwoDefaults
+    Failed { addr: iroh.base.IpPort, why: str }
+    /// The system had no randomness for us.
+    NoRandomness
+}
+
+impl Show for BindError {
+    fn show(e: BindError, mut out: str) {
+        match e {
+            .TwoDefaults => out.push("two default sockets for one address family")
+            .Failed { addr, why } => out.push("cannot bind $addr: $why")
+            .NoRandomness => out.push("no randomness available")
+        }
+    }
+}
+
+priv linear struct Bound {
+    udp: iroh.net.Udp
+    wish: Bind
+}
+
+linear struct Sockets { all: Vec<Bound> }
+
+/// Binds every socket, or none if a required one fails.
+fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { BindError } {
+    for v6 in [false, true] {
+        if wishes.filter({ w => w.is_default && w.addr.is_v6() == v6 }).len() > 1 { fail .TwoDefaults }
+    }
+    let all = Vec.new_linear<Bound>()
+    let failure: Option<BindError> = .None
+    for w in wishes {
+        match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
+            .Ok(udp) => all.push_linear(Bound { udp, wish: w.clone() })
+            .Err(e) => if w.is_required && failure.is_none() { failure = .Some(.Failed { addr: w.addr, why: "$e" }) }
+        }
+    }
+    let s = Sockets { all }
+    if failure is .Some(f) {
+        s.close()
+        fail f.clone()
+    }
+    s
+}
+
+/// The addresses the sockets are bound to.
+fn Sockets.addrs(s: Sockets) -> Vec<iroh.base.IpPort> {
+    let out: Vec<iroh.base.IpPort> = []
+    for i in 0..s.all.len_linear() {
+        let b = s.all.view_linear()[i]
+        out.push(b.wish.addr.with_port(b.udp.port()))
+    }
+    out
+}
+
+/// Sends a datagram from the socket that suits its destination best.
+fn Sockets.send(s: Sockets, to: iroh.base.IpPort, datagram: [u8]) -> bool needs { std.sys.Net } {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..s.all.len_linear() {
+        let w = s.all.view_linear()[i].wish
+        if w.addr.is_v6() != to.is_v6() { continue }
+        let serves = w.prefix_len > 0 && w.addr.shares_prefix(to, w.prefix_len.to_u64())
+        // Off by one, so that a default still beats nothing.
+        let len: u64 = if serves { w.prefix_len.to_u64() + 1 } else if w.is_default { 1 } else { 0 }
+        if len > best_len {
+            best = .Some(i)
+            best_len = len
+        }
+    }
+    let .Some(i) = best else { return false }
+    s.all.view_linear()[i].udp.send(to.socket_addr(), datagram)
+}
+
+/// Appends datagrams that have arrived to `out`, up to about `max` of them.
+fn Sockets.receive(s: Sockets, mut out: Vec<(iroh.base.IpPort, Vec<u8>)>, max: u64) needs { std.sys.Net } {
+    for i in 0..s.all.len_linear() {
+        while out.len() < max {
+            let buffer = std.bytes.Bytes.new()
+            let .Some(from) = s.all.view_linear()[i].udp.receive(mut buffer) else { break }
+            out.push((iroh.base.IpPort.new(from), buffer.into_vec()))
+        }
+    }
+}
+
+fn Sockets.watch(s: Sockets, mut slot: std.sync.IoSlot) -> Vec<std.sync.WaitSource> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let out: Vec<std.sync.WaitSource> = []
+    for i in 0..s.all.len_linear() { out.push(s.all.view_linear()[i].udp.watch(mut slot)?) }
+    out
+}
+
+fn Sockets.close(move s: Sockets) needs { std.sys.Net } {
+    let Sockets { all } = move s
+    all.drain_with { move b =>
+        let Bound { udp, .. } = move b
+        udp.close()
+    }
+}
+
+/// Binds everything anew, on the same ports if they are to be had. A network change can leave sockets
+/// that no longer work.
+fn Sockets.renew(move s: Sockets) -> Sockets needs { std.sys.Net } {
+    let ports = s.addrs()
+    let Sockets { all } = move s
+    let wishes: Vec<Bind> = []
+    all.drain_with { move b =>
+        let Bound { udp, wish } = move b
+        udp.close()
+        wishes.push(move wish)
+    }
+    let made = Vec.new_linear<Bound>()
+    for i in 0..wishes.len() {
+        let w = wishes[i]
+        let again = try iroh.net.Udp.bind(ports[i].socket_addr())
+        match move again {
+            .Ok(udp) => made.push_linear(Bound { udp, wish: w.clone() })
+            .Err(_) => match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
+                .Ok(udp) => made.push_linear(Bound { udp, wish: w.clone() })
+                .Err(_) => {}
+            }
+        }
+    }
+    Sockets { all: move made }
+}
