@@ -61,12 +61,32 @@ priv fn zone(name: str) -> Vec<Record> {
     }
 }
 
+/// Both kinds of socket at one port.
+priv linear struct Both {
+    tcp: std.os.Fd
+    udp: iroh.net.Udp
+    addr: std.sys.SocketAddr
+}
+
+/// Another program may hold the UDP port of the TCP listener, so this tries a few.
+priv fn bind_both(tries: u64) -> Both needs { std.sys.Net } fails { std.sys.IoError } {
+    let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp) ?? 0)
+    match move (try iroh.net.Udp.bind(addr)) {
+        .Ok(udp) => Both { tcp: move tcp, udp: move udp, addr }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move tcp)
+            if tries == 0 { fail e }
+            bind_both(tries - 1)?
+        }
+    }
+}
+
 test "the resolver follows aliases, remembers answers and falls back to a stream" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
-        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let Both { tcp, udp: socket, addr } = bind_both(20)?
         defer std.sys.Net.close_quiet(move tcp)
-        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp)?)
-        let udp = iroh.net.UdpPair.of(.Some(iroh.net.Udp.bind(addr)?), .None)
+        let udp = iroh.net.UdpPair.of(.Some(socket), .None)
         defer udp.close()
         let config = DnsConfig { nameservers: [Nameserver { addr, protocol: .Udp, server_name: .None }], use_system: false, fallback: .Never }
         let asked = scope {

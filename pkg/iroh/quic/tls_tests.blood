@@ -24,7 +24,7 @@ priv fn seeded_id(seed: u8) -> iroh.base.EndpointId {
 priv fn entropy(fill: u8) -> TlsEntropy {
     let nonce: [u8; 12] = [0; 12]
     nonce[0] = fill
-    TlsEntropy { hello: block32(fill), key_share: block32(fill + 1), ticket_nonce: nonce, ticket_age_add: 0xffff_fff0 }
+    TlsEntropy { hello: block32(fill), x25519: block32(fill + 1), kem: test_seed(fill.to_u64()), ticket_nonce: nonce, ticket_age_add: 0xffff_fff0 }
 }
 
 priv fn words(list: Vec<str>) -> Vec<Vec<u8>> {
@@ -88,11 +88,14 @@ priv struct Setup {
     terms: str
     /// Flip a bit in the nth flight that crosses the wire.
     corrupt: Option<u64>
+    client_exchange: KeyExchange
+    server_exchange: KeyExchange
 }
 
 priv fn Setup.plain() -> Setup {
     Setup {
         dial: SERVER_SEED, client_alpns: ["b", "a"], server_alpns: ["a", "b"], ticket: .None, salt: 40, now: NOW, terms: "v1", corrupt: .None
+        client_exchange: .PreferHybrid, server_exchange: .PreferHybrid
     }
 }
 
@@ -110,9 +113,10 @@ priv fn drive(
 ) -> Session fails { TlsError } {
     let client = Tls.client(ClientOptions {
         server: .Endpoint(seeded_id(s.dial)), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()
+        key_exchange: s.client_exchange
     }, move entropy(s.salt), s.now)
     let server = Tls.server(ServerOptions {
-        alpns: words(s.server_alpns), params: b"server params".to_vec(), terms: std.bytes.of_str(s.terms)
+        alpns: words(s.server_alpns), params: b"server params".to_vec(), terms: std.bytes.of_str(s.terms), key_exchange: s.server_exchange
     }, move entropy(s.salt + 100))
     let at_client = Heard.new()
     let at_server = Heard.new()
@@ -311,7 +315,7 @@ test "a client without a usable key share is asked once for another" {
     let sk = seeded_key(SERVER_SEED)
     let vault = TicketVault.new(block32(7))
     let client = Tls.client(ClientOptions {
-        server: .Endpoint(seeded_id(SERVER_SEED)), alpns: words(["a"]), params: [], ticket: .None
+        server: .Endpoint(seeded_id(SERVER_SEED)), alpns: words(["a"]), params: [], ticket: .None, key_exchange: .Classic
     }, move entropy(1), NOW)
     let heard = Heard.new()
     heard.collect(mut client)
@@ -339,4 +343,27 @@ test "a client without a usable key share is asked once for another" {
     asked.collect(mut server)
     assert(asked.wire.len() == 7)
     assert(refused.is_err())
+}
+
+/// The group a client and a server settle on, by what each takes part in.
+priv fn settled(client: KeyExchange, server: KeyExchange) -> Option<KeyGroup> {
+    let s = Setup.plain()
+    s.client_exchange = client
+    s.server_exchange = server
+    let vault = TicketVault.new(block32(7))
+    let .Ok(done) = try run(s, mut vault) else { return .None }
+    assert done.at_client.complete && done.at_server.complete
+    assert done.client.key_group() == done.server.key_group()
+    done.client.key_group()
+}
+
+test "both sides must take part in a key exchange, and the hybrid comes first" {
+    assert settled(.PreferHybrid, .PreferHybrid) == .Some(.X25519MlKem768)
+    assert settled(.PreferHybrid, .HybridOnly) == .Some(.X25519MlKem768)
+    assert settled(.PreferHybrid, .Classic) == .Some(.X25519)
+    assert settled(.HybridOnly, .PreferHybrid) == .Some(.X25519MlKem768)
+    assert settled(.HybridOnly, .Classic).is_none()
+    assert settled(.Classic, .PreferHybrid) == .Some(.X25519)
+    assert settled(.Classic, .HybridOnly).is_none()
+    assert settled(.Classic, .Classic) == .Some(.X25519)
 }

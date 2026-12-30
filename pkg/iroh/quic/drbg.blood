@@ -40,5 +40,8 @@ fn Drbg.tls_entropy(mut d: Drbg) -> TlsEntropy {
     let nonce: [u8; 12] = [0; 12]
     let raw = d.bytes(12)
     for i in 0..12 { nonce[i] = raw[i] }
-    TlsEntropy { hello: d.block32(), key_share: d.block32(), ticket_nonce: nonce, ticket_age_add: (d.u64() & 0xffff_ffff).to_u32() }
+    let kem: [u8; 64] = [0; 64]
+    let seed = d.bytes(64)
+    for i in 0..64 { kem[i] = seed[i] }
+    TlsEntropy { hello: d.block32(), x25519: d.block32(), kem, ticket_nonce: nonce, ticket_age_add: (d.u64() & 0xffff_ffff).to_u32() }
 }

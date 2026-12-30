@@ -261,7 +261,7 @@ pub fn Connection.client(now: u64, d: Dial) -> Connection {
     let my_cid = rng.cid()
     let dcid = Cid.new(rng.bytes(16))
     let mine = TransportParams { initial_scid: .Some(my_cid), ..local_params(d.config) }
-    let options = ClientOptions { server: d.server.clone(), alpns: d.alpns.clone(), params: mine.encode(), ticket: d.ticket.clone() }
+    let options = ClientOptions { server: d.server.clone(), alpns: d.alpns.clone(), params: mine.encode(), ticket: d.ticket.clone(), key_exchange: d.config.key_exchange }
     let tls = Tls.client(options, rng.tls_entropy(), now / MILLIS)
     let c = blank(.Client, d.config, move rng, move tls, mine, my_cid, dcid, d.reset_key, now)
     c.token = d.token.clone()
@@ -297,7 +297,7 @@ pub fn Connection.server(now: u64, a: Answer) -> Connection {
         initial_scid: .Some(my_cid), original_dcid: .Some(a.before_retry ?? a.dcid), retry_scid
         reset_token: .Some(ResetToken.for_cid(a.reset_key, my_cid)), ..terms.clone()
     }
-    let options = ServerOptions { alpns: a.alpns.clone(), params: mine.encode(), terms: terms.terms() }
+    let options = ServerOptions { alpns: a.alpns.clone(), params: mine.encode(), terms: terms.terms(), key_exchange: a.config.key_exchange }
     let tls = Tls.server(options, rng.tls_entropy())
     let c = blank(.Server, a.config, move rng, move tls, mine, my_cid, a.dcid, a.reset_key, now)
     let reach = new_reach(a.config, a.from, 0, 65527)
@@ -389,6 +389,9 @@ pub fn Connection.peer(c: Connection) -> Option<iroh.base.EndpointId> { c.tls.pe
 
 /// The application protocol both sides settled on, empty until they have.
 pub fn Connection.protocol(c: Connection) -> Vec<u8> { c.tls.protocol() }
+
+/// How both sides agreed on their keys, once they have.
+pub fn Connection.key_group(c: Connection) -> Option<KeyGroup> { c.tls.key_group() }
 
 /// Derives a secret only the two ends of this connection share (RFC 5705).
 pub fn Connection.export_secret(c: Connection, label: str, context: [u8], len: u64) -> Option<Vec<u8>> {

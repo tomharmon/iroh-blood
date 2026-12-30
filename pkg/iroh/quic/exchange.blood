@@ -1,0 +1,109 @@
+namespace iroh.quic
+
+// The key exchange of a handshake: X25519 alone, or together with ML-KEM-768. The hybrid holds as long
+// as either of the two does, so it protects what is said today from the quantum computers of tomorrow
+// without staking everything on the younger scheme.
+
+/// Which key exchanges to take part in.
+@derive(Copy, Eq, Show)
+pub enum KeyExchange {
+    /// The post-quantum hybrid with everyone who knows it, X25519 with everyone else.
+    PreferHybrid
+    /// Only the hybrid. Nobody without it can connect.
+    HybridOnly
+    /// Only X25519, which makes for a smaller first packet.
+    Classic
+}
+
+/// A key exchange that TLS has a number for.
+@derive(Copy, Eq, Show)
+pub enum KeyGroup {
+    X25519
+    X25519MlKem768
+}
+
+fn KeyGroup.code(g: KeyGroup) -> u16 {
+    match g {
+        .X25519 => 0x001d
+        .X25519MlKem768 => 0x11ec
+    }
+}
+
+/// What a side takes part in, the best first.
+fn KeyExchange.groups(k: KeyExchange) -> Vec<KeyGroup> {
+    match k {
+        .PreferHybrid => [.X25519MlKem768, .X25519]
+        .HybridOnly => [.X25519MlKem768]
+        .Classic => [.X25519]
+    }
+}
+
+/// The secrets behind the shares in a ClientHello.
+struct ClientShares {
+    exchange: KeyExchange
+    classic: [u8; 32]
+    kem: Option<KemKey>
+}
+
+fn ClientShares.new(exchange: KeyExchange, entropy: TlsEntropy) -> ClientShares {
+    ClientShares {
+        exchange, classic: entropy.x25519
+        kem: if exchange == .Classic { .None } else { .Some(KemKey.from_seed(entropy.kem)) }
+    }
+}
+
+/// Our share for one of the groups we take part in. Sending all of them spares the server a round trip
+/// for asking.
+fn ClientShares.share(s: ClientShares, group: KeyGroup) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if group == .X25519MlKem768 { if s.kem is .Some(k) { out = k.public().to_vec() } }
+    for b in std.crypto.x25519_public(s.classic) { out.push(b) }
+    out
+}
+
+/// The secret shared with a server that answered with `share`.
+fn ClientShares.finish(s: ClientShares, code: u16, share: [u8]) -> (KeyGroup, Vec<u8>) fails { TlsError } {
+    for group in s.exchange.groups() {
+        if group.code() == code {
+            if group == .X25519 { return (group, classic_secret(s.classic, share)?) }
+            if s.kem is .Some(k) {
+                if share.len() != KEM_SEALED_LEN + 32 { fail tls_error(ALERT_ILLEGAL_PARAMETER, "malformed key share") }
+                let secret = k.decapsulate(share[0..KEM_SEALED_LEN]) ?? []
+                for b in classic_secret(s.classic, share[KEM_SEALED_LEN..share.len()])? { secret.push(b) }
+                return (group, move secret)
+            }
+        }
+    }
+    fail tls_error(ALERT_ILLEGAL_PARAMETER, "server chose a group we did not offer")
+}
+
+/// What a server answers to a client's share, and the secret they then share.
+struct ServerShare {
+    group: KeyGroup
+    share: Vec<u8>
+    secret: Vec<u8>
+}
+
+fn answer_share(group: KeyGroup, share: [u8], entropy: TlsEntropy) -> ServerShare fails { TlsError } {
+    let public = std.crypto.x25519_public(entropy.x25519)
+    if group == .X25519 {
+        return ServerShare { group, share: public.to_vec(), secret: classic_secret(entropy.x25519, share)? }
+    }
+    if share.len() != KEM_PUBLIC_LEN + 32 { fail tls_error(ALERT_ILLEGAL_PARAMETER, "malformed key share") }
+    let .Some(kem) = kem_encapsulate(share[0..KEM_PUBLIC_LEN], fixed32(entropy.kem[0..32])) else {
+        fail tls_error(ALERT_ILLEGAL_PARAMETER, "malformed key share")
+    }
+    let answer = kem.sealed.clone()
+    for b in public { answer.push(b) }
+    let secret = kem.secret.clone()
+    for b in classic_secret(entropy.x25519, share[KEM_PUBLIC_LEN..share.len()])? { secret.push(b) }
+    ServerShare { group, share: move answer, secret: move secret }
+}
+
+priv fn classic_secret(ours: [u8; 32], share: [u8]) -> Vec<u8> fails { TlsError } {
+    if share.len() != 32 { fail tls_error(ALERT_ILLEGAL_PARAMETER, "malformed key share") }
+    let secret = std.crypto.x25519_shared(ours, fixed32(share)) catch {
+        _ => fail tls_error(ALERT_ILLEGAL_PARAMETER, "degenerate key share")
+    }
+    secret.to_vec()
+}

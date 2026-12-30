@@ -14,7 +14,8 @@ pub enum Side { Client, Server }
 /// The random input of one handshake, drawn by the caller so the engine stays deterministic.
 pub struct TlsEntropy {
     pub hello: [u8; 32]
-    pub key_share: [u8; 32]
+    pub x25519: [u8; 32]
+    pub kem: [u8; 64]
     pub ticket_nonce: [u8; 12]
     pub ticket_age_add: u32
 }
@@ -67,6 +68,7 @@ pub struct ClientOptions {
     pub alpns: Vec<Vec<u8>>
     pub params: Vec<u8>
     pub ticket: Option<Ticket>
+    pub key_exchange: KeyExchange = .PreferHybrid
 }
 
 pub struct ServerOptions {
@@ -75,6 +77,7 @@ pub struct ServerOptions {
     pub params: Vec<u8>
     /// What early data may rely on. A ticket stops carrying early data once this changes.
     pub terms: Vec<u8>
+    pub key_exchange: KeyExchange = .PreferHybrid
 }
 
 @derive(Copy, Eq, Show)
@@ -95,6 +98,10 @@ pub struct Tls {
     priv side: Side
     priv step: Step
     priv entropy: TlsEntropy
+    priv key_exchange: KeyExchange
+    /// Client only, until the server has chosen among them.
+    priv shares: Option<ClientShares>
+    priv key_group: Option<KeyGroup>
     priv suite: Suite
     /// Every handshake message so far. Handshakes are about a kilobyte, so hashing on demand is
     /// simpler than forking running hashes, and it serves PSK binders too.
@@ -129,6 +136,9 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
         side
         step
         entropy
+        key_exchange: .PreferHybrid
+        shares: .None
+        key_group: .None
         suite: .Aes128Gcm
         transcript: std.bytes.Bytes.new()
         inbox: std.bytes.Bytes.new()
@@ -157,6 +167,7 @@ priv fn blank_tls(side: Side, step: Step, move entropy: TlsEntropy, alpns: Vec<V
 pub fn Tls.client(options: ClientOptions, move entropy: TlsEntropy, now_ms: u64) -> Tls {
     let t = blank_tls(.Client, .AwaitServerHello, move entropy, options.alpns, options.params)
     t.expected = .Some(options.server.clone())
+    t.key_exchange = options.key_exchange
     if options.ticket is .Some(ticket) {
         if ticket.is_fresh(now_ms) { t.ticket = .Some(ticket.clone()) }
     }
@@ -167,6 +178,7 @@ pub fn Tls.client(options: ClientOptions, move entropy: TlsEntropy, now_ms: u64)
 pub fn Tls.server(options: ServerOptions, move entropy: TlsEntropy) -> Tls {
     let t = blank_tls(.Server, .AwaitClientHello, move entropy, options.alpns, options.params)
     t.terms = options.terms.clone()
+    t.key_exchange = options.key_exchange
     t
 }
 
@@ -196,6 +208,9 @@ fn Tls.key_log(t: Tls, level: Level, client: Option<Vec<u8>>, server: Option<Vec
 pub fn Tls.protocol(t: Tls) -> Vec<u8> { t.alpn.clone() }
 
 pub fn Tls.was_resumed(t: Tls) -> bool { t.resumed }
+
+/// How the two sides agreed on their keys, once they have.
+pub fn Tls.key_group(t: Tls) -> Option<KeyGroup> { t.key_group }
 
 /// Keying material both ends can compute and nobody else can (RFC 8446 section 7.5).
 /// `.None` until the application secrets exist.
@@ -260,14 +275,15 @@ priv fn binder_for(suite: Suite, psk: [u8], partial_hello: [u8]) -> Vec<u8> {
 }
 
 priv fn send_client_hello(mut t: Tls, now_ms: u64) {
-    let share = std.crypto.x25519_public(t.entropy.key_share)
+    let shares = ClientShares.new(t.key_exchange, t.entropy)
+    let groups = t.key_exchange.groups()
     let random = t.entropy.hello
     t.client_random = random.to_vec()
     let alpns = t.alpns.clone()
     let params = t.params.clone()
     let ticket = t.ticket.clone()
     let host: Option<str> = if t.expected is .Some(.Host(name)) { .Some(name.clone()) } else { .None }
-    let msg = std.bytes.Bytes.with_capacity(512)
+    let msg = std.bytes.Bytes.with_capacity(2048)
     handshake_message(mut msg, HS_CLIENT_HELLO) { mut m =>
         m.push_u16_be(0x0303)
         m.push_bytes(random)
@@ -281,14 +297,16 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
         m.push_byte(0)
         nest16(mut m) { mut b =>
             extension(mut b, EXT_VERSIONS) { mut e => nest8(mut e) { mut l => l.push_u16_be(TLS13) } }
-            extension(mut b, EXT_GROUPS) { mut e => nest16(mut e) { mut l => l.push_u16_be(GROUP_X25519) } }
+            extension(mut b, EXT_GROUPS) { mut e => nest16(mut e) { mut l => for g in groups { l.push_u16_be(g.code()) } } }
             extension(mut b, EXT_SIGNATURES) { mut e =>
                 nest16(mut e) { mut l => if host.is_some() { for s in SIG_WEB { l.push_u16_be(s) } } else { l.push_u16_be(SIG_ED25519) } }
             }
             extension(mut b, EXT_KEY_SHARE) { mut e =>
                 nest16(mut e) { mut l =>
-                    l.push_u16_be(GROUP_X25519)
-                    nest16(mut l) { mut k => k.push_bytes(share) }
+                    for g in groups {
+                        l.push_u16_be(g.code())
+                        nest16(mut l) { mut k => k.push_bytes(shares.share(g)) }
+                    }
                 }
             }
             extension(mut b, EXT_ALPN) { mut e =>
@@ -307,6 +325,7 @@ priv fn send_client_hello(mut t: Tls, now_ms: u64) {
             if ticket is .Some(offer) { offer_ticket(mut b, offer, now_ms) }
         }
     }
+    t.shares = .Some(move shares)
     let .Some(offer) = ticket else {
         send(mut t, .Initial, msg)
         return
@@ -452,7 +471,7 @@ priv fn on_server_hello(mut t: Tls, message: Vec<u8>) fails { TlsError } {
     let _ = take8(mut r)?
     let extensions = take_extensions(mut r)?
     if random == RETRY_RANDOM.to_vec() {
-        // The only group on offer already came with a share, so there is nothing to retry with.
+        // Every group on offer already came with a share, so there is nothing to retry with.
         fail tls_error(ALERT_ILLEGAL_PARAMETER, "server wants a key exchange we do not offer")
     }
     let .Some(suite) = Suite.from_code(code) else {
@@ -476,25 +495,23 @@ priv fn on_server_hello(mut t: Tls, message: Vec<u8>) fails { TlsError } {
         fail tls_error(ALERT_MISSING_EXTENSION, "server sent no key share")
     }
     let kr = std.bytes.Reader.new(shares)
-    if take16(mut kr)? != GROUP_X25519 {
-        fail tls_error(ALERT_ILLEGAL_PARAMETER, "server chose a group we did not offer")
-    }
+    let group = take16(mut kr)?
     let share = take_vec16(mut kr)?
+    let .Some(ours) = std.mem.take(mut t.shares) else { fail bad_message("a second answer to one hello") }
+    let agreed = ours.finish(group, share)?
+    t.key_group = .Some(agreed.0)
     t.suite = suite
     t.resumed = psk.is_some()
     // A resumed session vouches for the server: only it could open the ticket it issued us.
     if t.resumed { if t.expected is .Some(.Endpoint(id)) { t.peer = .Some(id) } }
     begin_schedule(mut t, psk)
     t.transcript.push_bytes(message)
-    enter_handshake(mut t, share)?
+    enter_handshake(mut t, agreed.1)
     t.step = .AwaitEncryptedExtensions
 }
 
-priv fn enter_handshake(mut t: Tls, peer_share: Vec<u8>) fails { TlsError } {
-    if peer_share.len() != 32 { fail tls_error(ALERT_ILLEGAL_PARAMETER, "malformed key share") }
-    let shared = std.crypto.x25519_shared(t.entropy.key_share, fixed32(peer_share)) catch {
-        _ => fail tls_error(ALERT_ILLEGAL_PARAMETER, "degenerate key share")
-    }
+/// Goes on with the secret that the key exchange yielded.
+priv fn enter_handshake(mut t: Tls, shared: Vec<u8>) {
     advance_stage(mut t, shared)
     let client = derive(t, "c hs traffic")
     let server = derive(t, "s hs traffic")
@@ -734,13 +751,18 @@ priv fn on_client_hello(
     let .Some(shares) = find_extension(extensions, EXT_KEY_SHARE) else {
         fail tls_error(ALERT_MISSING_EXTENSION, "client sent no key share")
     }
-    let .Some(share) = find_share(shares)? else {
-        if retried || !list16_has(find_extension(extensions, EXT_GROUPS) ?? [0, 0], GROUP_X25519)? {
-            fail tls_error(ALERT_HANDSHAKE_FAILURE, "no key exchange in common")
+    let .Some(answer) = answer_shares(t, shares)? else {
+        let groups = find_extension(extensions, EXT_GROUPS) ?? [0, 0]
+        if !retried {
+            for group in t.key_exchange.groups() {
+                if list16_has(groups, group.code())? {
+                    t.suite = choose_suite(suites, .None)?
+                    send_hello_retry(mut t, message, group)
+                    return
+                }
+            }
         }
-        t.suite = choose_suite(suites, .None)?
-        send_hello_retry(mut t, message)
-        return
+        fail tls_error(ALERT_HANDSHAKE_FAILURE, "no key exchange in common")
     }
 
     // A retried hello gets a full handshake; its binder would cover the first hello as well.
@@ -767,7 +789,7 @@ priv fn on_client_hello(
     } else {
         begin_schedule(mut t, .None)
     }
-    send_server_flight(mut t, share, early, key)?
+    send_server_flight(mut t, answer, early, key)
 }
 
 priv fn offers_tls13(body: [u8]) -> bool fails { TlsError } {
@@ -816,14 +838,17 @@ priv fn choose_suite(offered: Vec<u8>, resumed: Option<Suite>) -> Suite fails { 
     fail tls_error(ALERT_HANDSHAKE_FAILURE, "no cipher suite in common")
 }
 
-priv fn find_share(body: Vec<u8>) -> Option<Vec<u8>> fails { TlsError } {
+/// Our answer to the best of the client's shares, or `.None` if we take part in none of them.
+priv fn answer_shares(t: Tls, body: Vec<u8>) -> Option<ServerShare> fails { TlsError } {
     let r = std.bytes.Reader.new(body)
     let list = take_vec16(mut r)?
-    let inner = std.bytes.Reader.new(list)
-    while !inner.is_empty() {
-        let group = take16(mut inner)?
-        let share = take_vec16(mut inner)?
-        if group == GROUP_X25519 { return .Some(move share) }
+    for wanted in t.key_exchange.groups() {
+        let inner = std.bytes.Reader.new(list)
+        while !inner.is_empty() {
+            let group = take16(mut inner)?
+            let share = take_vec16(mut inner)?
+            if group == wanted.code() { return .Some(answer_share(wanted, share, t.entropy)?) }
+        }
     }
     .None
 }
@@ -859,10 +884,10 @@ priv fn choose_session(
 }
 
 /// A ServerHello, or a HelloRetryRequest when there is no share to give.
-priv fn server_hello(t: Tls, random: [u8; 32], share: Option<[u8; 32]>) -> std.bytes.Bytes {
+priv fn server_hello(t: Tls, random: [u8; 32], group: KeyGroup, share: Option<Vec<u8>>) -> std.bytes.Bytes {
     let suite = t.suite
     let resumed = t.resumed
-    let out = std.bytes.Bytes.with_capacity(128)
+    let out = std.bytes.Bytes.with_capacity(1280)
     handshake_message(mut out, HS_SERVER_HELLO) { mut m =>
         m.push_u16_be(0x0303)
         m.push_bytes(random)
@@ -872,7 +897,7 @@ priv fn server_hello(t: Tls, random: [u8; 32], share: Option<[u8; 32]>) -> std.b
         nest16(mut m) { mut b =>
             extension(mut b, EXT_VERSIONS) { mut e => e.push_u16_be(TLS13) }
             extension(mut b, EXT_KEY_SHARE) { mut e =>
-                e.push_u16_be(GROUP_X25519)
+                e.push_u16_be(group.code())
                 if share is .Some(public) { nest16(mut e) { mut k => k.push_bytes(public) } }
             }
             if resumed { extension(mut b, EXT_PRE_SHARED_KEY) { mut e => e.push_u16_be(0) } }
@@ -881,19 +906,20 @@ priv fn server_hello(t: Tls, random: [u8; 32], share: Option<[u8; 32]>) -> std.b
     out
 }
 
-/// Asks for an X25519 share. The first hello is replaced in the transcript by its hash.
-priv fn send_hello_retry(mut t: Tls, first_hello: Vec<u8>) {
+/// Asks for a share in `group`. The first hello is replaced in the transcript by its hash.
+priv fn send_hello_retry(mut t: Tls, first_hello: Vec<u8>, group: KeyGroup) {
     let digest = hash_of(t.suite, first_hello)
     handshake_message(mut t.transcript, HS_MESSAGE_HASH) { mut m => m.push_bytes(digest) }
-    let retry = server_hello(t, RETRY_RANDOM, .None)
+    let retry = server_hello(t, RETRY_RANDOM, group, .None)
     send(mut t, .Initial, retry)
     t.step = .AwaitRetriedClientHello
 }
 
-priv fn send_server_flight(mut t: Tls, peer_share: Vec<u8>, early: bool, key: iroh.base.SecretKey) fails { TlsError } {
-    let hello = server_hello(t, t.entropy.hello, .Some(std.crypto.x25519_public(t.entropy.key_share)))
+priv fn send_server_flight(mut t: Tls, answer: ServerShare, early: bool, key: iroh.base.SecretKey) {
+    let hello = server_hello(t, t.entropy.hello, answer.group, .Some(answer.share.clone()))
     send(mut t, .Initial, hello)
-    enter_handshake(mut t, peer_share)?
+    t.key_group = .Some(answer.group)
+    enter_handshake(mut t, answer.secret.clone())
 
     let alpn = t.alpn.clone()
     let params = t.params.clone()

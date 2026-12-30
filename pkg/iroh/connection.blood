@@ -66,6 +66,13 @@ pub fn Connection.alpn(c: Connection) -> Vec<u8> needs { Iroh } {
     out
 }
 
+/// How both sides agreed on their keys, once they have; see `QuicConfig.key_exchange`.
+pub fn Connection.key_group(c: Connection) -> Option<iroh.quic.KeyGroup> needs { Iroh } {
+    let out: Option<iroh.quic.KeyGroup> = .None
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.key_group() } }
+    out
+}
+
 /// Whether we were the one to connect.
 pub fn Connection.is_client(c: Connection) -> bool needs { Iroh } {
     let out = false

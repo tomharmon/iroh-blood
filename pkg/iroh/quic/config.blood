@@ -39,6 +39,8 @@ pub struct QuicConfig {
     /// Bytes of unread datagrams to hold; `.None` refuses datagrams.
     pub datagram_receive_buffer: Option<u64> = .Some(1_250_000)
     pub datagram_send_buffer: u64 = 1_048_576
+    /// How to agree on keys with the peer.
+    pub key_exchange: KeyExchange = .PreferHybrid
     /// Tell the peer which address we see it at.
     pub report_addresses: bool = false
     /// Ask the peer which address it sees us at.
