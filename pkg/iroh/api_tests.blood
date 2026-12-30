@@ -136,6 +136,8 @@ test "streams are reset, stopped and closed under one's hands" {
                         s.finish() ?? ()
                         let _ = s.wait_done() ?? .None
                     }
+                    // The end of the connection would cut the client short, so it says when it is through.
+                    let _ = c.read_datagram() ?? []
                     c.close(9, b"enough")
                 } }
                 defer serving.join_ok()
@@ -159,6 +161,7 @@ test "streams are reset, stopped and closed under one's hands" {
                 assert (try long.read_exact(3)) == .Ok(b"abc".to_vec())
                 assert long.taken() == .Some(3)
                 assert (try long.read_to_end(2)) is .Err(.TooLong)
+                c.send_datagram(b"through")?
                 let end = try c.accept_bi()
                 assert end is .Err(.Lost(.Remote { code: 9, reason: _ }))
                 assert (try c.open_uni()) is .Err(.Lost(_))
