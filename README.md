@@ -65,10 +65,24 @@ Everything that touches the outside world comes in by the `provide` block, so te
 
 ## Using it
 
-Needs Blood 0.0.28. In a workspace, copy `pkg/iroh` into yours and list it with its six subfolders as
+Needs Blood 0.0.28, and for now a standard library of its own: Blood's cannot yet move many datagrams at
+once, which is most of what makes bulk transfers fast. [`std/build.sh`](std/build.sh) fetches the source of
+Blood 0.0.28, applies [a small patch](std/many-datagrams.patch) and builds the library. The Blood you have
+installed stays as it is. The patch is written in Blood, in the way the library makes its other
+system calls, and the port itself has no foreign code.
+
+```sh
+sh std/build.sh                                 # needs git; on Windows, run it in Git Bash
+export BLOOD_STD_STORE="$PWD/std/store"         # on Windows, use the path that the script prints
+```
+
+Without `BLOOD_STD_STORE`, Blood refuses `iroh.net` for calls it does not know, such as
+`std.sys.Net.set_buffer_sizes`. Programs that use iroh need it set when they are built, not when they run.
+
+In a workspace, copy `pkg/iroh` into yours and list it with its six subfolders as
 members, the way `workspace.blood` does here.
 
-To fetch it from Git, a package has to approve what the parts of iroh may do:
+To fetch it from Git, set `BLOOD_STD_STORE` as above. A package has to approve what the parts of iroh may do:
 
 ```blood
 Package {
@@ -106,6 +120,27 @@ Package {
 what to send. A simulated network can therefore test hours of loss, NATs and dead links in moments. Around
 that core sits one service, `Iroh`, which holds all state behind a lock; endpoints, connections and streams
 are plain values that name a part of it, and can be copied freely.
+
+## Speed
+
+Compared with upstream 1.7.0 on Linux, server and client in a container each with two cores and 512 MB,
+on one machine. Medians of five runs.
+
+| | Rust | Blood | Blood, standard library as released |
+|---|---|---|---|
+| Download, one stream | 317 MB/s | 622 MB/s | 146 MB/s |
+| Upload, one stream | 313 MB/s | 616 MB/s | 147 MB/s |
+| Download, eight streams | 233 MB/s | 574 MB/s | 145 MB/s |
+| CPU time for a 1 GB download, both sides | 7.1 s | 3.7 s | 14.9 s |
+| Small requests, 64 at a time | 29,800/s | 45,000/s | 42,500/s |
+| New connection | 1.23 ms | 0.95 ms | 0.97 ms |
+| Memory of the server for each connection | 87 KB | 204 KB | 203 KB |
+
+Part of this is tuning rather than language: we hand the kernel up to 64 datagrams at a time, upstream at
+most 10. With 10, a download on one stream ran at 447 MB/s. There was no real network card involved, and
+over a link with a round trip of 40 ms all of them were equally fast. The last column is the port as it was
+before it needed the patch. Only Linux takes many datagrams at a time so far; Windows and macOS get larger
+buffers and nothing else from the patch.
 
 ## From Rust to Blood
 
@@ -150,11 +185,9 @@ Not ported:
 
 Held back by what Blood 0.0.28 offers without foreign code, of which this port has none:
 
-- Datagrams go to and from the kernel one at a time, where upstream hands over many at once. On a fast
-  network, bulk transfers therefore run at about half of upstream's speed. Over a link with a round trip of
-  40 ms the two were equally fast.
-- No ECN, and no larger receive buffers for sockets. Fast transfers lose some packets even on one machine;
-  QUIC sends them again.
+- On Windows and macOS, datagrams go to and from the kernel one at a time, even with our patch. Upstream
+  hands over many at once on Windows too.
+- No ECN.
 - Only the machine's IPv4 addresses can be listed, so IPv6 addresses are known only as others see them.
 - Changes of the network are noticed by looking every two seconds, and the router's address is a guess.
 - Connections to relays and other HTTPS servers use classical key exchange, and relays are shown who we
@@ -169,6 +202,8 @@ Simpler than upstream:
   every connection. It is good for tests and small deployments.
 
 ## Working on it
+
+With `BLOOD_STD_STORE` set as above:
 
 ```sh
 blood test     # everything, without the Internet
