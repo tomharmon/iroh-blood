@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// A connection's own source of unpredictable numbers: ChaCha20 keyed once from the system.
 ///

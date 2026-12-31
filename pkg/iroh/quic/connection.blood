@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // One QUIC connection as a pure state machine.
 //
@@ -75,10 +75,10 @@ pub enum Event {
     /// The peer prefers, or stopped preferring, other paths over this one.
     PeerPathStatus { path: u32, backup: bool }
     /// The address the peer sees us at.
-    ObservedAddr { path: u32, addr: iroh.base.IpPort }
+    ObservedAddr { path: u32, addr: hex2f_iroh.base.IpPort }
     /// The server can, or no longer can, be reached at this address.
-    NatAddressAdded(iroh.base.IpPort)
-    NatAddressRemoved(iroh.base.IpPort)
+    NatAddressAdded(hex2f_iroh.base.IpPort)
+    NatAddressRemoved(hex2f_iroh.base.IpPort)
     Closed(CloseReason)
 }
 
@@ -388,7 +388,7 @@ pub fn Connection.close_reason(c: Connection) -> Option<CloseReason> { c.closed.
 
 /// Who is on the other side. A client expects someone from the start; for a server this is
 /// `.None` until the client proved itself. Hosts on the web have no such identity.
-pub fn Connection.peer(c: Connection) -> Option<iroh.base.EndpointId> { c.tls.peer() }
+pub fn Connection.peer(c: Connection) -> Option<hex2f_iroh.base.EndpointId> { c.tls.peer() }
 
 /// The application protocol both sides settled on, empty until they have.
 pub fn Connection.protocol(c: Connection) -> Vec<u8> { c.tls.protocol() }
@@ -559,7 +559,7 @@ pub struct PathInfo {
     /// Our wish, and the peer's, to keep the path in reserve.
     pub backup: bool
     pub peer_backup: bool
-    pub observed: Option<iroh.base.IpPort>
+    pub observed: Option<hex2f_iroh.base.IpPort>
     pub stats: PathStats
 }
 
@@ -823,29 +823,29 @@ fn Connection.rotate_cid(mut c: Connection, id: u32) {
 // NAT traversal.
 
 /// Offers an address of ours as a place the peer might reach us directly.
-pub fn Connection.add_nat_address(mut c: Connection, addr: iroh.base.IpPort) fails { NatError } {
+pub fn Connection.add_nat_address(mut c: Connection, addr: hex2f_iroh.base.IpPort) fails { NatError } {
     if !c.nat.on { fail .NotNegotiated }
     let news = c.nat.add_local(addr)?
     if move news is .Some(f) { c.control.push(move f) }
 }
 
-pub fn Connection.remove_nat_address(mut c: Connection, addr: iroh.base.IpPort) fails { NatError } {
+pub fn Connection.remove_nat_address(mut c: Connection, addr: hex2f_iroh.base.IpPort) fails { NatError } {
     if !c.nat.on { fail .NotNegotiated }
     let news = c.nat.remove_local(addr)
     if move news is .Some(f) { c.control.push(move f) }
 }
 
-pub fn Connection.local_nat_addresses(c: Connection) -> Vec<iroh.base.IpPort> { c.nat.local.keys_view().to_vec() }
+pub fn Connection.local_nat_addresses(c: Connection) -> Vec<hex2f_iroh.base.IpPort> { c.nat.local.keys_view().to_vec() }
 
 /// The addresses the server offered.
-pub fn Connection.remote_nat_addresses(c: Connection) -> Vec<iroh.base.IpPort> {
+pub fn Connection.remote_nat_addresses(c: Connection) -> Vec<hex2f_iroh.base.IpPort> {
     if c.side == .Server { return [] }
     c.nat.remote.map { r => r.addr }
 }
 
 /// Starts probing the server's addresses while it probes ours. Every address that answers becomes
 /// a backup path. Returns the addresses being tried.
-pub fn Connection.start_nat_round(mut c: Connection, now: u64) -> Vec<iroh.base.IpPort> fails { NatError } {
+pub fn Connection.start_nat_round(mut c: Connection, now: u64) -> Vec<hex2f_iroh.base.IpPort> fails { NatError } {
     if !c.is_open() { fail .Closed }
     if !c.nat.on { fail .NotNegotiated }
     if c.side == .Server { fail .WrongSide }

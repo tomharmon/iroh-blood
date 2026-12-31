@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Everything that the endpoints of a process share, behind one lock, and how to wait for a change in it.
 //
@@ -29,8 +29,8 @@ struct Spot {
 enum Job {
     /// Move an endpoint's datagrams.
     Drive(u64)
-    Relay { endpoint: u64, url: iroh.base.RelayUrl }
-    Lookup { endpoint: u64, id: iroh.base.EndpointId }
+    Relay { endpoint: u64, url: hex2f_iroh.base.RelayUrl }
+    Lookup { endpoint: u64, id: hex2f_iroh.base.EndpointId }
     /// Find out about the network whenever that is due.
     Survey(u64)
     /// Keep our addresses published by one of the endpoint's lookups.
@@ -42,29 +42,29 @@ enum Job {
 /// What an endpoint has besides its node.
 struct Seat {
     options: Options
-    relays: iroh.relay.RelayMap
+    relays: hex2f_iroh.relay.RelayMap
     /// The ports its sockets got, once they are bound.
-    bound: Vec<iroh.base.IpPort>
+    bound: Vec<hex2f_iroh.base.IpPort>
     /// The application closed it, and since when its last words are being said.
     closing_at: Option<u64>
     /// The network changed under its sockets.
     wants_new_sockets: bool
     /// Addresses the application vouches for, and the one that the router forwards to us.
-    external: Vec<iroh.base.IpPort>
-    portmapped: Option<iroh.base.IpPort>
+    external: Vec<hex2f_iroh.base.IpPort>
+    portmapped: Option<hex2f_iroh.base.IpPort>
     /// The latest report on the network.
     report: Option<Report>
     /// The application says that the network has changed, or something else calls for a new report.
     is_shaken: bool
     is_survey_due: bool
     /// What the application told us about others.
-    known: Map<iroh.base.EndpointId, iroh.dns.EndpointInfo>
+    known: Map<hex2f_iroh.base.EndpointId, hex2f_iroh.dns.EndpointInfo>
     /// What came in for the report under way, and how many tasks are still at it.
     findings: Vec<Finding>
     asking: u64
 }
 
-fn new_seat(options: Options, relays: iroh.relay.RelayMap, bound: Vec<iroh.base.IpPort>) -> Seat {
+fn new_seat(options: Options, relays: hex2f_iroh.relay.RelayMap, bound: Vec<hex2f_iroh.base.IpPort>) -> Seat {
     Seat {
         options: options.clone(), relays: relays.clone(), bound: bound.clone(), closing_at: .None, wants_new_sockets: false
         external: options.external_addrs.clone(), portmapped: .None, report: .None, is_shaken: false, is_survey_due: false, known: Map.new(), findings: [], asking: 0
@@ -76,12 +76,12 @@ pub struct State {
     nodes: Map<u64, Node>
     seats: Map<u64, Seat>
     /// Secret keys, and the endpoints they belong to.
-    priv keys: Vec<iroh.base.SecretKey>
+    priv keys: Vec<hex2f_iroh.base.SecretKey>
     priv key_owners: Vec<u64>
     /// Sockets on their way to the task that drives them.
     priv sockets: Vec<Sockets>
     priv socket_owners: Vec<u64>
-    priv bells: iroh.net.Bells
+    priv bells: hex2f_iroh.net.Bells
     priv waiting: Map<Spot, Vec<u64>>
     priv spots: Map<u64, Spot>
     /// Things under way that end when their endpoint closes.
@@ -95,8 +95,8 @@ pub struct State {
 
 fn new_state() -> State {
     State {
-        next: 1, nodes: Map.new(), seats: Map.new(), keys: Vec.new_linear<iroh.base.SecretKey>(), key_owners: []
-        sockets: Vec.new_linear<Sockets>(), socket_owners: [], bells: iroh.net.Bells.new(), waiting: Map.new(), spots: Map.new()
+        next: 1, nodes: Map.new(), seats: Map.new(), keys: Vec.new_linear<hex2f_iroh.base.SecretKey>(), key_owners: []
+        sockets: Vec.new_linear<Sockets>(), socket_owners: [], bells: hex2f_iroh.net.Bells.new(), waiting: Map.new(), spots: Map.new()
         errands: Set.new(), jobs: std.VecDeque.new(), new_jobs: 0, is_over: false
     }
 }
@@ -111,7 +111,7 @@ fn drop_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Ne
 }
 
 /// Now, in microseconds of a clock that never goes back.
-fn now_us() -> u64 { iroh.net.now_ns() / 1_000 }
+fn now_us() -> u64 { hex2f_iroh.net.now_ns() / 1_000 }
 
 fn State.fresh(mut s: State) -> u64 {
     s.next += 1
@@ -127,7 +127,7 @@ fn State.job(mut s: State, move job: Job) {
 
 // Endpoints.
 
-fn State.add(mut s: State, move node: Node, move seat: Seat, move key: iroh.base.SecretKey, move sockets: Sockets) -> u64 {
+fn State.add(mut s: State, move node: Node, move seat: Seat, move key: hex2f_iroh.base.SecretKey, move sockets: Sockets) -> u64 {
     let id = s.fresh()
     let publishing = seat.options.lookups.map { l =>
         match l {
@@ -176,7 +176,7 @@ fn State.remove(mut s: State, endpoint: u64) {
 }
 
 /// Another copy of an endpoint's key, for a task that needs it often.
-fn State.key(s: State, endpoint: u64) -> Option<iroh.base.SecretKey> {
+fn State.key(s: State, endpoint: u64) -> Option<hex2f_iroh.base.SecretKey> {
     for i in 0..s.key_owners.len() { if s.key_owners[i] == endpoint { return .Some(s.keys.view_linear()[i].duplicate()) } }
     .None
 }

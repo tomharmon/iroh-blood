@@ -1,19 +1,19 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// Where a datagram goes to or came from.
 @derive(Eq, Ord, Hash)
 enum Place {
-    Ip(iroh.base.IpPort)
+    Ip(hex2f_iroh.base.IpPort)
     /// An endpoint, by way of a relay.
-    Relay { url: iroh.base.RelayUrl, id: iroh.base.EndpointId }
-    Custom(iroh.base.CustomAddr)
+    Relay { url: hex2f_iroh.base.RelayUrl, id: hex2f_iroh.base.EndpointId }
+    Custom(hex2f_iroh.base.CustomAddr)
     /// Wherever an endpoint can be reached. A connection starts out this way, before anyone knows
     /// which of its addresses work.
-    Anywhere(iroh.base.EndpointId)
+    Anywhere(hex2f_iroh.base.EndpointId)
 }
 
 /// The place that `addr` stands for when it is an address of `id`.
-fn place_of(addr: iroh.base.TransportAddr, id: iroh.base.EndpointId) -> Place {
+fn place_of(addr: hex2f_iroh.base.TransportAddr, id: hex2f_iroh.base.EndpointId) -> Place {
     match addr {
         .Ip(ip) => .Ip(ip)
         .Relay(url) => .Relay { url: url.clone(), id }
@@ -21,7 +21,7 @@ fn place_of(addr: iroh.base.TransportAddr, id: iroh.base.EndpointId) -> Place {
     }
 }
 
-fn Place.addr(p: Place) -> Option<iroh.base.TransportAddr> {
+fn Place.addr(p: Place) -> Option<hex2f_iroh.base.TransportAddr> {
     match p {
         .Ip(ip) => .Some(.Ip(ip))
         .Relay { url, id } => .Some(.Relay(url.clone()))
@@ -39,7 +39,7 @@ struct Places {
 
 fn Places.new() -> Places { Places { numbers: Map.new(), places: Map.new(), next: 0 } }
 
-fn Places.route(mut p: Places, place: Place) -> iroh.quic.Route {
+fn Places.route(mut p: Places, place: Place) -> hex2f_iroh.quic.Route {
     if place is .Ip(ip) { return .Ip(ip) }
     if p.numbers.lookup(place) is .Some(n) { return .Handle(n) }
     let n = p.next
@@ -49,7 +49,7 @@ fn Places.route(mut p: Places, place: Place) -> iroh.quic.Route {
     .Handle(n)
 }
 
-fn Places.place(p: Places, route: iroh.quic.Route) -> Option<Place> {
+fn Places.place(p: Places, route: hex2f_iroh.quic.Route) -> Option<Place> {
     match route {
         .Ip(ip) => .Some(.Ip(ip))
         .Handle(n) => p.places.lookup(n)

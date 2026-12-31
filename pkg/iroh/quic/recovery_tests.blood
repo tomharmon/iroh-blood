@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 test "round trips are smoothed as RFC 9002 describes" {
     let r = Rtt.assume(333 * MILLIS)

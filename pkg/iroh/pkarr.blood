@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// A pkarr relay: a web server that keeps one signed DNS packet for every key. Endpoints with
 /// `Lookup.Pkarr` among their lookups use one by themselves; this is for programs that want to look
@@ -6,7 +6,7 @@ namespace iroh
 pub struct PkarrClient {
     /// Of the server, up to where the key goes.
     pub url: str
-    pub dial: iroh.dns.DialOptions = iroh.dns.DialOptions {}
+    pub dial: hex2f_iroh.dns.DialOptions = hex2f_iroh.dns.DialOptions {}
 }
 
 pub enum PkarrError {
@@ -15,9 +15,9 @@ pub enum PkarrError {
     NotFound
     /// The server answered with this HTTP status.
     Refused(u64)
-    Dial(iroh.dns.DialError)
+    Dial(hex2f_iroh.dns.DialError)
     /// What the server has is not signed by the key, or no packet.
-    Forged(iroh.dns.PacketError)
+    Forged(hex2f_iroh.dns.PacketError)
 }
 
 impl Show for PkarrError {
@@ -37,28 +37,28 @@ priv const PKARR_MS: u64 = 10_000
 
 /// Fetches what was published under a key. The signature is checked;
 /// `iroh.dns.EndpointInfo.from_packet` reads it.
-pub fn PkarrClient.resolve(p: PkarrClient, id: iroh.base.EndpointId) -> iroh.dns.SignedPacket
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+pub fn PkarrClient.resolve(p: PkarrClient, id: hex2f_iroh.base.EndpointId) -> hex2f_iroh.dns.SignedPacket
+    needs { hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { PkarrError }
 {
     let reply = p.ask("GET", id, [])?
-    iroh.dns.SignedPacket.from_relay_payload(id, reply) catch { why => fail .Forged(why) }
+    hex2f_iroh.dns.SignedPacket.from_relay_payload(id, reply) catch { why => fail .Forged(why) }
 }
 
 /// Publishes a packet, which `iroh.dns.EndpointInfo.sign` makes, in place of any older one.
-pub fn PkarrClient.publish(p: PkarrClient, packet: iroh.dns.SignedPacket)
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+pub fn PkarrClient.publish(p: PkarrClient, packet: hex2f_iroh.dns.SignedPacket)
+    needs { hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { PkarrError }
 {
     let _ = p.ask("PUT", packet.author(), packet.to_relay_payload())?
 }
 
-priv fn PkarrClient.ask(p: PkarrClient, method: str, id: iroh.base.EndpointId, body: [u8]) -> Vec<u8>
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+priv fn PkarrClient.ask(p: PkarrClient, method: str, id: hex2f_iroh.base.EndpointId, body: [u8]) -> Vec<u8>
+    needs { hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { PkarrError }
 {
     let .Some(at) = site_and_path(p.url) else { fail .BadUrl }
-    let got = request(at.0, method, "${at.1}/${id.to_z32()}", [], body, p.dial, iroh.net.after_ms(PKARR_MS)) catch { why => fail .Dial(why) }
+    let got = request(at.0, method, "${at.1}/${id.to_z32()}", [], body, p.dial, hex2f_iroh.net.after_ms(PKARR_MS)) catch { why => fail .Dial(why) }
     let status = got.0.head.status().to_u64()
     if status == 404 { fail .NotFound }
     if status / 100 != 2 { fail .Refused(status) }

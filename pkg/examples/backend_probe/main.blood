@@ -10,18 +10,18 @@ priv fn https(port: u16, ca_path: str) -> u8
     let addr = std.sys.SocketAddr.localhost(port)
     let roots = tls.TrustStore.from_pem(std.sys.Fs.read(ca_path)?)?
     let client = tls.Client.from_config(tls.ClientConfig {
-        server_name: iroh.net.server_name("127.0.0.1")
+        server_name: hex2f_iroh.net.server_name("127.0.0.1")
         roots
     })
     defer client.close()
-    let deadline = iroh.net.after_ms(5000)
-    let stream = iroh.net.dial_tls([addr], client, deadline) catch {
+    let deadline = hex2f_iroh.net.after_ms(5000)
+    let stream = hex2f_iroh.net.dial_tls([addr], client, deadline) catch {
         e => {
             std.sys.Stdio.eprintln("HTTPS handshake: $e")
             return 1
         }
     }
-    let reply = iroh.net.exchange(move stream, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096, deadline) catch {
+    let reply = hex2f_iroh.net.exchange(move stream, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096, deadline) catch {
         e => {
             std.sys.Stdio.eprintln("HTTPS exchange: $e")
             return 1
@@ -31,10 +31,10 @@ priv fn https(port: u16, ca_path: str) -> u8
 }
 
 pub fn main() -> u8
-    fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.Interrupted,
-            iroh.ReadError, iroh.WriteError, std.sys.IoError, tls.Error }
+    fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.Interrupted,
+            hex2f_iroh.ReadError, hex2f_iroh.WriteError, std.sys.IoError, tls.Error }
 {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
         let args = std.os.args()
         let command = args.get_cloned(0) ?? ""
         if command == "https" && args.len() == 3 {
@@ -42,13 +42,13 @@ pub fn main() -> u8
             if port == 0 || port > 65535 { return 2 }
             return https(port.to_u16(), args[2])?
         }
-        iroh.run() {
-            let opts = iroh.Options {
+        hex2f_iroh.run() {
+            let opts = hex2f_iroh.Options {
                 alpns: [std.bytes.of_str(ALPN)]
-                binds: [iroh.Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }]
-                ..iroh.direct_options()
+                binds: [hex2f_iroh.Bind { addr: hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }]
+                ..hex2f_iroh.direct_options()
             }
-            let e = iroh.Endpoint.bind(opts)?
+            let e = hex2f_iroh.Endpoint.bind(opts)?
             defer e.close() ?? ()
             if command == "serve" {
                 examples.say(examples.show_addr(e.addr()))

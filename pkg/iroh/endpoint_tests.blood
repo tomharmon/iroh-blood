@@ -1,14 +1,14 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Endpoints on this machine, over real sockets.
 
 fn loopback_options(alpn: str) -> Options {
-    let any = iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0))
+    let any = hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0))
     Options { alpns: [std.bytes.of_str(alpn)], binds: [Bind { addr: any }], ..direct_options() }
 }
 
-fn local_addr(e: Endpoint) -> iroh.base.EndpointAddr needs { Iroh } {
-    let out = iroh.base.EndpointAddr.new(e.id())
+fn local_addr(e: Endpoint) -> hex2f_iroh.base.EndpointAddr needs { Iroh } {
+    let out = hex2f_iroh.base.EndpointAddr.new(e.id())
     for a in e.bound_addrs() { out = out.with(.Ip(a)) }
     out
 }
@@ -26,7 +26,7 @@ fn echo_stream(send: SendStream, recv: RecvStream) needs { Iroh, std.sys.Poll } 
 enum StreamTrouble { Read(ReadError), Write(WriteError) }
 
 test "two endpoints talk over loopback" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -48,7 +48,7 @@ test "two endpoints talk over loopback" {
 }
 
 test "many streams at once, and one long one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?

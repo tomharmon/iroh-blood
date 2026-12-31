@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // One-shot HTTP requests to relays and to servers that publish addresses.
 
@@ -10,7 +10,7 @@ struct Site {
     authority: str
 }
 
-fn site_of(url: iroh.base.RelayUrl) -> Site {
+fn site_of(url: hex2f_iroh.base.RelayUrl) -> Site {
     Site { host: url.host().to_owned(), port: url.port() ?? 0, is_tls: url.is_tls(), authority: url.authority() }
 }
 
@@ -31,9 +31,9 @@ priv const MAX_REPLY: u64 = 262_144
 
 /// Asks a server for something. Answers the reply, and how many microseconds it took to come once we
 /// were connected.
-fn request(to: Site, method: str, path: str, fields: Vec<str>, body: [u8], how: iroh.dns.DialOptions, deadline: u64) -> (iroh.net.HttpReply, u64)
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
-    fails { iroh.dns.DialError }
+fn request(to: Site, method: str, path: str, fields: Vec<str>, body: [u8], how: hex2f_iroh.dns.DialOptions, deadline: u64) -> (hex2f_iroh.net.HttpReply, u64)
+    needs { hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { hex2f_iroh.dns.DialError }
 {
     let head = "$method $path HTTP/1.1\r\nHost: ${to.authority}\r\nConnection: close\r\n"
     for f in fields { head.push("$f\r\n") }
@@ -41,8 +41,8 @@ fn request(to: Site, method: str, path: str, fields: Vec<str>, body: [u8], how: 
     head.push("\r\n")
     let all = std.bytes.of_str(head)
     for b in body { all.push(b) }
-    let stream = iroh.dns.dial(to.host, to.port, to.is_tls, how, deadline)?
-    let began = iroh.net.now_ns()
-    let reply = iroh.net.exchange(move stream, all, MAX_REPLY, deadline) catch { e => fail .Stream(e) }
-    (reply, (iroh.net.now_ns() - began) / 1_000)
+    let stream = hex2f_iroh.dns.dial(to.host, to.port, to.is_tls, how, deadline)?
+    let began = hex2f_iroh.net.now_ns()
+    let reply = hex2f_iroh.net.exchange(move stream, all, MAX_REPLY, deadline) catch { e => fail .Stream(e) }
+    (reply, (hex2f_iroh.net.now_ns() - began) / 1_000)
 }

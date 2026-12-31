@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // A client and a server engine wired back to back, with no packets in between.
 
@@ -6,7 +6,7 @@ priv const CLIENT_SEED: u8 = 11
 priv const SERVER_SEED: u8 = 22
 priv const NOW: u64 = 1_800_000_000_000
 
-priv fn seeded_key(seed: u8) -> iroh.base.SecretKey { iroh.base.SecretKey.from_bytes(block32(seed)) }
+priv fn seeded_key(seed: u8) -> hex2f_iroh.base.SecretKey { hex2f_iroh.base.SecretKey.from_bytes(block32(seed)) }
 
 priv fn block32(fill: u8) -> [u8; 32] {
     let out: [u8; 32] = [0; 32]
@@ -14,7 +14,7 @@ priv fn block32(fill: u8) -> [u8; 32] {
     out
 }
 
-priv fn seeded_id(seed: u8) -> iroh.base.EndpointId {
+priv fn seeded_id(seed: u8) -> hex2f_iroh.base.EndpointId {
     let key = seeded_key(seed)
     let id = key.public()
     key.wipe()
@@ -113,7 +113,7 @@ priv fn run(s: Setup, mut vault: TicketVault) -> Session fails { TlsError } {
 }
 
 priv fn drive(
-    s: Setup, mut vault: TicketVault, ck: iroh.base.SecretKey, sk: iroh.base.SecretKey
+    s: Setup, mut vault: TicketVault, ck: hex2f_iroh.base.SecretKey, sk: hex2f_iroh.base.SecretKey
 ) -> Session fails { TlsError } {
     let client = Tls.client(ClientOptions {
         server: .Endpoint(seeded_id(s.dial)), alpns: words(s.client_alpns), params: b"client params".to_vec(), ticket: s.ticket.clone()

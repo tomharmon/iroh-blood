@@ -1,4 +1,4 @@
-namespace iroh.portmap
+namespace hex2f_iroh.portmap
 
 // The datagrams of PCP (RFC 6887) and of its predecessor NAT-PMP (RFC 6886). Routers answer both at
 // the same port, and tell them apart by the first byte.

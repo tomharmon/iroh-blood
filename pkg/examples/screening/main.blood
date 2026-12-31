@@ -6,8 +6,8 @@ namespace examples.screening
 
 priv const ALPN: str = "iroh-example/screening-connection/0"
 
-fn screen(i: iroh.Incoming, attempts: std.sync.Shared<std.sync.Atomic<u64>>)
-    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio }
+fn screen(i: hex2f_iroh.Incoming, attempts: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio }
 {
     let earlier: u64 = 0
     attempts.with { n => earlier = n.fetch_add(1, .Relaxed) }
@@ -19,13 +19,13 @@ fn screen(i: iroh.Incoming, attempts: std.sync.Shared<std.sync.Atomic<u64>>)
     if (try i.accept()) is .Ok(c) { examples.echo(c) }
 }
 
-pub fn main() fails { iroh.BindError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+pub fn main() fails { hex2f_iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
         let attempts = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move attempts)
-        iroh.run() {
-            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
-            let client = iroh.Endpoint.bind(examples.setup(""))?
+        hex2f_iroh.run() {
+            let server = hex2f_iroh.Endpoint.bind(examples.setup(ALPN))?
+            let client = hex2f_iroh.Endpoint.bind(examples.setup(""))?
             scope {
                 let serving = fork { server.serve_incoming { i => screen(i, attempts) } }
                 defer serving.join_ok()

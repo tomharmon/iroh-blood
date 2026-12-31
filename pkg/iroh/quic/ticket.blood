@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Session resumption. A client keeps `Ticket`s; a server keeps only one key and a short memory of
 // spent tickets, because everything else about the session travels sealed inside the ticket.
@@ -37,7 +37,7 @@ pub fn Ticket.protocol(t: Ticket) -> Vec<u8> { t.alpn.clone() }
 priv struct SessionState {
     suite: Suite
     psk: Vec<u8>
-    peer: iroh.base.EndpointId
+    peer: hex2f_iroh.base.EndpointId
     alpn: Vec<u8>
     terms: Vec<u8>
     age_add: u32
@@ -99,7 +99,7 @@ priv fn read_session_state(plain: [u8]) -> SessionState fails { TlsError } {
     let .Some(issued_ms) = r.u64_be() else { fail bad_message("ticket time") }
     let age_add = take32(mut r)?
     let id = take_bytes(mut r, 32)?
-    let peer = iroh.base.EndpointId.from_bytes(id) catch { _ => fail bad_message("ticket peer") }
+    let peer = hex2f_iroh.base.EndpointId.from_bytes(id) catch { _ => fail bad_message("ticket peer") }
     let psk = take_vec8(mut r)?
     let alpn = take_vec8(mut r)?
     let terms = take_vec16(mut r)?

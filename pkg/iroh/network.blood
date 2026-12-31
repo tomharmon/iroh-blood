@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // What an application can ask, and tell, an endpoint about the network.
 
@@ -49,12 +49,12 @@ pub fn Endpoint.wait_online(e: Endpoint) -> bool needs { Iroh, std.sys.Poll } fa
 }
 
 /// Uses a relay from now on, or uses it differently.
-pub fn Endpoint.add_relay(e: Endpoint, relay: iroh.relay.RelayConfig) needs { Iroh } {
+pub fn Endpoint.add_relay(e: Endpoint, relay: hex2f_iroh.relay.RelayConfig) needs { Iroh } {
     Iroh.with { mut s => s.change_seat(e.number) { mut seat => seat.relays.insert(relay) } }
 }
 
 /// Uses a relay no more to be found by. Others may still be reached through it. False if we did not.
-pub fn Endpoint.remove_relay(e: Endpoint, url: iroh.base.RelayUrl) -> bool needs { Iroh } {
+pub fn Endpoint.remove_relay(e: Endpoint, url: hex2f_iroh.base.RelayUrl) -> bool needs { Iroh } {
     let out = false
     Iroh.with { mut s => s.change_seat(e.number) { mut seat => out = seat.relays.remove(url) } }
     out
@@ -78,13 +78,13 @@ pub fn Endpoint.direct_addrs(e: Endpoint) -> Vec<DirectAddr> needs { Iroh } {
 /// Tells the endpoint about an address at which it can be reached, such as that of a port forwarded by
 /// hand.
 pub fn Endpoint.add_external_addr(e: Endpoint, addr: std.sys.SocketAddr) needs { Iroh } {
-    let a = iroh.base.IpPort.new(addr)
+    let a = hex2f_iroh.base.IpPort.new(addr)
     Iroh.with { mut s => s.change_seat(e.number) { mut seat => if !seat.external.contains(a) { seat.external.push(a) } } }
 }
 
 /// False if the address was not there.
 pub fn Endpoint.remove_external_addr(e: Endpoint, addr: std.sys.SocketAddr) -> bool needs { Iroh } {
-    let a = iroh.base.IpPort.new(addr)
+    let a = hex2f_iroh.base.IpPort.new(addr)
     let out = false
     Iroh.with { mut s =>
         s.change_seat(e.number) { mut seat =>

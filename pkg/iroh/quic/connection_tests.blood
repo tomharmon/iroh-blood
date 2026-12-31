@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Whole connections over a simulated network. Everything derives from the seed, so any failure
 // replays exactly.
@@ -46,11 +46,11 @@ priv const CLIENT_SECRET: [u8; 32] = [1; 32]
 priv const SERVER_SECRET: [u8; 32] = [2; 32]
 
 priv fn ip(last: u8, port: u16) -> Route {
-    .Ip(iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0200 | last.to_u32()), port)))
+    .Ip(hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0200 | last.to_u32()), port)))
 }
 
-priv fn as_ip(r: Route) -> iroh.base.IpPort {
-    match r { .Ip(a) => a, .Handle(n) => iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)) }
+priv fn as_ip(r: Route) -> hex2f_iroh.base.IpPort {
+    match r { .Ip(a) => a, .Handle(n) => hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)) }
 }
 
 priv fn link(client: Route, server: Route) -> Link {
@@ -63,8 +63,8 @@ priv fn block(byte: u8, seed: u64) -> [u8; 32] {
     out
 }
 
-priv fn identity(seed: [u8; 32]) -> iroh.base.EndpointId {
-    let key = iroh.base.SecretKey.from_bytes(seed)
+priv fn identity(seed: [u8; 32]) -> hex2f_iroh.base.EndpointId {
+    let key = hex2f_iroh.base.SecretKey.from_bytes(seed)
     let id = key.public()
     key.wipe()
     id
@@ -111,7 +111,7 @@ priv fn World.flush(mut w: World) {
     for e in move w.client.take_events() { w.client_events.push(move e) }
 }
 
-priv fn World.deliver(mut w: World, f: Flying, client_key: iroh.base.SecretKey, server_key: iroh.base.SecretKey) {
+priv fn World.deliver(mut w: World, f: Flying, client_key: hex2f_iroh.base.SecretKey, server_key: hex2f_iroh.base.SecretKey) {
     if !f.to_server {
         w.client.receive(w.now, f.from, f.bytes, client_key, mut w.client_vault)
         return
@@ -133,8 +133,8 @@ priv fn World.deliver(mut w: World, f: Flying, client_key: iroh.base.SecretKey, 
 
 /// Lets time pass until `done`, or for at most `span`. Returns whether `done` came true.
 priv fn World.run(mut w: World, span: u64, done: |World| -> bool) -> bool {
-    let client_key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
-    let server_key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    let client_key = hex2f_iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let server_key = hex2f_iroh.base.SecretKey.from_bytes(SERVER_SECRET)
     let end = w.now + span
     let ok = false
     loop {
@@ -488,7 +488,7 @@ test "refused early data is reported, and the connection goes on" {
 test "garbage does no harm" (seed: u64) {
     let w = world(QuicConfig {}, seed)
     must(w.connect(), reasons(w))
-    let key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let key = hex2f_iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
     let real: Vec<u8> = []
     w.client.ping(.None)
     if w.client.next_transmit(w.now) is .Some(t) { real = t.bytes.clone() }

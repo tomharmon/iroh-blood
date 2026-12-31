@@ -1,4 +1,4 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // Which relays there are.
 
@@ -11,7 +11,7 @@ pub const QUIC_PORT: u16 = 7842
 /// A relay and how to use it.
 @derive(Eq, Ord)
 pub struct RelayConfig {
-    pub url: iroh.base.RelayUrl
+    pub url: hex2f_iroh.base.RelayUrl
     /// The port for learning one's public address over QUIC, if the relay offers that.
     pub quic_port: Option<u16>
     /// A token to show the relay, if it wants one.
@@ -19,7 +19,7 @@ pub struct RelayConfig {
 }
 
 /// The relay at `url`, with everything as usual.
-pub fn RelayConfig.new(url: iroh.base.RelayUrl) -> RelayConfig {
+pub fn RelayConfig.new(url: hex2f_iroh.base.RelayUrl) -> RelayConfig {
     RelayConfig { url: url.clone(), quic_port: .Some(QUIC_PORT), auth_token: .None }
 }
 
@@ -35,9 +35,9 @@ pub fn RelayMap.of(relays: Vec<RelayConfig>) -> RelayMap {
     map
 }
 
-pub fn RelayMap.of_urls(urls: Vec<str>) -> RelayMap fails { iroh.base.BadRelayUrl } {
+pub fn RelayMap.of_urls(urls: Vec<str>) -> RelayMap fails { hex2f_iroh.base.BadRelayUrl } {
     let map = RelayMap.empty()
-    for u in urls { map.insert(RelayConfig.new(iroh.base.RelayUrl.parse(u)?)) }
+    for u in urls { map.insert(RelayConfig.new(hex2f_iroh.base.RelayUrl.parse(u)?)) }
     map
 }
 
@@ -51,7 +51,7 @@ pub fn RelayMap.staging() -> RelayMap { n0(["use1-1.staging-relay.n0.iroh.link."
 
 priv fn n0(hosts: Vec<str>) -> RelayMap {
     let map = RelayMap.empty()
-    for h in hosts { if (try iroh.base.RelayUrl.parse("https://$h/")) is .Ok(url) { map.insert(RelayConfig.new(url)) } }
+    for h in hosts { if (try hex2f_iroh.base.RelayUrl.parse("https://$h/")) is .Ok(url) { map.insert(RelayConfig.new(url)) } }
     map
 }
 
@@ -68,18 +68,18 @@ pub fn RelayMap.insert(mut m: RelayMap, relay: RelayConfig) {
 }
 
 /// Answers whether the relay was there.
-pub fn RelayMap.remove(mut m: RelayMap, url: iroh.base.RelayUrl) -> bool {
+pub fn RelayMap.remove(mut m: RelayMap, url: hex2f_iroh.base.RelayUrl) -> bool {
     let before = m.relays.len()
     m.relays = m.relays.filter { r => r.url != url }
     m.relays.len() < before
 }
 
-pub fn RelayMap.get(m: RelayMap, url: iroh.base.RelayUrl) -> Option<RelayConfig> {
+pub fn RelayMap.get(m: RelayMap, url: hex2f_iroh.base.RelayUrl) -> Option<RelayConfig> {
     for r in m.relays { if r.url == url { return .Some(r.clone()) } }
     .None
 }
 
-pub fn RelayMap.contains(m: RelayMap, url: iroh.base.RelayUrl) -> bool { m.relays.any { r => r.url == url } }
+pub fn RelayMap.contains(m: RelayMap, url: hex2f_iroh.base.RelayUrl) -> bool { m.relays.any { r => r.url == url } }
 
 pub fn RelayMap.relays(m: RelayMap) -> [RelayConfig] from { m } { m.relays.view_of() }
 

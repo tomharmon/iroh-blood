@@ -1,19 +1,19 @@
-namespace iroh
+namespace hex2f_iroh
 
 // What an application sees, one feature at a time, over real sockets on this machine.
 
 /// What the hooks below saw and were told to do.
 struct Diary {
-    asked: Vec<iroh.base.EndpointId> = []
+    asked: Vec<hex2f_iroh.base.EndpointId> = []
     met: u64 = 0
     keys: Vec<str> = []
-    published: Vec<iroh.dns.EndpointInfo> = []
+    published: Vec<hex2f_iroh.dns.EndpointInfo> = []
     turn_away: bool = false
     never_dial: bool = false
 }
 
 layer Hooks.Diarist(diary: std.sync.Shared<std.sync.Mutex<Diary>>): Hooks {
-    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool {
+    fn before_connect(_e: Endpoint, _to: hex2f_iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool {
         let ok = true
         diary.with_mutex { mut d => ok = !d.never_dial }
         ok
@@ -26,20 +26,20 @@ layer Hooks.Diarist(diary: std.sync.Shared<std.sync.Mutex<Diary>>): Hooks {
         }
         out
     }
-    fn find(_e: Endpoint, id: iroh.base.EndpointId, found: |iroh.dns.EndpointInfo| -> ()) {
-        let known: Vec<iroh.dns.EndpointInfo> = []
+    fn find(_e: Endpoint, id: hex2f_iroh.base.EndpointId, found: |hex2f_iroh.dns.EndpointInfo| -> ()) {
+        let known: Vec<hex2f_iroh.dns.EndpointInfo> = []
         diary.with_mutex { mut d =>
             d.asked.push(id)
             known = d.published.clone()
         }
         for info in known { if info.id == id { found(info) } }
     }
-    fn publish(_e: Endpoint, info: iroh.dns.EndpointInfo) { diary.with_mutex { mut d => d.published.push(info.clone()) } }
+    fn publish(_e: Endpoint, info: hex2f_iroh.dns.EndpointInfo) { diary.with_mutex { mut d => d.published.push(info.clone()) } }
     fn log_key(line: str) { diary.with_mutex { mut d => d.keys.push(line.clone()) } }
 }
 
 test "a second connection starts without waiting" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -81,7 +81,7 @@ test "a second connection starts without waiting" {
 }
 
 test "datagrams" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("dg"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -102,7 +102,7 @@ test "datagrams" {
                 assert c.rtt().is_some()
                 assert c.paths().len() >= 1
             }
-            let deaf = Endpoint.bind(Options { quic: iroh.quic.QuicConfig { datagram_receive_buffer: .None }, ..loopback_options("dg") })?
+            let deaf = Endpoint.bind(Options { quic: hex2f_iroh.quic.QuicConfig { datagram_receive_buffer: .None }, ..loopback_options("dg") })?
             scope {
                 let serving = fork { deaf.serve { c => echo(c) } }
                 defer serving.join_ok()
@@ -116,7 +116,7 @@ test "datagrams" {
 }
 
 test "an endpoint has addresses from the start" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let e = Endpoint.bind(direct_options())?
             // A machine without any network has none.
@@ -128,7 +128,7 @@ test "an endpoint has addresses from the start" {
 }
 
 test "streams are reset, stopped and closed under one's hands" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("odd"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -183,10 +183,10 @@ test "streams are reset, stopped and closed under one's hands" {
 }
 
 test "the server picks whom to let in" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(Options { alpns: [b"no".to_vec(), b"prove".to_vec(), b"hush".to_vec()], ..loopback_options("no") })?
-            let quick = iroh.quic.QuicConfig { idle_timeout: .Some(400_000), keep_alive: .None }
+            let quick = hex2f_iroh.quic.QuicConfig { idle_timeout: .Some(400_000), keep_alive: .None }
             let client = Endpoint.bind(Options { quic: quick, ..loopback_options("none") })?
             let to = local_addr(server)
             scope {
@@ -201,7 +201,7 @@ test "the server picks whom to let in" {
                 assert client.connect(to, b"prove")?.alpn() == b"prove".to_vec()
                 assert (try client.connect(to, b"other")) is .Err(.Failed(_))
                 assert (try client.connect(to, [])) is .Err(.NoProtocol)
-                assert (try client.connect(iroh.base.EndpointAddr.new(client.id()), b"no")) is .Err(.Oneself)
+                assert (try client.connect(hex2f_iroh.base.EndpointAddr.new(client.id()), b"no")) is .Err(.Oneself)
                 server.set_alpns([b"other".to_vec()])
                 assert client.connect(to, b"other")?.alpn() == b"other".to_vec()
             }
@@ -217,11 +217,11 @@ test "hooks see connections, find endpoints and get the keys" {
     provide { std.sys.Host } {
         let diary = std.sync.Shared.new_mutex(Diary {})
         defer std.sync.Shared.release_mutex(move diary)
-        provide { std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Diarist(diary) } {
+        provide { std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Diarist(diary) } {
             run() {
                 let server = Endpoint.bind(Options { lookups: [.Hooks], ..loopback_options("echo") })?
-                let client = Endpoint.bind(Options { lookups: [.Hooks], quic: iroh.quic.QuicConfig { log_keys: true }, ..loopback_options("none") })?
-                let by_name = iroh.base.EndpointAddr.new(server.id())
+                let client = Endpoint.bind(Options { lookups: [.Hooks], quic: hex2f_iroh.quic.QuicConfig { log_keys: true }, ..loopback_options("none") })?
+                let by_name = hex2f_iroh.base.EndpointAddr.new(server.id())
                 scope {
                     let serving = fork { server.serve { c => echo(c) } }
                     defer serving.join_ok()
@@ -262,7 +262,7 @@ test "hooks see connections, find endpoints and get the keys" {
 }
 
 test "who leaves at once has been here all the same" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         let guests = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move guests)
         run() {
@@ -287,7 +287,7 @@ test "who leaves at once has been here all the same" {
 }
 
 test "forty connections at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?
@@ -314,14 +314,14 @@ test "forty connections at once" {
 }
 
 test "an endpoint with nothing to do does nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let e = Endpoint.bind(loopback_options("none"))?
             let _ = doze(e.number, 100)
             let perch = Perch.at(e.number, .Endpoint)
-            let until = iroh.net.after_ms(400)
+            let until = hex2f_iroh.net.after_ms(400)
             let wakes: u64 = 0
-            while iroh.net.now_ns() < until && perch.wait([], .Some(until)) { wakes += 1 }
+            while hex2f_iroh.net.now_ns() < until && perch.wait([], .Some(until)) { wakes += 1 }
             perch.leave()
             must(wakes < 10, "woken $wakes times")
         }
@@ -329,7 +329,7 @@ test "an endpoint with nothing to do does nothing" {
 }
 
 test "a stream is held back, and let go by a path of choice" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?

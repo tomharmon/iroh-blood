@@ -4,12 +4,12 @@ Package {
     entry: "examples.echo.main"
     caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Scheduler, .Env]
     deps: [
-        Dep { name: "iroh", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
-        Dep { name: "iroh.base", caps: [.Random] }
-        Dep { name: "iroh.quic", caps: [.Random] }
-        Dep { name: "iroh.net", caps: [.Fs, .Net, .Clock, .Random] }
-        Dep { name: "iroh.dns", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
-        Dep { name: "iroh.relay", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
+        Dep { name: "hex2f_iroh", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
+        Dep { name: "hex2f_iroh.base", caps: [.Random] }
+        Dep { name: "hex2f_iroh.quic", caps: [.Random] }
+        Dep { name: "hex2f_iroh.net", caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "hex2f_iroh.dns", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
+        Dep { name: "hex2f_iroh.relay", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]

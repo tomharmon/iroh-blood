@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Packet headers: reading them off a datagram, and sealing outgoing packets.
 

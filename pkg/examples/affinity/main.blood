@@ -9,7 +9,7 @@ priv const ALPN: str = "iroh-example/stream-affinity-direct/0"
 priv const SIZE: u64 = 1_048_576
 
 /// The number of a direct path, once there is one. `.None` if the connection ends first.
-fn direct_path(c: iroh.Connection) -> Option<u32> needs { iroh.Iroh, std.sys.Poll } {
+fn direct_path(c: hex2f_iroh.Connection) -> Option<u32> needs { hex2f_iroh.Iroh, std.sys.Poll } {
     let seen: u64 = 0
     loop {
         for p in c.paths() { if p.addr.is_ip() { return .Some(p.id) } }
@@ -19,7 +19,7 @@ fn direct_path(c: iroh.Connection) -> Option<u32> needs { iroh.Iroh, std.sys.Pol
 
 /// Keeps the stream on a direct path until the connection ends. Even once all is written, some of it may
 /// have to be sent again.
-fn steer(c: iroh.Connection, s: iroh.SendStream, first: u32) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+fn steer(c: hex2f_iroh.Connection, s: hex2f_iroh.SendStream, first: u32) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
     let now = first
     let seen: u64 = 0
     loop {
@@ -33,25 +33,25 @@ fn steer(c: iroh.Connection, s: iroh.SendStream, first: u32) needs { iroh.Iroh, 
     }
 }
 
-fn receive(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+fn receive(c: hex2f_iroh.Connection) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
     let .Ok(r) = try c.accept_uni() else { return }
     let got = r.read_to_end(SIZE) ?? []
     examples.say("received ${got.len()} bytes")
     c.close(0, b"all data read")
 }
 
-pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
-        iroh.run() {
-            let bob = iroh.Endpoint.bind(examples.setup(ALPN))?
-            let alice = iroh.Endpoint.bind(examples.setup(""))?
+pub fn main() fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.WriteError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
+        hex2f_iroh.run() {
+            let bob = hex2f_iroh.Endpoint.bind(examples.setup(ALPN))?
+            let alice = hex2f_iroh.Endpoint.bind(examples.setup(""))?
             scope {
                 let serving = fork { bob.serve { c => receive(c) } }
                 defer serving.join_ok()
                 defer bob.close() ?? ()
                 let to = examples.reachable(bob)
                 // Start by relay if there is one, to have something to wait for.
-                if !to.relays().is_empty() { to = iroh.base.EndpointAddr.new(to.id).with_relay(to.relays()[0].clone()) }
+                if !to.relays().is_empty() { to = hex2f_iroh.base.EndpointAddr.new(to.id).with_relay(to.relays()[0].clone()) }
                 let c = alice.connect(to, std.bytes.of_str(ALPN))?
                 // Opening the stream only now keeps it from taking up room while it cannot send.
                 let .Some(path) = direct_path(c) else { return }

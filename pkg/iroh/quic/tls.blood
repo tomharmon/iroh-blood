@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // TLS 1.3 as QUIC carries it: no records, no change-cipher-spec, no end-of-early-data. Both sides
 // prove an ed25519 identity with raw public keys. The engine does no I/O: bytes go in with
@@ -24,7 +24,7 @@ pub struct TlsEntropy {
 @derive(Eq)
 pub enum Whom {
     /// An iroh endpoint, which proves that it holds this very key.
-    Endpoint(iroh.base.EndpointId)
+    Endpoint(hex2f_iroh.base.EndpointId)
     /// A host on the web, which shows a certificate for its name. Judging that takes trust anchors
     /// and a calendar, so it is left to the caller; see `ServerProof`.
     Host(str)
@@ -118,7 +118,7 @@ pub struct Tls {
     priv expected: Option<Whom>
     /// The certificates of a `Whom.Host`.
     priv chain: Vec<Vec<u8>>
-    priv peer: Option<iroh.base.EndpointId>
+    priv peer: Option<hex2f_iroh.base.EndpointId>
     /// The server asked us to prove our identity.
     priv client_auth: bool
     priv resumed: bool
@@ -187,7 +187,7 @@ pub fn Tls.take_outputs(mut t: Tls) -> Vec<TlsOutput> { std.mem.take(mut t.outpu
 pub fn Tls.is_connected(t: Tls) -> bool { t.step == .Connected }
 
 /// The identity of the other side. Proven only once the handshake is connected.
-pub fn Tls.peer(t: Tls) -> Option<iroh.base.EndpointId> { t.peer }
+pub fn Tls.peer(t: Tls) -> Option<hex2f_iroh.base.EndpointId> { t.peer }
 
 /// Lines for a key log in the format of NSS, by which tools like Wireshark can read the connection.
 fn Tls.key_log(t: Tls, level: Level, client: Option<Vec<u8>>, server: Option<Vec<u8>>) -> Vec<str> {
@@ -379,7 +379,7 @@ priv fn offer_ticket(mut out: std.bytes.Bytes, ticket: Ticket, now_ms: u64) {
 /// `key` signs for this endpoint and `vault` lets a server resume sessions; both are only
 /// borrowed for the call.
 pub fn Tls.read(
-    mut t: Tls, level: Level, bytes: [u8], key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
+    mut t: Tls, level: Level, bytes: [u8], key: hex2f_iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
 ) fails { TlsError } {
     if level != t.inbox_level {
         if !t.inbox.is_empty() { fail tls_error(ALERT_UNEXPECTED_MESSAGE, "message spans encryption levels") }
@@ -390,13 +390,13 @@ pub fn Tls.read(
 }
 
 /// Goes on with the handshake after a `Judge` output whose proof turned out good.
-pub fn Tls.approve(mut t: Tls, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
+pub fn Tls.approve(mut t: Tls, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
     if t.step != .AwaitJudgement { return }
     t.step = .AwaitFinished
     t.read_inbox(key, mut vault, now_ms)?
 }
 
-priv fn Tls.read_inbox(mut t: Tls, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
+priv fn Tls.read_inbox(mut t: Tls, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64) fails { TlsError } {
     let level = t.inbox_level
     while t.inbox.len() >= 4 && t.step != .AwaitJudgement {
         let len: u64 = 4 + std.bytes.load_u24_be(t.inbox, 1).to_u64()
@@ -420,7 +420,7 @@ priv fn expected_level(step: Step) -> Level {
 }
 
 priv fn on_message(
-    mut t: Tls, message: Vec<u8>, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
+    mut t: Tls, message: Vec<u8>, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
 ) fails { TlsError } {
     let kind = message[0]
     let body = message.view_of()[4..message.len()]
@@ -585,7 +585,7 @@ priv fn check_certificate_verify(t: Tls, body: [u8]) fails { TlsError } {
     if scheme != SIG_ED25519 || raw.len() != 64 {
         fail tls_error(ALERT_DECRYPT_ERROR, "peer did not sign with ed25519")
     }
-    let signature = iroh.base.Signature { raw: [0; 64] }
+    let signature = hex2f_iroh.base.Signature { raw: [0; 64] }
     for i in 0..64 { signature.raw[i] = raw[i] }
     let input = verify_input(t, if t.side == .Client { .Server } else { .Client })
     let proven = if t.peer is .Some(peer) { peer.verify(input, signature) } else { false }
@@ -593,7 +593,7 @@ priv fn check_certificate_verify(t: Tls, body: [u8]) fails { TlsError } {
 }
 
 /// Certificate and CertificateVerify for our own key.
-priv fn send_identity(mut t: Tls, key: iroh.base.SecretKey) {
+priv fn send_identity(mut t: Tls, key: hex2f_iroh.base.SecretKey) {
     let id = key.public().to_bytes()
     let cert = std.bytes.Bytes.with_capacity(64)
     handshake_message(mut cert, HS_CERTIFICATE) { mut m =>
@@ -622,7 +622,7 @@ priv fn send_finished(mut t: Tls, secret: Vec<u8>) {
 }
 
 priv fn on_finished(
-    mut t: Tls, message: Vec<u8>, key: iroh.base.SecretKey, vault: TicketVault, now_ms: u64
+    mut t: Tls, message: Vec<u8>, key: hex2f_iroh.base.SecretKey, vault: TicketVault, now_ms: u64
 ) fails { TlsError } {
     let theirs = if t.side == .Client { t.server_secret.clone() } else { t.client_secret.clone() }
     if !std.crypto.ct_eq(finished_mac(t, theirs), message.view_of()[4..message.len()]) {
@@ -736,7 +736,7 @@ priv fn alpns_of_hello(message: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
 }
 
 priv fn on_client_hello(
-    mut t: Tls, message: Vec<u8>, key: iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
+    mut t: Tls, message: Vec<u8>, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault, now_ms: u64
 ) fails { TlsError } {
     let retried = t.step == .AwaitRetriedClientHello
     let r = std.bytes.Reader.new(message.view_of()[4..message.len()])
@@ -923,7 +923,7 @@ priv fn send_hello_retry(mut t: Tls, first_hello: Vec<u8>, group: KeyGroup) {
     t.step = .AwaitRetriedClientHello
 }
 
-priv fn send_server_flight(mut t: Tls, answer: ServerShare, early: bool, key: iroh.base.SecretKey) {
+priv fn send_server_flight(mut t: Tls, answer: ServerShare, early: bool, key: hex2f_iroh.base.SecretKey) {
     let hello = server_hello(t, t.entropy.hello, answer.group, .Some(answer.share.clone()))
     send(mut t, .Initial, hello)
     t.key_group = .Some(answer.group)

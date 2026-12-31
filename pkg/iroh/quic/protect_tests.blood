@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
 

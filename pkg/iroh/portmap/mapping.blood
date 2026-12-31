@@ -1,4 +1,4 @@
-namespace iroh.portmap
+namespace hex2f_iroh.portmap
 
 // Having the router of a home network forward a UDP port to us, so that others can reach us from
 // outside.
@@ -121,7 +121,7 @@ pub fn Mapping.release(m: Mapping) needs { std.sys.Net, std.sys.Poll, tls.Tls } 
 }
 
 priv fn tell(me: std.sys.Ipv4Addr, to: std.sys.SocketAddr, datagram: Vec<u8>) needs { std.sys.Net } {
-    match move try iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
+    match move try hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
         .Err(_) => {}
         .Ok(udp) => {
             let _ = udp.send(to, datagram)
@@ -140,11 +140,11 @@ fn likely_routers(me: std.sys.Ipv4Addr) -> Vec<std.sys.Ipv4Addr> {
 
 /// Asks around in every network at once, and answers the first offer of each kind, best first.
 priv fn find_routers(places: Places) -> Vec<Router> needs { std.sys.Net, std.sys.Poll } {
-    let sockets = Vec.new_linear<iroh.net.Udp>()
+    let sockets = Vec.new_linear<hex2f_iroh.net.Udp>()
     defer sockets.drain_with { move u => u.close() }
     let mine: Vec<std.sys.Ipv4Addr> = []
     for me in places.interfaces {
-        match move try iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
+        match move try hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.v4(me, 0)) {
             .Err(_) => {}
             .Ok(udp) => {
                 let routers = likely_routers(me)
@@ -165,19 +165,19 @@ priv fn find_routers(places: Places) -> Vec<Router> needs { std.sys.Net, std.sys
     let sources: Vec<std.sync.WaitSource> = []
     for i in 0..sockets.len_linear() { if (try sockets.view_linear()[i].watch(mut slot)) is .Ok(src) { sources.push(src) } }
     let found: Vec<Router> = []
-    let give_up = iroh.net.after_ms(SEARCH_MS)
+    let give_up = hex2f_iroh.net.after_ms(SEARCH_MS)
     loop {
         for i in 0..sockets.len_linear() {
             loop {
                 let got = std.bytes.Bytes.new()
                 let .Some(from) = sockets.view_linear()[i].receive(mut got) else { break }
                 let .Some(offer) = offer_in(got, from, places.control_port) else { continue }
-                if found.is_empty() { give_up = std.num.min(give_up, iroh.net.after_ms(BETTER_MS)) }
+                if found.is_empty() { give_up = std.num.min(give_up, hex2f_iroh.net.after_ms(BETTER_MS)) }
                 if !found.any({ r => r.offer.rank() == offer.rank() }) { found.push(Router { me: mine[i], at: from, offer }) }
             }
         }
         if found.any({ r => r.offer is .Pcp }) { break }
-        if iroh.net.now_ns() >= give_up || sources.is_empty() { break }
+        if hex2f_iroh.net.now_ns() >= give_up || sources.is_empty() { break }
         let _ = std.sync.wait_any(mut slot, sources, .Some(give_up)) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => break }
     }
     std.sort.sort_by_key(mut found) { r => r.offer.rank() }
@@ -208,17 +208,17 @@ priv fn Offer.rank(o: Offer) -> u64 {
 
 /// Sends a request until something that `wanted` accepts comes back.
 priv fn ask<R>(r: Router, datagram: Vec<u8>, wanted: |RouterWord| -> Option<R>) -> R needs { std.sys.Net, std.sys.Poll } fails { PortmapError } {
-    let udp = iroh.net.Udp.bind(std.sys.SocketAddr.v4(r.me, 0)) catch { std.sys.IoError { .. } => fail .NoRouter }
+    let udp = hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.v4(r.me, 0)) catch { std.sys.IoError { .. } => fail .NoRouter }
     defer udp.close()
     let slot = std.sync.IoSlot.new()
     defer slot.close() ?? ()
     let src = udp.watch(mut slot) catch { std.sys.IoError { .. } => fail .NoRouter }
-    let give_up = iroh.net.after_ms(ANSWER_MS)
+    let give_up = hex2f_iroh.net.after_ms(ANSWER_MS)
     // The first may get lost.
     for pause_ms in [250u64, 500, 1_000] {
         let _ = udp.send(r.at, datagram)
-        let until = std.num.min(iroh.net.after_ms(pause_ms), give_up)
-        while iroh.net.now_ns() < until {
+        let until = std.num.min(hex2f_iroh.net.after_ms(pause_ms), give_up)
+        while hex2f_iroh.net.now_ns() < until {
             let got = std.bytes.Bytes.new()
             if udp.receive(mut got) is .Some(from) {
                 if from != r.at { continue }
@@ -310,8 +310,8 @@ priv fn soap(service: Service, at: std.sys.SocketAddr, action: str, arguments: V
 
 /// Answers the status and the body.
 priv fn http(at: std.sys.SocketAddr, request: Vec<u8>) -> (u16, str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PortmapError } {
-    let deadline = iroh.net.after_ms(HTTP_MS)
-    let stream = iroh.net.dial([at], deadline) catch { _ => fail .NoRouter }
-    let reply = iroh.net.exchange(move stream, request, 262_144, deadline) catch { _ => fail .Refused("bad HTTP") }
+    let deadline = hex2f_iroh.net.after_ms(HTTP_MS)
+    let stream = hex2f_iroh.net.dial([at], deadline) catch { _ => fail .NoRouter }
+    let reply = hex2f_iroh.net.exchange(move stream, request, 262_144, deadline) catch { _ => fail .Refused("bad HTTP") }
     (reply.head.status(), std.text.from_utf8_slice(reply.body) ?? "")
 }

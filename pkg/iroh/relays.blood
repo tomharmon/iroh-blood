@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // The tasks that keep an endpoint connected to its relays, one for each relay.
 
@@ -8,13 +8,13 @@ pub enum RelayStatus {
     Connecting
     Connected
     /// It did not work out, or no longer. We keep trying, ever less often.
-    Down(iroh.relay.RelayError)
+    Down(hex2f_iroh.relay.RelayError)
 }
 
 /// A relay we are connected to, or trying to be.
 @derive(Eq)
 pub struct RelayView {
-    pub url: iroh.base.RelayUrl
+    pub url: hex2f_iroh.base.RelayUrl
     pub status: RelayStatus
 }
 
@@ -32,9 +32,9 @@ priv const PER_MESSAGE: u64 = 16
 priv const PER_TURN: u64 = 64
 
 /// Stays connected to a relay for as long as the endpoint has a use for it.
-fn keep_relay(endpoint: u64, url: iroh.base.RelayUrl)
+fn keep_relay(endpoint: u64, url: hex2f_iroh.base.RelayUrl)
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let rest = FIRST_REST_MS
@@ -43,7 +43,7 @@ fn keep_relay(endpoint: u64, url: iroh.base.RelayUrl)
         let plan: Option<RelayPlan> = .None
         Iroh.with { mut s => plan = s.relay_plan(endpoint, url) }
         let .Some(p) = plan else { break }
-        let failure: Option<iroh.relay.RelayError> = .None
+        let failure: Option<hex2f_iroh.relay.RelayError> = .None
         match move dial_while_open(endpoint, p) {
             .Err(e) => { failure = .Some(e.clone()) }
             .Ok(session) => {
@@ -73,44 +73,44 @@ fn jittered(ms: u64) -> u64 needs { std.sys.Random } {
 
 /// Lets `ms` pass. False if the endpoint closes meanwhile.
 fn doze(endpoint: u64, ms: u64) -> bool needs { Iroh, std.sys.Poll } {
-    let is_over = wait_until(endpoint, .Endpoint, .Some(iroh.net.after_ms(ms))) { mut s => !s.is_open(endpoint) } catch { Interrupted {} => true }
+    let is_over = wait_until(endpoint, .Endpoint, .Some(hex2f_iroh.net.after_ms(ms))) { mut s => !s.is_open(endpoint) } catch { Interrupted {} => true }
     !is_over
 }
 
 /// What it takes to connect to a relay.
 priv struct RelayPlan {
-    link: iroh.relay.LinkOptions
-    how: iroh.dns.DialOptions
+    link: hex2f_iroh.relay.LinkOptions
+    how: hex2f_iroh.dns.DialOptions
 }
 
 /// `.None` if the endpoint needs the relay no more.
-fn State.relay_plan(mut s: State, endpoint: u64, url: iroh.base.RelayUrl) -> Option<RelayPlan> {
+fn State.relay_plan(mut s: State, endpoint: u64, url: hex2f_iroh.base.RelayUrl) -> Option<RelayPlan> {
     let .Some(n) = s.nodes.get_view(endpoint) else { return .None }
     if n.is_closing || !n.wants_line(now_us(), url) { return .None }
     let .Some(seat) = s.seats.get_view(endpoint) else { return .None }
-    let relay = seat.relays.get(url) ?? iroh.relay.RelayConfig.new(url)
-    .Some(RelayPlan { link: iroh.relay.LinkOptions { relay, min_version: seat.options.min_relay_version }, how: seat.options.dial.clone() })
+    let relay = seat.relays.get(url) ?? hex2f_iroh.relay.RelayConfig.new(url)
+    .Some(RelayPlan { link: hex2f_iroh.relay.LinkOptions { relay, min_version: seat.options.min_relay_version }, how: seat.options.dial.clone() })
 }
 
 /// Whether the endpoint is still in business.
 fn State.is_open(s: State, endpoint: u64) -> bool { if s.nodes.get_view(endpoint) is .Some(n) { !n.is_closing } else { false } }
 
 /// Connects to a relay, unless the endpoint closes meanwhile.
-priv fn dial_while_open(endpoint: u64, p: RelayPlan) -> Result<iroh.relay.Session, iroh.relay.RelayError>
+priv fn dial_while_open(endpoint: u64, p: RelayPlan) -> Result<hex2f_iroh.relay.Session, hex2f_iroh.relay.RelayError>
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     while_open(endpoint) { try dial_relay(endpoint, p) }
 }
 
-priv fn dial_relay(endpoint: u64, p: RelayPlan) -> iroh.relay.Session
+priv fn dial_relay(endpoint: u64, p: RelayPlan) -> hex2f_iroh.relay.Session
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
-    } fails { iroh.relay.RelayError }
+        Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+    } fails { hex2f_iroh.relay.RelayError }
 {
     let key = key_of(endpoint)
-    let made = try iroh.relay.connect(p.link, key, p.how, iroh.net.after_ms(DIAL_MS))
+    let made = try hex2f_iroh.relay.connect(p.link, key, p.how, hex2f_iroh.net.after_ms(DIAL_MS))
     key.wipe()
     match move made {
         .Ok(s) => s
@@ -119,8 +119,8 @@ priv fn dial_relay(endpoint: u64, p: RelayPlan) -> iroh.relay.Session
 }
 
 /// A copy of the endpoint's key, or a worthless one if the endpoint is gone.
-fn key_of(endpoint: u64) -> iroh.base.SecretKey needs { Iroh } {
-    let handover = std.sync.Channel.unbounded<iroh.base.SecretKey>()
+fn key_of(endpoint: u64) -> hex2f_iroh.base.SecretKey needs { Iroh } {
+    let handover = std.sync.Channel.unbounded<hex2f_iroh.base.SecretKey>()
     Iroh.with { mut s => if s.key(endpoint) is .Some(k) { if handover.try_send(move k) is .Err(e) { match move e {
         .Full { item } | .Closed { item } => item.wipe()
     } } } }
@@ -128,7 +128,7 @@ fn key_of(endpoint: u64) -> iroh.base.SecretKey needs { Iroh } {
     handover.close_drain { move k => k.wipe() }
     match move got {
         .Ok(k) => k
-        .Err(_) => iroh.base.SecretKey.from_bytes([0; 32])
+        .Err(_) => hex2f_iroh.base.SecretKey.from_bytes([0; 32])
     }
 }
 
@@ -174,20 +174,20 @@ priv fn closes_during(endpoint: u64, errand: u64) -> bool needs { Iroh, std.sys.
 /// How a relay connection ended. No failure means that we no longer need it.
 priv struct TalkEnd {
     was_good: bool
-    failure: Option<iroh.relay.RelayError>
+    failure: Option<hex2f_iroh.relay.RelayError>
 }
 
 /// Passes datagrams both ways until the connection fails or is of no more use.
-priv fn talk(endpoint: u64, url: iroh.base.RelayUrl, mut session: iroh.relay.Session, mut perch: Perch) -> TalkEnd
+priv fn talk(endpoint: u64, url: hex2f_iroh.base.RelayUrl, mut session: hex2f_iroh.relay.Session, mut perch: Perch) -> TalkEnd
     needs { Iroh, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
 {
     let key = key_of(endpoint)
     defer key.wipe()
-    let pings = iroh.relay.PingTracker.new()
-    let ping_at = iroh.net.now_ns()
+    let pings = hex2f_iroh.relay.PingTracker.new()
+    let ping_at = hex2f_iroh.net.now_ns()
     let network: u64 = 0
     let was_good = false
-    let heard: Vec<iroh.relay.FromRelay> = []
+    let heard: Vec<hex2f_iroh.relay.FromRelay> = []
     loop {
         let turn = RelayTurn { letters: [], is_needed: false, network: 0, idle_at: .None }
         let room: u64 = if session.is_congested() { 0 } else { PER_TURN }
@@ -197,14 +197,14 @@ priv fn talk(endpoint: u64, url: iroh.base.RelayUrl, mut session: iroh.relay.Ses
             match m {
                 .Ping(data) => session.send(.Pong(data))
                 .Pong(data) => {
-                    pings.received(iroh.net.now_ns(), data)
+                    pings.received(hex2f_iroh.net.now_ns(), data)
                     was_good = true
                 }
                 _ => {}
             }
         }
         send_letters(mut session, turn.letters)
-        let now = iroh.net.now_ns()
+        let now = hex2f_iroh.net.now_ns()
         // Anything heard shows that the other side is alive. After a change of network, we had better ask.
         if !heard.is_empty() { ping_at = now + PING_NS }
         if turn.network != network {
@@ -232,7 +232,7 @@ priv fn talk(endpoint: u64, url: iroh.base.RelayUrl, mut session: iroh.relay.Ses
 }
 
 /// Sends letters, those that belong together in one message.
-priv fn send_letters(mut session: iroh.relay.Session, letters: Vec<Letter>) {
+priv fn send_letters(mut session: hex2f_iroh.relay.Session, letters: Vec<Letter>) {
     let at: u64 = 0
     while at < letters.len() {
         let size = letters[at].bytes.len()
@@ -244,7 +244,7 @@ priv fn send_letters(mut session: iroh.relay.Session, letters: Vec<Letter>) {
         let bytes = std.bytes.Bytes.with_capacity(size * (end - at))
         for i in at..end { bytes.push_bytes(letters[i].bytes) }
         let segment: u16 = if end - at > 1 { size.to_u16() } else { 0 }
-        session.send(.Datagrams { to: letters[at].to, datagrams: iroh.relay.Datagrams { segment, bytes: bytes.into_vec() } })
+        session.send(.Datagrams { to: letters[at].to, datagrams: hex2f_iroh.relay.Datagrams { segment, bytes: bytes.into_vec() } })
         at = end
     }
 }
@@ -260,7 +260,7 @@ struct RelayTurn {
 
 /// Hands an endpoint what a relay brought, and takes what is to go there.
 fn State.relay_turn(
-    mut s: State, endpoint: u64, url: iroh.base.RelayUrl, heard: Vec<iroh.relay.FromRelay>, room: u64, key: iroh.base.SecretKey
+    mut s: State, endpoint: u64, url: hex2f_iroh.base.RelayUrl, heard: Vec<hex2f_iroh.relay.FromRelay>, room: u64, key: hex2f_iroh.base.SecretKey
 ) -> RelayTurn {
     let out = RelayTurn { letters: [], is_needed: false, network: 0, idle_at: .None }
     let got_data = false
@@ -289,7 +289,7 @@ fn State.relay_turn(
 }
 
 /// Whether a relay is worth being connected to.
-fn Node.wants_line(n: Node, now: u64, url: iroh.base.RelayUrl) -> bool {
+fn Node.wants_line(n: Node, now: u64, url: hex2f_iroh.base.RelayUrl) -> bool {
     if n.home == .Some(url.clone()) { return true }
     if n.line_used(url) is .Some(t) { now < t + IDLE_US } else { false }
 }

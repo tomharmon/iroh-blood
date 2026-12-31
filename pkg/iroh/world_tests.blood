@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // A small internet in memory: hosts, some behind NATs, and relays that everyone reaches.
 
@@ -19,14 +19,14 @@ struct TestHost {
     seed: u8
     nat: NatKind
     /// Its address on its own network, and the one its NAT has.
-    inside: iroh.base.IpPort
-    outside: iroh.base.IpPort
+    inside: hex2f_iroh.base.IpPort
+    outside: hex2f_iroh.base.IpPort
     /// Whom it sent to, and from which public port.
-    mappings: std.OrderedMap<iroh.base.IpPort, u16>
+    mappings: std.OrderedMap<hex2f_iroh.base.IpPort, u16>
     next_port: u16
     /// What came of its connections, in words.
     log: Vec<str>
-    accepted: Vec<iroh.quic.ConnId>
+    accepted: Vec<hex2f_iroh.quic.ConnId>
     errands: Vec<Errand>
 }
 
@@ -54,29 +54,29 @@ fn must(ok: bool, what: str) {
 
 fn new_world() -> World { World { now: 1_000_000, hosts: [], air: [], direct_delay: 5_000, relay_delay: 30_000, relays_work: true } }
 
-fn test_key(seed: u8) -> iroh.base.SecretKey { iroh.base.SecretKey.from_bytes([seed; 32]) }
+fn test_key(seed: u8) -> hex2f_iroh.base.SecretKey { hex2f_iroh.base.SecretKey.from_bytes([seed; 32]) }
 
-fn test_id(seed: u8) -> iroh.base.EndpointId {
+fn test_id(seed: u8) -> hex2f_iroh.base.EndpointId {
     let key = test_key(seed)
     let id = key.public()
     key.wipe()
     id
 }
 
-fn test_ip(text: str) -> iroh.base.IpPort {
-    let made = try iroh.base.IpPort.parse(text)
+fn test_ip(text: str) -> hex2f_iroh.base.IpPort {
+    let made = try hex2f_iroh.base.IpPort.parse(text)
     must(made.is_ok(), text)
-    made.ok() ?? iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0))
+    made.ok() ?? hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0))
 }
 
-fn test_relay(host: str) -> iroh.base.RelayUrl fails { iroh.base.BadRelayUrl } { iroh.base.RelayUrl.parse("https://$host")? }
+fn test_relay(host: str) -> hex2f_iroh.base.RelayUrl fails { hex2f_iroh.base.BadRelayUrl } { hex2f_iroh.base.RelayUrl.parse("https://$host")? }
 
 /// Adds a host. Each has a network of its own.
 fn World.add(mut w: World, nat: NatKind) -> u64 {
     let n = w.hosts.len()
     let seed = (n + 1).to_u8()
     let node = Node.new(NodeOptions {
-        id: test_id(seed), quic: iroh.quic.QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed + 100; 32], policy: PathPolicy {}
+        id: test_id(seed), quic: hex2f_iroh.quic.QuicConfig {}, alpns: [b"test".to_vec()], seed: [seed + 100; 32], policy: PathPolicy {}
         custom: [7]
     })
     let outside = test_ip("203.0.113.${n + 1}:4000")
@@ -102,7 +102,7 @@ fn World.know_addresses(mut w: World, i: u64) {
 }
 
 /// The address `to` sees when host `i` sends to it.
-fn World.translate(mut w: World, i: u64, to: iroh.base.IpPort) -> iroh.base.IpPort {
+fn World.translate(mut w: World, i: u64, to: hex2f_iroh.base.IpPort) -> hex2f_iroh.base.IpPort {
     let h = w.hosts[i].outside
     match w.hosts[i].nat {
         .Open => h
@@ -121,7 +121,7 @@ fn World.translate(mut w: World, i: u64, to: iroh.base.IpPort) -> iroh.base.IpPo
 }
 
 /// The host a datagram gets to, if any.
-fn World.find(w: World, from: iroh.base.IpPort, to: iroh.base.IpPort) -> Option<u64> {
+fn World.find(w: World, from: hex2f_iroh.base.IpPort, to: hex2f_iroh.base.IpPort) -> Option<u64> {
     for i in 0..w.hosts.len() {
         if !w.hosts[i].outside.same_ip(to) { continue }
         match w.hosts[i].nat {
@@ -157,7 +157,7 @@ fn World.drive(mut w: World, i: u64) {
     for d in w.hosts[i].node.take_custom(7, 1000) {
         for to in 0..w.hosts.len() {
             if w.hosts[to].node.id.to_bytes()[0..32] == d.0.data[0..32] {
-                let from = Place.Custom(iroh.base.CustomAddr { transport: 7, data: w.hosts[i].node.id.to_bytes()[0..32].to_vec() })
+                let from = Place.Custom(hex2f_iroh.base.CustomAddr { transport: 7, data: w.hosts[i].node.id.to_bytes()[0..32].to_vec() })
                 w.air.push(Flight { at: now + 1_000, to, from: move from, bytes: d.1.clone() })
             }
         }
@@ -206,33 +206,33 @@ fn World.run(mut w: World, span: u64) {
 }
 
 /// Connects host `a` to host `b` by the address given.
-fn World.dial(mut w: World, a: u64, addr: iroh.base.EndpointAddr) -> iroh.quic.ConnId {
+fn World.dial(mut w: World, a: u64, addr: hex2f_iroh.base.EndpointAddr) -> hex2f_iroh.quic.ConnId {
     let now = w.now
     w.hosts[a].node.seek(now, addr)
     w.hosts[a].node.dial(now, addr.id, [b"test".to_vec()], .None)
 }
 
-fn World.is_up(w: World, i: u64, c: iroh.quic.ConnId) -> bool {
+fn World.is_up(w: World, i: u64, c: hex2f_iroh.quic.ConnId) -> bool {
     if w.hosts[i].node.quic.get(c) is .Some(x) { x.is_established() } else { false }
 }
 
 /// The addresses of a connection's open paths, the selected one first.
-fn World.paths(w: World, i: u64, c: iroh.quic.ConnId) -> Vec<iroh.base.TransportAddr> {
+fn World.paths(w: World, i: u64, c: hex2f_iroh.quic.ConnId) -> Vec<hex2f_iroh.base.TransportAddr> {
     let .Some(l) = w.hosts[i].node.links.get_view(c.raw) else { return [] }
-    let out: Vec<iroh.base.TransportAddr> = []
+    let out: Vec<hex2f_iroh.base.TransportAddr> = []
     if l.selected is .Some(s) { out.push(s.clone()) }
     for a in l.paths.values() { if l.selected != .Some(a.clone()) { out.push(a.clone()) } }
     out
 }
 
 /// The path that data really takes.
-fn World.is_direct(w: World, i: u64, c: iroh.quic.ConnId) -> bool {
+fn World.is_direct(w: World, i: u64, c: hex2f_iroh.quic.ConnId) -> bool {
     let p = w.paths(i, c)
     !p.is_empty() && p[0].is_ip()
 }
 
 /// Two hosts, both with a home relay, know each other by relay only.
-fn relayed_pair(a: NatKind, b: NatKind) -> (World, iroh.quic.ConnId) fails { iroh.base.BadRelayUrl } {
+fn relayed_pair(a: NatKind, b: NatKind) -> (World, hex2f_iroh.quic.ConnId) fails { hex2f_iroh.base.BadRelayUrl } {
     let w = new_world()
     let url = test_relay("one.example")?
     let x = w.add(a)
@@ -240,7 +240,7 @@ fn relayed_pair(a: NatKind, b: NatKind) -> (World, iroh.quic.ConnId) fails { iro
     for i in 0..2 { w.on(i) { mut n, now => n.set_home(now, .Some(url.clone())) } }
     w.know_addresses(0)
     w.know_addresses(1)
-    let c = w.dial(x, iroh.base.EndpointAddr.new(test_id(2)).with_relay(url.clone()))
+    let c = w.dial(x, hex2f_iroh.base.EndpointAddr.new(test_id(2)).with_relay(url.clone()))
     let _ = y
     (move w, c)
 }
@@ -249,7 +249,7 @@ test "two hosts connect directly" {
     let w = new_world()
     let _ = w.add(.Open)
     let _ = w.add(.Open)
-    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)))
+    let c = w.dial(0, hex2f_iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)))
     w.run(100_000)
     must(w.is_up(0, c) && w.is_up(1, w.hosts[1].accepted[0]), "not connected")
     must(w.paths(0, c) == [at_ip(w.hosts[1].inside)], "wrong path")
@@ -257,7 +257,7 @@ test "two hosts connect directly" {
     assert w.hosts[0].node.metrics.connections_direct == 1
 }
 
-fn at_ip(ip: iroh.base.IpPort) -> iroh.base.TransportAddr { .Ip(ip) }
+fn at_ip(ip: hex2f_iroh.base.IpPort) -> hex2f_iroh.base.TransportAddr { .Ip(ip) }
 
 test "NATs give way to a direct path, and the relay stays in reserve" {
     let (w, c) = relayed_pair(.Restricted, .Restricted)?
@@ -317,7 +317,7 @@ test "a visitor by relay and address gets the relay in reserve" {
     let _ = w.add(.Open)
     w.on(1) { mut n, now => n.set_home(now, .Some(url.clone())) }
     w.hosts[0].node.open_line(w.now, url)
-    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)).with_relay(url.clone()))
+    let c = w.dial(0, hex2f_iroh.base.EndpointAddr.new(test_id(2)).with(.Ip(w.hosts[1].inside)).with_relay(url.clone()))
     w.run(1_000_000)
     let p = w.paths(0, c)
     must(p.len() == 2 && p[0].is_ip() && p[1].is_relay(), "wrong paths")
@@ -327,11 +327,11 @@ test "a custom transport carries connections" {
     let w = new_world()
     let _ = w.add(.Blocked)
     let _ = w.add(.Blocked)
-    let addr = iroh.base.CustomAddr { transport: 7, data: test_id(2).to_bytes()[0..32].to_vec() }
-    let c = w.dial(0, iroh.base.EndpointAddr.new(test_id(2)).with(.Custom(addr.clone())))
+    let addr = hex2f_iroh.base.CustomAddr { transport: 7, data: test_id(2).to_bytes()[0..32].to_vec() }
+    let c = w.dial(0, hex2f_iroh.base.EndpointAddr.new(test_id(2)).with(.Custom(addr.clone())))
     w.run(1_000_000)
     must(w.is_up(0, c), "not connected")
-    must(w.paths(0, c) == [iroh.base.TransportAddr.Custom(addr.clone())], "wrong path")
+    must(w.paths(0, c) == [hex2f_iroh.base.TransportAddr.Custom(addr.clone())], "wrong path")
 }
 
 test "someone without a known address is looked up" {
@@ -339,17 +339,17 @@ test "someone without a known address is looked up" {
     let _ = w.add(.Open)
     let _ = w.add(.Open)
     let who = test_id(2)
-    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    w.hosts[0].node.seek(w.now, hex2f_iroh.base.EndpointAddr.new(who))
     assert w.hosts[0].node.standing(who) is .Lost(_)
     w.hosts[0].node.has_lookup = true
-    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    w.hosts[0].node.seek(w.now, hex2f_iroh.base.EndpointAddr.new(who))
     assert w.hosts[0].node.standing(who) is .Sought
     w.drive(0)
     assert w.hosts[0].errands.contains(.Lookup(who))
     w.hosts[0].node.found(who, [at_ip(w.hosts[1].inside)])
     assert w.hosts[0].node.standing(who) is .Reachable
     w.hosts[0].node.search_over(w.now, who, [])
-    let c = w.dial(0, iroh.base.EndpointAddr.new(who))
+    let c = w.dial(0, hex2f_iroh.base.EndpointAddr.new(who))
     w.run(1_000_000)
     must(w.is_up(0, c), "not connected")
 }
@@ -359,7 +359,7 @@ test "a fruitless lookup says why" {
     let _ = w.add(.Open)
     let who = test_id(9)
     w.hosts[0].node.has_lookup = true
-    w.hosts[0].node.seek(w.now, iroh.base.EndpointAddr.new(who))
+    w.hosts[0].node.seek(w.now, hex2f_iroh.base.EndpointAddr.new(who))
     w.hosts[0].node.search_over(w.now, who, ["dns: no such name"])
     let why = ""
     if w.hosts[0].node.standing(who) is .Lost(f) { why = "$f" }

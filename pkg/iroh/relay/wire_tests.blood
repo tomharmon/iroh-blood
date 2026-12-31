@@ -1,7 +1,7 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
-priv fn id_of(seed: u8) -> iroh.base.EndpointId {
-    let key = iroh.base.SecretKey.from_bytes([seed; 32])
+priv fn id_of(seed: u8) -> hex2f_iroh.base.EndpointId {
+    let key = hex2f_iroh.base.SecretKey.from_bytes([seed; 32])
     let id = key.public()
     key.wipe()
     id
@@ -111,7 +111,7 @@ test "websockets put fragments together, answer pings and close" {
 test "relays are kept in order, once each" {
     let map = RelayMap.of_urls(["https://b.example", "https://a.example", "https://b.example/"])?
     assert map.len() == 2 && map.relays()[0].url.host() == "a.example"
-    let a = iroh.base.RelayUrl.parse("https://a.example")?
+    let a = hex2f_iroh.base.RelayUrl.parse("https://a.example")?
     assert map.contains(a) && map.remove(a) && !map.remove(a) && map.len() == 1
     let all = map.with_auth_token("secret")
     assert all.relays()[0].auth_token == .Some("secret")

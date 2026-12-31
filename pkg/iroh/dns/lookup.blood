@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 // What iroh asks of DNS: the addresses of a host, and where an endpoint can be reached.
 
@@ -47,7 +47,7 @@ pub fn resolve(host: str, port: u16, prefer_v6: bool, deadline: u64) -> Vec<std.
 }
 
 /// What endpoint `id` has published under `origin`.
-pub fn find_endpoint(id: iroh.base.EndpointId, origin: str, deadline: u64) -> EndpointInfo needs { Dns } fails { LookupError } {
+pub fn find_endpoint(id: hex2f_iroh.base.EndpointId, origin: str, deadline: u64) -> EndpointInfo needs { Dns } fails { LookupError } {
     find_endpoint_at(record_name(id, origin), deadline)?
 }
 
@@ -64,7 +64,7 @@ pub fn find_endpoint_at(domain: str, deadline: u64) -> EndpointInfo needs { Dns 
 /// Asks `find_endpoint` at once and again after each of `delays_ms`, counted from now and varied a
 /// little, each time with `timeout_ms` to answer. Takes the first success, or else fails as the
 /// first call did. Datagrams get lost, and this costs less time than waiting for a timeout.
-pub fn find_endpoint_staggered(id: iroh.base.EndpointId, origin: str, delays_ms: [u64], timeout_ms: u64) -> EndpointInfo
+pub fn find_endpoint_staggered(id: hex2f_iroh.base.EndpointId, origin: str, delays_ms: [u64], timeout_ms: u64) -> EndpointInfo
     needs { Dns, std.tasks.Tasks, std.sys.Random } fails { LookupError }
 {
     let waits: Vec<u64> = [0]
@@ -74,7 +74,7 @@ pub fn find_endpoint_staggered(id: iroh.base.EndpointId, origin: str, delays_ms:
             // Cancelled means that another call has succeeded, so this answer goes nowhere.
             std.tasks.sleep(std.time.millis(waits[i].to_i64())) catch { std.tasks.Cancelled {} => return Result<EndpointInfo, LookupError>.Err(.Dns(.TimedOut)) }
         }
-        try find_endpoint(id, origin, iroh.net.after_ms(timeout_ms))
+        try find_endpoint(id, origin, hex2f_iroh.net.after_ms(timeout_ms))
     }
     match move won {
         .Ok(info) => info

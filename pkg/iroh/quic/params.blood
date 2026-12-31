@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Transport parameters: what each side tells the other about itself inside the TLS handshake.
 

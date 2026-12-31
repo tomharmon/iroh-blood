@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // How fast a path may send: round-trip estimation, congestion control, pacing and MTU discovery.
 // Every time in this package is a count of microseconds on a monotonic clock.

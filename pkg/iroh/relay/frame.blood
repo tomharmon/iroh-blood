@@ -1,6 +1,6 @@
 /// Relays: servers that every endpoint can reach, and that pass datagrams between endpoints which
 /// cannot reach each other yet.
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // The frames of the relay protocol. Each travels as one binary websocket message.
 
@@ -72,9 +72,9 @@ pub enum Status {
 /// What a relay tells a client.
 @derive(Eq)
 pub enum FromRelay {
-    Datagrams { from: iroh.base.EndpointId, datagrams: Datagrams }
+    Datagrams { from: hex2f_iroh.base.EndpointId, datagrams: Datagrams }
     /// An endpoint that we sent to has left the relay.
-    Gone(iroh.base.EndpointId)
+    Gone(hex2f_iroh.base.EndpointId)
     Status(Status)
     /// The relay restarts: wait so long before connecting again, and keep trying for so long.
     Restarting { wait_ms: u32, try_for_ms: u32 }
@@ -87,7 +87,7 @@ pub enum FromRelay {
 /// What a client tells a relay.
 @derive(Eq)
 pub enum ToRelay {
-    Datagrams { to: iroh.base.EndpointId, datagrams: Datagrams }
+    Datagrams { to: hex2f_iroh.base.EndpointId, datagrams: Datagrams }
     Ping([u8; 8])
     Pong([u8; 8])
 }
@@ -107,7 +107,7 @@ priv const PROBLEM: u8 = 11
 priv const RESTARTING: u8 = 12
 priv const STATUS: u8 = 13
 
-priv fn push_datagrams(mut out: std.bytes.Bytes, single: u8, batch: u8, peer: iroh.base.EndpointId, d: Datagrams) {
+priv fn push_datagrams(mut out: std.bytes.Bytes, single: u8, batch: u8, peer: hex2f_iroh.base.EndpointId, d: Datagrams) {
     out.push_byte(if d.segment == 0 { single } else { batch })
     out.push_bytes(peer.to_bytes())
     out.push_byte(d.ecn)
@@ -115,10 +115,10 @@ priv fn push_datagrams(mut out: std.bytes.Bytes, single: u8, batch: u8, peer: ir
     out.push_bytes(d.bytes)
 }
 
-priv fn read_datagrams(body: [u8], is_batch: bool) -> (iroh.base.EndpointId, Datagrams) fails { BadFrame } {
+priv fn read_datagrams(body: [u8], is_batch: bool) -> (hex2f_iroh.base.EndpointId, Datagrams) fails { BadFrame } {
     let head: u64 = if is_batch { 35 } else { 33 }
     if body.len() < head { fail BadFrame {} }
-    let peer = iroh.base.EndpointId.from_bytes(body[0..32]) catch { _ => fail BadFrame {} }
+    let peer = hex2f_iroh.base.EndpointId.from_bytes(body[0..32]) catch { _ => fail BadFrame {} }
     let segment: u16 = if is_batch { std.bytes.load_u16_be(body, 33) } else { 0 }
     // The two low bits are all there is to the field.
     let ecn = body[32] & 3
@@ -200,7 +200,7 @@ pub fn FromRelay.decode(frame: [u8], version: Version) -> FromRelay fails { BadF
             let (from, datagrams) = read_datagrams(body, frame[0] == FROM_RELAY_BATCH)?
             .Datagrams { from, datagrams }
         }
-        GONE => .Gone(iroh.base.EndpointId.from_bytes(body) catch { _ => fail BadFrame {} })
+        GONE => .Gone(hex2f_iroh.base.EndpointId.from_bytes(body) catch { _ => fail BadFrame {} })
         PING => .Ping(eight(body)?)
         PONG => .Pong(eight(body)?)
         PROBLEM if version == .V1 => .Problem(std.text.from_utf8_slice(body) catch { std.Malformed { .. } => fail BadFrame {} })

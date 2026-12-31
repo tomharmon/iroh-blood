@@ -4,8 +4,8 @@ namespace examples.home_relay
 //
 //     blood run examples.home_relay.main -- [RELAY_URL]...
 
-fn watch(e: iroh.Endpoint) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
-    let known: Option<iroh.RelayView> = .None
+fn watch(e: hex2f_iroh.Endpoint) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+    let known: Option<hex2f_iroh.RelayView> = .None
     while (e.home_relay_change(known) ?? .None) is .Some(now) {
         match now.status {
             .Connecting => examples.say("${now.url}: connecting")
@@ -19,19 +19,19 @@ fn watch(e: iroh.Endpoint) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 fails { iroh.BindError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
-        let relays: Vec<iroh.relay.RelayConfig> = []
+pub fn main() -> u8 fails { hex2f_iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
+        let relays: Vec<hex2f_iroh.relay.RelayConfig> = []
         for word in std.os.args() {
-            let .Ok(url) = try iroh.base.RelayUrl.parse(word) else {
+            let .Ok(url) = try hex2f_iroh.base.RelayUrl.parse(word) else {
                 examples.say("$word is no relay URL")
                 return 2
             }
-            relays.push(iroh.relay.RelayConfig.new(url))
+            relays.push(hex2f_iroh.relay.RelayConfig.new(url))
         }
-        let mode: iroh.RelayMode = if relays.is_empty() { .Default } else { .Only(iroh.relay.RelayMap.of(relays)) }
-        iroh.run() {
-            let e = iroh.Endpoint.bind(iroh.Options { relays: mode, ..iroh.direct_options() })?
+        let mode: hex2f_iroh.RelayMode = if relays.is_empty() { .Default } else { .Only(hex2f_iroh.relay.RelayMap.of(relays)) }
+        hex2f_iroh.run() {
+            let e = hex2f_iroh.Endpoint.bind(hex2f_iroh.Options { relays: mode, ..hex2f_iroh.direct_options() })?
             scope {
                 let watching = fork { watch(e) }
                 defer watching.join_ok()

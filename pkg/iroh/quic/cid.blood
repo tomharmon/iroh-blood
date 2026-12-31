@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 pub const MAX_CID_LEN: u64 = 20
 

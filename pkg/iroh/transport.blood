@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Transports of the application's own, besides UDP and relays: Bluetooth, Tor, or a wire in a test.
 //
@@ -29,7 +29,7 @@ pub fn Endpoint.transport(e: Endpoint, number: u64) -> Option<Transport> needs {
 pub fn Transport.set_addrs(t: Transport, addrs: Vec<Vec<u8>>) needs { Iroh } {
     Iroh.with { mut s =>
         let _ = s.on_node(t.endpoint.number) { mut n, _ =>
-            let new = addrs.map { a => iroh.base.CustomAddr { transport: t.number, data: a.clone() } }
+            let new = addrs.map { a => hex2f_iroh.base.CustomAddr { transport: t.number, data: a.clone() } }
             if (n.custom_addrs.lookup(t.number) ?? []) == new { return }
             n.custom_addrs.insert(t.number, new)
             n.address_changed()
@@ -43,7 +43,7 @@ pub fn Transport.deliver(t: Transport, datagrams: Vec<(Vec<u8>, Vec<u8>)>) needs
     Iroh.with { mut s =>
         let .Some(key) = s.key(t.endpoint.number) else { return }
         let _ = s.stir(t.endpoint.number) { mut n, now =>
-            for d in datagrams { n.receive(now, .Custom(iroh.base.CustomAddr { transport: t.number, data: d.0.clone() }), d.1, key) }
+            for d in datagrams { n.receive(now, .Custom(hex2f_iroh.base.CustomAddr { transport: t.number, data: d.0.clone() }), d.1, key) }
         }
         key.wipe()
     }

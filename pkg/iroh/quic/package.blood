@@ -1,8 +1,8 @@
 Package {
-    name: "iroh.quic"
+    name: "hex2f_iroh.quic"
     version: "0.1.0"
     // Only because `iroh.base` can make keys. Nothing here asks for anything: time and randomness come
     // in as arguments.
     caps: [.Random]
-    deps: [Dep { name: "iroh.base", caps: [.Random] }]
+    deps: [Dep { name: "hex2f_iroh.base", caps: [.Random] }]
 }

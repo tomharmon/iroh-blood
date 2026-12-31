@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 test "a seed yields the public key RFC 8032 lists for it" {
     let key = SecretKey.parse("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?

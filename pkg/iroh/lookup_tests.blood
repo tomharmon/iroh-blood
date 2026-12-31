@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Lookups against servers on this machine.
 
@@ -15,7 +15,7 @@ fn serve_packets(listener: std.os.Fd, store: std.sync.Shared<std.sync.Mutex<Map<
         match move try std.sys.Net.accept_nonblocking(listener) {
             .Err(_) => {}
             .Ok(fd) => {
-                let stream = iroh.net.Stream.plain(move fd)?
+                let stream = hex2f_iroh.net.Stream.plain(move fd)?
                 let done = try answer(move stream, store)
                 if done is .Err(_) { let _ = dbg("a request went wrong") }
             }
@@ -23,17 +23,17 @@ fn serve_packets(listener: std.os.Fd, store: std.sync.Shared<std.sync.Mutex<Map<
     }
 }
 
-fn answer(move s: iroh.net.Stream, store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>)
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError }
+fn answer(move s: hex2f_iroh.net.Stream, store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
-    let deadline = iroh.net.after_ms(3_000)
+    let deadline = hex2f_iroh.net.after_ms(3_000)
     let got = std.bytes.Bytes.new()
     let stream = move s
     let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
     let body: Vec<u8> = []
     loop {
         stream = stream.receive_some(mut got, deadline)?
-        let head = iroh.net.HttpHead.read(got) catch { iroh.net.BadHttp {} => .None }
+        let head = hex2f_iroh.net.HttpHead.read(got) catch { hex2f_iroh.net.BadHttp {} => .None }
         let .Some(h) = head else { continue }
         let words = h.line.split(" ")
         let size = std.num.parse_u64(h.field("content-length") ?? "0") ?? 0
@@ -57,7 +57,7 @@ fn answer(move s: iroh.net.Stream, store: std.sync.Shared<std.sync.Mutex<Map<str
 }
 
 test "an endpoint is found by what it publishes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let store = std.sync.Shared.new_mutex(Map.new<str, Vec<u8>>())
@@ -69,19 +69,19 @@ test "an endpoint is found by what it publishes" {
             defer serving.join_ok()
             defer token.cancel()
             let direct = PkarrClient { url: url.clone() }
-            let relay = iroh.base.RelayUrl.parse("https://relay.test")?
-            let key = iroh.base.SecretKey.from_bytes([8; 32])
-            let mine = iroh.dns.EndpointInfo.new(key.public())
+            let relay = hex2f_iroh.base.RelayUrl.parse("https://relay.test")?
+            let key = hex2f_iroh.base.SecretKey.from_bytes([8; 32])
+            let mine = hex2f_iroh.dns.EndpointInfo.new(key.public())
             mine.add(.Relay(relay))
             let signed = try mine.sign(key, 5, 30)
             key.wipe()
             assert (try direct.resolve(mine.id)) is .Err(.NotFound)
             direct.publish(signed?)?
-            assert iroh.dns.EndpointInfo.from_packet(direct.resolve(mine.id)?)? == mine
+            assert hex2f_iroh.dns.EndpointInfo.from_packet(direct.resolve(mine.id)?)? == mine
             assert (try PkarrClient { url: "nowhere" }.resolve(mine.id)) is .Err(.BadUrl)
             run() {
                 let lookups: Vec<Lookup> = [.Pkarr(PkarrOptions { url: url.clone(), filter: .All })]
-                let server = Endpoint.bind(Options { lookups: lookups.clone(), user_data: .Some(iroh.dns.UserData.new("hi")?), ..loopback_options("echo") })?
+                let server = Endpoint.bind(Options { lookups: lookups.clone(), user_data: .Some(hex2f_iroh.dns.UserData.new("hi")?), ..loopback_options("echo") })?
                 let client = Endpoint.bind(Options { lookups, ..loopback_options("none") })?
                 scope {
                     let accepting = fork { server.serve { c => echo(c) } }
@@ -94,9 +94,9 @@ test "an endpoint is found by what it publishes" {
                         let _ = doze(client.number, 20)
                     }
                     assert found.len() == 1 && found[0].source == "pkarr" && found[0].updated_at.is_some()
-                    assert found[0].info.addrs().to_vec() == [iroh.base.TransportAddr.Ip(server.bound_addrs()[0])].to_vec()
-                    assert std.text.show(found[0].info.user_data ?? iroh.dns.UserData.new("")?) == "hi"
-                    let c = client.connect(iroh.base.EndpointAddr.new(server.id()), b"echo")?
+                    assert found[0].info.addrs().to_vec() == [hex2f_iroh.base.TransportAddr.Ip(server.bound_addrs()[0])].to_vec()
+                    assert std.text.show(found[0].info.user_data ?? hex2f_iroh.dns.UserData.new("")?) == "hi"
+                    let c = client.connect(hex2f_iroh.base.EndpointAddr.new(server.id()), b"echo")?
                     assert c.remote_id() == .Some(server.id())
                 }
             }
@@ -105,14 +105,14 @@ test "an endpoint is found by what it publishes" {
 }
 
 test "what the application remembers is enough to connect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(loopback_options("echo"))?
             let client = Endpoint.bind(loopback_options("none"))?
-            let by_name = iroh.base.EndpointAddr.new(server.id())
+            let by_name = hex2f_iroh.base.EndpointAddr.new(server.id())
             let blind = try client.connect(by_name, b"echo")
             assert blind is .Err(.NoAddress(.NoLookup))
-            client.remember(iroh.dns.EndpointInfo.from_addr(local_addr(server)))
+            client.remember(hex2f_iroh.dns.EndpointInfo.from_addr(local_addr(server)))
             assert client.recall(server.id()).is_some()
             scope {
                 let accepting = fork { server.serve { c => echo(c) } }
@@ -122,10 +122,10 @@ test "what the application remembers is enough to connect" {
                 assert c.remote_id() == .Some(server.id())
             }
             assert client.forget(server.id()) && !client.forget(server.id())
-            let stranger = iroh.base.SecretKey.from_bytes([9; 32])
+            let stranger = hex2f_iroh.base.SecretKey.from_bytes([9; 32])
             let nobody = stranger.public()
             stranger.wipe()
-            let lost = try client.connect(iroh.base.EndpointAddr.new(nobody), b"echo")
+            let lost = try client.connect(hex2f_iroh.base.EndpointAddr.new(nobody), b"echo")
             assert lost is .Err(.NoAddress(.NotFound(_)))
         }
     }

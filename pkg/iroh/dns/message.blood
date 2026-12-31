@@ -1,6 +1,6 @@
 /// How iroh finds endpoints by name: DNS queries, and the signed packets ("pkarr") through which an
 /// endpoint publishes where it can be reached.
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 /// Bytes that are not a DNS message.
 @derive(Copy, Eq, Show)

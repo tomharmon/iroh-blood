@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // All of an endpoint's connections behind one door. Like `Connection` it performs no I/O: it sorts
 // incoming datagrams, keeps the connections' timers, and says what to send next.
@@ -94,7 +94,7 @@ pub struct Endpoint {
     priv last_reset: u64
     priv remembered_servers: u64
     priv max_waiting: u64
-    priv keepsakes: std.OrderedMap<iroh.base.EndpointId, Keepsakes>
+    priv keepsakes: std.OrderedMap<hex2f_iroh.base.EndpointId, Keepsakes>
     priv events: Vec<EndpointEvent>
 }
 
@@ -204,7 +204,7 @@ pub fn Endpoint.connect(mut e: Endpoint, now: u64, to: Route, server: Whom, alpn
 }
 
 /// Lets a connection go on whose `Event.Judge` showed a good proof.
-pub fn Endpoint.approve(mut e: Endpoint, now: u64, id: ConnId, key: iroh.base.SecretKey) {
+pub fn Endpoint.approve(mut e: Endpoint, now: u64, id: ConnId, key: hex2f_iroh.base.SecretKey) {
     let .Some(i) = e.connections.index_of_opt(id.raw) else { return }
     let vault = std.mem.replace(mut e.vault, TicketVault.new([0; 32]))
     e.connections.with_value_mut(i) { mut c => c.approve(now, key, mut vault) }
@@ -221,7 +221,7 @@ priv fn Endpoint.adopt(mut e: Endpoint, move c: Connection) -> ConnId {
 }
 
 /// Keeps what helps the next connection to the same server.
-priv fn Endpoint.keep(mut e: Endpoint, server: iroh.base.EndpointId, ticket: Option<Ticket>, token: Option<Vec<u8>>) {
+priv fn Endpoint.keep(mut e: Endpoint, server: hex2f_iroh.base.EndpointId, ticket: Option<Ticket>, token: Option<Vec<u8>>) {
     let kept = e.keepsakes.remove(server) ?? Keepsakes { tickets: [], token: [] }
     if ticket is .Some(t) {
         if kept.tickets.len() >= TICKETS_PER_SERVER { let _ = kept.tickets.try_remove(0) }
@@ -238,7 +238,7 @@ priv fn Endpoint.keep(mut e: Endpoint, server: iroh.base.EndpointId, ticket: Opt
 // Servers.
 
 /// Takes a waiting client in, with `config` in place of the endpoint's own if given.
-pub fn Endpoint.accept(mut e: Endpoint, now: u64, id: u64, config: Option<QuicConfig>, key: iroh.base.SecretKey) -> Option<ConnId> {
+pub fn Endpoint.accept(mut e: Endpoint, now: u64, id: u64, config: Option<QuicConfig>, key: hex2f_iroh.base.SecretKey) -> Option<ConnId> {
     let .Some(w) = e.forget_waiting(id) else { return .None }
     let c = Connection.server(now, Answer {
         config: config ?? e.config.clone(), from: w.from, alpns: e.alpns.clone(), dcid: w.dcid, peer_cid: w.scid
@@ -300,7 +300,7 @@ priv fn Endpoint.reject(mut e: Endpoint, to: Route, dcid: Cid, scid: Cid, code: 
 // Datagrams and time.
 
 /// Takes in a datagram that arrived from `from`.
-pub fn Endpoint.receive(mut e: Endpoint, now: u64, from: Route, datagram: [u8], key: iroh.base.SecretKey) {
+pub fn Endpoint.receive(mut e: Endpoint, now: u64, from: Route, datagram: [u8], key: hex2f_iroh.base.SecretKey) {
     let head = read_head(datagram, 0) catch {
         BadHeader.Malformed => return
         BadHeader.UnsupportedVersion { dcid, scid, version } => {
@@ -428,7 +428,7 @@ priv fn Endpoint.collect(mut e: Endpoint, now: u64, id: u64) {
     let .Some(i) = e.connections.index_of_opt(id) else { return }
     let events: Vec<Event> = []
     let notes: Vec<RouteNote> = []
-    let peer: Option<iroh.base.EndpointId> = .None
+    let peer: Option<hex2f_iroh.base.EndpointId> = .None
     let is_server = false
     let from: Option<Route> = .None
     e.connections.with_value_mut(i) { mut c =>

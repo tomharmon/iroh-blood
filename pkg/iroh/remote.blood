@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // What we know about reaching one other endpoint.
 
@@ -20,30 +20,30 @@ priv const MAX_DIRECT_WAYS: u64 = 30
 priv const MAX_CLOSED_WAYS: u64 = 10
 
 /// The addresses of one endpoint, in the order we learned them.
-struct Ways { known: std.OrderedMap<iroh.base.TransportAddr, WayState> }
+struct Ways { known: std.OrderedMap<hex2f_iroh.base.TransportAddr, WayState> }
 
 fn Ways.new() -> Ways { Ways { known: std.OrderedMap.new() } }
 
 fn Ways.is_empty(w: Ways) -> bool { w.known.is_empty() }
 
-fn Ways.addrs(w: Ways) -> Vec<iroh.base.TransportAddr> { w.known.keys() }
+fn Ways.addrs(w: Ways) -> Vec<hex2f_iroh.base.TransportAddr> { w.known.keys() }
 
-fn Ways.state(w: Ways, addr: iroh.base.TransportAddr) -> Option<WayState> { w.known.get_cloned(addr) }
+fn Ways.state(w: Ways, addr: hex2f_iroh.base.TransportAddr) -> Option<WayState> { w.known.get_cloned(addr) }
 
 /// Records an address without disturbing what is known about it.
-fn Ways.learn(mut w: Ways, addr: iroh.base.TransportAddr) {
+fn Ways.learn(mut w: Ways, addr: hex2f_iroh.base.TransportAddr) {
     if w.known.contains(addr) { return }
     w.known.insert(addr.clone(), .Untried)
     w.weed()
 }
 
-fn Ways.opened(mut w: Ways, addr: iroh.base.TransportAddr) {
+fn Ways.opened(mut w: Ways, addr: hex2f_iroh.base.TransportAddr) {
     w.known.insert(addr.clone(), .Open)
     w.weed()
 }
 
 /// Notes that no connection uses the address any more, or that an attempt to do so failed.
-fn Ways.gave_up(mut w: Ways, now: u64, addr: iroh.base.TransportAddr) {
+fn Ways.gave_up(mut w: Ways, now: u64, addr: hex2f_iroh.base.TransportAddr) {
     let next: WayState = match w.state(addr) {
         .Some(.Open) | .Some(.Closed(_)) => .Closed(now)
         _ => .Unusable
@@ -54,8 +54,8 @@ fn Ways.gave_up(mut w: Ways, now: u64, addr: iroh.base.TransportAddr) {
 
 /// Forgets the least promising addresses once there are too many. Relays always stay.
 fn Ways.weed(mut w: Ways) {
-    let failed: Vec<iroh.base.TransportAddr> = []
-    let closed: Vec<(u64, iroh.base.TransportAddr)> = []
+    let failed: Vec<hex2f_iroh.base.TransportAddr> = []
+    let closed: Vec<(u64, hex2f_iroh.base.TransportAddr)> = []
     let direct: u64 = 0
     w.known.for_each { addr, state =>
         if !addr.is_relay() {
@@ -77,7 +77,7 @@ fn Ways.weed(mut w: Ways) {
 
 /// An open path of some connection to an endpoint, as a path selector sees it.
 pub struct PathSample {
-    pub addr: iroh.base.TransportAddr
+    pub addr: hex2f_iroh.base.TransportAddr
     /// Smoothed round-trip time in microseconds.
     pub rtt: u64
 }
@@ -106,7 +106,7 @@ pub struct PathPolicy {
 
 priv fn no_biases() -> Map<u64, Bias> { Map.new() }
 
-fn PathPolicy.bias(p: PathPolicy, addr: iroh.base.TransportAddr) -> Bias {
+fn PathPolicy.bias(p: PathPolicy, addr: hex2f_iroh.base.TransportAddr) -> Bias {
     match addr {
         .Ip(ip) => if ip.is_v6() { p.v6 } else { p.v4 }
         .Relay(_) => p.relay
@@ -115,10 +115,10 @@ fn PathPolicy.bias(p: PathPolicy, addr: iroh.base.TransportAddr) -> Bias {
 }
 
 /// The path to use, given the one in use and all that are open.
-pub fn PathPolicy.choose(p: PathPolicy, current: Option<iroh.base.TransportAddr>, paths: [PathSample]) -> Option<iroh.base.TransportAddr> {
+pub fn PathPolicy.choose(p: PathPolicy, current: Option<hex2f_iroh.base.TransportAddr>, paths: [PathSample]) -> Option<hex2f_iroh.base.TransportAddr> {
     let most = std.num.max(std.num.max(p.v4.head_start, p.v6.head_start), p.relay.head_start)
     p.custom.for_each { _, b => most = std.num.max(most, b.head_start) }
-    let best: Option<iroh.base.TransportAddr> = .None
+    let best: Option<hex2f_iroh.base.TransportAddr> = .None
     let best_score: (bool, u64) = (true, std.u64.MAX)
     let current_score: Option<(bool, u64)> = .None
     for s in paths {

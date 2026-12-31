@@ -1,6 +1,6 @@
 /// Sockets for the parts of iroh that speak more than QUIC: byte streams over TCP or TLS that never
 /// outstay a deadline, and datagram sockets.
-namespace iroh.net
+namespace hex2f_iroh.net
 
 /// Nanoseconds on the clock that waits and deadlines here use.
 pub fn now_ns() -> u64 { std.sync.wait_clock_ns() }

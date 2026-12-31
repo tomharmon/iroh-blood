@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// An endpoint of ours: an identity, and connections to others.
 ///
@@ -7,12 +7,12 @@ namespace iroh
 @derive(Copy, Eq, Hash)
 pub struct Endpoint {
     priv number: u64
-    priv id: iroh.base.EndpointId
+    priv id: hex2f_iroh.base.EndpointId
 }
 
 /// Sets up an endpoint with a new identity.
 pub fn Endpoint.bind(options: Options) -> Endpoint needs { Iroh, std.sys.Net, std.sys.Random } fails { BindError } {
-    let key = iroh.base.SecretKey.generate() catch { std.os.Errno { .. } => fail .NoRandomness }
+    let key = hex2f_iroh.base.SecretKey.generate() catch { std.os.Errno { .. } => fail .NoRandomness }
     let made = try Endpoint.bind_as(key, options)
     key.wipe()
     match move made {
@@ -22,7 +22,7 @@ pub fn Endpoint.bind(options: Options) -> Endpoint needs { Iroh, std.sys.Net, st
 }
 
 /// Sets up an endpoint with the identity `key`.
-pub fn Endpoint.bind_as(key: iroh.base.SecretKey, options: Options) -> Endpoint
+pub fn Endpoint.bind_as(key: hex2f_iroh.base.SecretKey, options: Options) -> Endpoint
     needs { Iroh, std.sys.Net, std.sys.Random } fails { BindError }
 {
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .NoRandomness }
@@ -54,14 +54,14 @@ pub fn Endpoint.bind_as(key: iroh.base.SecretKey, options: Options) -> Endpoint
 }
 
 /// Its public identity, by which others connect to it.
-pub fn Endpoint.id(e: Endpoint) -> iroh.base.EndpointId { e.id }
+pub fn Endpoint.id(e: Endpoint) -> hex2f_iroh.base.EndpointId { e.id }
 
 /// A copy of the key it proves that identity with; wipe it after use. `.None` once the endpoint is
 /// closed.
-pub fn Endpoint.secret_key(e: Endpoint) -> Option<iroh.base.SecretKey> needs { Iroh } {
-    let found = Vec.new_linear<iroh.base.SecretKey>()
+pub fn Endpoint.secret_key(e: Endpoint) -> Option<hex2f_iroh.base.SecretKey> needs { Iroh } {
+    let found = Vec.new_linear<hex2f_iroh.base.SecretKey>()
     Iroh.with { mut s => if s.key(e.number) is .Some(k) { found.push_linear(move k) } }
-    let out: Option<iroh.base.SecretKey> = match move try found.pop_linear() {
+    let out: Option<hex2f_iroh.base.SecretKey> = match move try found.pop_linear() {
         .Ok(k) => .Some(move k)
         .Err(_) => .None
     }
@@ -72,18 +72,18 @@ pub fn Endpoint.secret_key(e: Endpoint) -> Option<iroh.base.SecretKey> needs { I
 /// How others can reach it right now. After `bind` those are the addresses of this machine; by which
 /// relay, and as what the Internet sees us, takes a moment to find out: see `wait_online` and
 /// `addr_change`.
-pub fn Endpoint.addr(e: Endpoint) -> iroh.base.EndpointAddr needs { Iroh } {
-    let out = iroh.base.EndpointAddr.new(e.id)
+pub fn Endpoint.addr(e: Endpoint) -> hex2f_iroh.base.EndpointAddr needs { Iroh } {
+    let out = hex2f_iroh.base.EndpointAddr.new(e.id)
     Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.addr() } }
     out
 }
 
 /// Waits until its address is another than `known`, and answers that. `.None` if the endpoint closes
 /// first.
-pub fn Endpoint.addr_change(e: Endpoint, known: iroh.base.EndpointAddr) -> Option<iroh.base.EndpointAddr>
+pub fn Endpoint.addr_change(e: Endpoint, known: hex2f_iroh.base.EndpointAddr) -> Option<hex2f_iroh.base.EndpointAddr>
     needs { Iroh, std.sys.Poll } fails { Interrupted }
 {
-    let out: Option<iroh.base.EndpointAddr> = .None
+    let out: Option<hex2f_iroh.base.EndpointAddr> = .None
     let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
         let .Some(n) = s.nodes.get_view(e.number) else { return true }
         let now = n.addr()
@@ -95,8 +95,8 @@ pub fn Endpoint.addr_change(e: Endpoint, known: iroh.base.EndpointAddr) -> Optio
 }
 
 /// The addresses its sockets are bound to.
-pub fn Endpoint.bound_addrs(e: Endpoint) -> Vec<iroh.base.IpPort> needs { Iroh } {
-    let out: Vec<iroh.base.IpPort> = []
+pub fn Endpoint.bound_addrs(e: Endpoint) -> Vec<hex2f_iroh.base.IpPort> needs { Iroh } {
+    let out: Vec<hex2f_iroh.base.IpPort> = []
     Iroh.with { mut s => if s.seats.get_view(e.number) is .Some(seat) { out = seat.bound.clone() } }
     out
 }
@@ -134,15 +134,15 @@ pub fn Endpoint.wait_closed(e: Endpoint) needs { Iroh, std.sys.Poll } fails { In
 
 /// What is known about another endpoint.
 pub struct Acquaintance {
-    pub id: iroh.base.EndpointId
+    pub id: hex2f_iroh.base.EndpointId
     /// Its addresses, and whether each is in use by some connection.
-    pub addrs: Vec<(iroh.base.TransportAddr, bool)>
+    pub addrs: Vec<(hex2f_iroh.base.TransportAddr, bool)>
     /// The address we currently send to.
-    pub selected: Option<iroh.base.TransportAddr>
+    pub selected: Option<hex2f_iroh.base.TransportAddr>
 }
 
 /// What we know about an endpoint that we have, or lately had, dealings with.
-pub fn Endpoint.acquaintance(e: Endpoint, id: iroh.base.EndpointId) -> Option<Acquaintance> needs { Iroh } {
+pub fn Endpoint.acquaintance(e: Endpoint, id: hex2f_iroh.base.EndpointId) -> Option<Acquaintance> needs { Iroh } {
     let out: Option<Acquaintance> = .None
     Iroh.with { mut s => if s.nodes.get_view(e.number) is .Some(n) { out = n.acquaintance(id) } }
     out
@@ -152,7 +152,7 @@ pub struct ConnectOptions {
     /// The protocols to offer, best first. The other side picks one.
     pub alpns: Vec<Vec<u8>>
     /// In place of the endpoint's own settings.
-    pub quic: Option<iroh.quic.QuicConfig> = .None
+    pub quic: Option<hex2f_iroh.quic.QuicConfig> = .None
 }
 
 @derive(Eq)
@@ -166,7 +166,7 @@ pub enum ConnectError {
     /// The hooks did not want it.
     Rejected
     NoAddress(LookupFailure)
-    Failed(iroh.quic.CloseReason)
+    Failed(hex2f_iroh.quic.CloseReason)
     Interrupted
 }
 
@@ -186,14 +186,14 @@ impl Show for ConnectError {
 
 /// Connects to another endpoint to speak the protocol `alpn`. Its identity is enough if address lookup
 /// can find it; any addresses given are tried as well.
-pub fn Endpoint.connect(e: Endpoint, to: iroh.base.EndpointAddr, alpn: [u8]) -> Connection
+pub fn Endpoint.connect(e: Endpoint, to: hex2f_iroh.base.EndpointAddr, alpn: [u8]) -> Connection
     needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError }
 {
     e.dial(to, ConnectOptions { alpns: [alpn.to_vec()] })?.wait()?
 }
 
 /// Starts connecting. `wait` for the connection, or use it `early`.
-pub fn Endpoint.dial(e: Endpoint, to: iroh.base.EndpointAddr, how: ConnectOptions) -> Dialing
+pub fn Endpoint.dial(e: Endpoint, to: hex2f_iroh.base.EndpointAddr, how: ConnectOptions) -> Dialing
     needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError }
 {
     if how.alpns.is_empty() || how.alpns.any({ a => a.is_empty() }) { fail .NoProtocol }
@@ -203,7 +203,7 @@ pub fn Endpoint.dial(e: Endpoint, to: iroh.base.EndpointAddr, how: ConnectOption
     Iroh.with { mut s => is_open = s.on_node(e.number) { mut n, now => if !n.is_closing { n.seek(now, to) } } }
     if !is_open { fail .EndpointClosed }
     let failure: Option<ConnectError> = .None
-    let conn: Option<iroh.quic.ConnId> = .None
+    let conn: Option<hex2f_iroh.quic.ConnId> = .None
     let _ = wait_until(e.number, .Remote(to.id), .None) { mut s =>
         failure = .Some(.EndpointClosed)
         let settled = true
@@ -217,7 +217,7 @@ pub fn Endpoint.dial(e: Endpoint, to: iroh.base.EndpointAddr, how: ConnectOption
                 .Lost(why) => { failure = .Some(.NoAddress(why.clone())) }
                 .Reachable => {
                     failure = .None
-                    let quic: Option<iroh.quic.QuicConfig> = if how.quic is .Some(q) { .Some(sane(q)) } else { .None }
+                    let quic: Option<hex2f_iroh.quic.QuicConfig> = if how.quic is .Some(q) { .Some(sane(q)) } else { .None }
                     conn = .Some(n.dial(now, to.id, how.alpns, quic))
                 }
             }
@@ -287,9 +287,9 @@ pub struct Incoming {
 
 /// What a connection attempt says about itself. None of it is proven yet.
 pub struct Visitor {
-    pub from: iroh.base.TransportAddr
+    pub from: hex2f_iroh.base.TransportAddr
     /// The endpoint that a relay says this is, if it came by relay.
-    pub relayed_id: Option<iroh.base.EndpointId>
+    pub relayed_id: Option<hex2f_iroh.base.EndpointId>
     /// They have shown that they receive what we send to `from`.
     pub is_validated: bool
     /// The protocols they offer, if known by now.
@@ -307,11 +307,11 @@ pub fn Incoming.visitor(i: Incoming) -> Option<Visitor> needs { Iroh } {
 pub fn Incoming.accept(i: Incoming) -> Connection needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError } { i.start(.None)?.wait()? }
 
 /// Lets them in, with `quic` in place of the endpoint's own settings if given.
-pub fn Incoming.start(i: Incoming, quic: Option<iroh.quic.QuicConfig>) -> Accepting needs { Iroh } fails { ConnectError } {
-    let conn: Option<iroh.quic.ConnId> = .None
+pub fn Incoming.start(i: Incoming, quic: Option<hex2f_iroh.quic.QuicConfig>) -> Accepting needs { Iroh } fails { ConnectError } {
+    let conn: Option<hex2f_iroh.quic.ConnId> = .None
     Iroh.with { mut s =>
         let .Some(key) = s.key(i.endpoint.number) else { return }
-        let how: Option<iroh.quic.QuicConfig> = if quic is .Some(q) { .Some(sane(q)) } else { .None }
+        let how: Option<hex2f_iroh.quic.QuicConfig> = if quic is .Some(q) { .Some(sane(q)) } else { .None }
         let _ = s.stir(i.endpoint.number) { mut n, now => conn = n.quic.accept(now, i.id, how, key) }
         key.wipe()
     }

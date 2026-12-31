@@ -1,18 +1,18 @@
-namespace iroh.sockets_tests
+namespace hex2f_iroh.sockets_tests
 
 // Real sockets on this machine, with whatever the system does to move many datagrams at a time.
 
-priv fn one_socket() -> iroh.Sockets needs { std.sys.Net } fails { iroh.BindError } {
-    iroh.open_sockets([iroh.Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }])?
+priv fn one_socket() -> hex2f_iroh.Sockets needs { std.sys.Net } fails { hex2f_iroh.BindError } {
+    hex2f_iroh.open_sockets([hex2f_iroh.Bind { addr: hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }])?
 }
 
 /// A datagram of `len` bytes that all say `n`.
 priv fn datagram(n: u64, len: u64) -> Vec<u8> { Vec.filled(len, n.to_u8()) }
 
 /// Receives until nothing has come for a while: the number and the length of each datagram.
-priv fn drain(s: iroh.Sockets, from: iroh.base.IpPort) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Clock } {
+priv fn drain(s: hex2f_iroh.Sockets, from: hex2f_iroh.base.IpPort) -> Vec<(u64, u64)> needs { std.sys.Net, std.sys.Clock } {
     let out: Vec<(u64, u64)> = []
-    let arrived = iroh.Arrivals.new()
+    let arrived = hex2f_iroh.Arrivals.new()
     let quiet: u64 = 0
     while quiet < 20 {
         s.receive(mut arrived, 64)
@@ -43,7 +43,7 @@ test "datagrams that leave together arrive as they were, and in order" {
 
         // Runs that end with a shorter one, with a longer one, with another address and at the limit.
         let sizes: Vec<u64> = [1200, 1200, 1200, 300, 300, 1200, 1, 1, 1452, 1452]
-        let sent: Vec<(iroh.base.IpPort, Vec<u8>)> = []
+        let sent: Vec<(hex2f_iroh.base.IpPort, Vec<u8>)> = []
         let for_b: Vec<(u64, u64)> = []
         let for_c: Vec<(u64, u64)> = []
         for i in 0..sizes.len() {
@@ -67,14 +67,14 @@ test "datagrams that leave together arrive as they were, and in order" {
 
 test "empty datagrams are passed over" {
     provide { std.sys.Host } {
-        let a = iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
+        let a = hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
         defer a.close()
         let b = one_socket()?
         defer b.close()
         let to = b.addrs()[0].socket_addr()
         for _ in 0..3 { assert a.send(to, b"") }
         assert a.send(to, b"\x07\x07")
-        let from = iroh.base.IpPort.new(std.sys.SocketAddr.localhost(a.port()))
+        let from = hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.localhost(a.port()))
         assert drain(b, from) == [(7, 2)]
     }
 }

@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Streams and their flow control. This half of the engine knows nothing of packets: it takes in
 // frames, fills outgoing payloads, and is told which of its frames arrived or were lost.

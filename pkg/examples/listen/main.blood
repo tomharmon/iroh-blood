@@ -8,7 +8,7 @@ pub const ALPN: str = "n0/iroh/examples/magic/0"
 /// The same, but by datagrams, which may get lost.
 pub const ALPN_DATAGRAMS: str = "n0/iroh/examples/magic-unreliable/0"
 
-fn greet(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
+fn greet(c: hex2f_iroh.Connection) needs { hex2f_iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
     let .Some(id) = c.remote_id() else { return }
     examples.say("new connection from $id")
     if c.alpn() == std.bytes.of_str(ALPN_DATAGRAMS) {
@@ -28,12 +28,12 @@ fn greet(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, s
     examples.say("$id is gone")
 }
 
-pub fn main() fails { iroh.BindError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
-        iroh.run() {
+pub fn main() fails { hex2f_iroh.BindError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
+        hex2f_iroh.run() {
             let o = examples.setup(ALPN)
             o.alpns.push(std.bytes.of_str(ALPN_DATAGRAMS))
-            let e = iroh.Endpoint.bind(o)?
+            let e = hex2f_iroh.Endpoint.bind(o)?
             scope {
                 let serving = fork { e.serve { c => greet(c) } }
                 defer serving.join_ok()

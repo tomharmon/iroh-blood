@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // The TLS 1.3 vocabulary QUIC needs, and helpers for its length-prefixed structures.
 
@@ -196,7 +196,7 @@ priv fn parse_chain(body: [u8]) -> Vec<Vec<u8>> fails { TlsError } {
 }
 
 /// The public key inside a raw-public-key Certificate message body.
-priv fn parse_raw_key(body: [u8]) -> iroh.base.EndpointId fails { TlsError } {
+priv fn parse_raw_key(body: [u8]) -> hex2f_iroh.base.EndpointId fails { TlsError } {
     let r = std.bytes.Reader.new(body)
     let _ = take_vec8(mut r)?
     let list = take_vec24(mut r)?
@@ -211,7 +211,7 @@ priv fn parse_raw_key(body: [u8]) -> iroh.base.EndpointId fails { TlsError } {
     for i in 0..12 {
         if spki[i] != SPKI_PREFIX[i] { fail tls_error(ALERT_BAD_CERTIFICATE, "peer key is not ed25519") }
     }
-    iroh.base.EndpointId.from_bytes(spki.view_of()[12..44]) catch {
+    hex2f_iroh.base.EndpointId.from_bytes(spki.view_of()[12..44]) catch {
         e => fail tls_error(ALERT_BAD_CERTIFICATE, "peer key: $e")
     }
 }

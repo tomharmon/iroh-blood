@@ -1,15 +1,15 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 /// Made by iroh 1.7.0 with the secret key 0101..01.
 priv const FROM_RUST: str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c388c127d2db0dc93881bd30bd3d1a49df97ea8ee20a2b76e1971990de9b97721a9d7213eca16fd7f7a804f5e02afe4b33fb47e2beb43c93a3be1001ab864050f000663daad49441e000080000000000400000000055f69726f6834746b7271387a6d77623861336d396b313563737533713137716d6667716e703964736b627267397571317279647079787037717900001000010000001e001e1d72656c61793d68747470733a2f2f72656c61792e6578616d706c652e2fc00c001000010000001e001413616464723d3139322e302e322e373a34343333c00c001000010000001e001817616464723d5b323030313a6462383a3a375d3a34343333c00c001000010000001e00100f757365722d646174613d68656c6c6f"
 
 priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
 
-priv fn hello(id: iroh.base.EndpointId) -> EndpointInfo {
+priv fn hello(id: hex2f_iroh.base.EndpointId) -> EndpointInfo {
     let info = EndpointInfo.new(id)
-    if (try iroh.base.RelayUrl.parse("https://relay.example./")) is .Ok(url) { info.add(.Relay(url)) }
+    if (try hex2f_iroh.base.RelayUrl.parse("https://relay.example./")) is .Ok(url) { info.add(.Relay(url)) }
     for text in ["192.0.2.7:4433", "[2001:db8::7]:4433"] {
-        if (try iroh.base.IpPort.parse(text)) is .Ok(ip) { info.add(.Ip(ip)) }
+        if (try hex2f_iroh.base.IpPort.parse(text)) is .Ok(ip) { info.add(.Ip(ip)) }
     }
     info.user_data = (try UserData.new("hello")).ok()
     info
@@ -19,7 +19,7 @@ test "a packet signed by iroh in Rust reads back, and ours is the same to the by
     let raw = unhex(FROM_RUST)?
     let theirs = SignedPacket.from_bytes(raw)?
     let info = EndpointInfo.from_packet(theirs)?
-    let key = iroh.base.SecretKey.from_bytes([1; 32])
+    let key = hex2f_iroh.base.SecretKey.from_bytes([1; 32])
     let same_info = info == hello(key.public())
     let ours = try info.sign(key, theirs.timestamp(), 30)
     key.wipe()
@@ -40,7 +40,7 @@ test "altering any part of a packet voids it" {
 }
 
 test "the later packet supersedes the earlier" {
-    let key = iroh.base.SecretKey.from_bytes([3; 32])
+    let key = hex2f_iroh.base.SecretKey.from_bytes([3; 32])
     let info = hello(key.public())
     let old = try info.sign(key, 1, 30)
     let new = try info.sign(key, 2, 30)

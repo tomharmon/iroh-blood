@@ -13,26 +13,26 @@ priv const DENIED: u64 = 403
 
 /// Who has shown the right password.
 shareable service Guests {
-    fn admit(id: iroh.base.EndpointId)
-    fn has(id: iroh.base.EndpointId) -> bool
+    fn admit(id: hex2f_iroh.base.EndpointId)
+    fn has(id: hex2f_iroh.base.EndpointId) -> bool
 }
 
-layer Guests.Listed(list: std.sync.Shared<std.sync.Mutex<Set<iroh.base.EndpointId>>>): Guests {
-    fn admit(id: iroh.base.EndpointId) { list.with_mutex { mut l => { let _ = l.insert(id) } } }
-    fn has(id: iroh.base.EndpointId) -> bool { list.with_mutex { mut l => l.contains(id) } }
+layer Guests.Listed(list: std.sync.Shared<std.sync.Mutex<Set<hex2f_iroh.base.EndpointId>>>): Guests {
+    fn admit(id: hex2f_iroh.base.EndpointId) { list.with_mutex { mut l => { let _ = l.insert(id) } } }
+    fn has(id: hex2f_iroh.base.EndpointId) -> bool { list.with_mutex { mut l => l.contains(id) } }
 }
 
 /// Lets nobody have a connection who is not on the list, except to get there.
-layer iroh.Hooks.Bouncer(): iroh.Hooks needs { Guests, iroh.Iroh } {
-    fn after_handshake(c: iroh.Connection) -> Option<iroh.Rejection> {
+layer hex2f_iroh.Hooks.Bouncer(): hex2f_iroh.Hooks needs { Guests, hex2f_iroh.Iroh } {
+    fn after_handshake(c: hex2f_iroh.Connection) -> Option<hex2f_iroh.Rejection> {
         if c.is_client() || c.alpn() == std.bytes.of_str(AUTH) { return .None }
         if c.remote_id() is .Some(id) { if Guests.has(id) { return .None } }
-        .Some(iroh.Rejection { code: DENIED, reason: b"not authenticated".to_vec() })
+        .Some(hex2f_iroh.Rejection { code: DENIED, reason: b"not authenticated".to_vec() })
     }
 }
 
 /// The server's half: checks the password.
-fn check(c: iroh.Connection, password: str) needs { iroh.Iroh, Guests, std.sys.Poll } {
+fn check(c: hex2f_iroh.Connection, password: str) needs { hex2f_iroh.Iroh, Guests, std.sys.Poll } {
     let said: Vec<u8> = []
     if (try c.accept_uni()) is .Ok(r) { said = r.read_to_end(256) ?? [] }
     let .Some(id) = c.remote_id() else { return }
@@ -45,7 +45,7 @@ fn check(c: iroh.Connection, password: str) needs { iroh.Iroh, Guests, std.sys.P
 }
 
 /// The client's half: shows the password. The server answers by how it closes the connection.
-fn show_password(e: iroh.Endpoint, to: iroh.base.EndpointAddr, password: str) -> bool needs { iroh.Iroh, iroh.Hooks, std.sys.Poll } {
+fn show_password(e: hex2f_iroh.Endpoint, to: hex2f_iroh.base.EndpointAddr, password: str) -> bool needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.sys.Poll } {
     let .Ok(c) = try e.connect(to, std.bytes.of_str(AUTH)) else { return false }
     let .Ok(s) = try c.open_uni() else { return false }
     s.write(std.bytes.of_str(password)) ?? ()
@@ -55,10 +55,10 @@ fn show_password(e: iroh.Endpoint, to: iroh.base.EndpointAddr, password: str) ->
 }
 
 /// Uses the protocol, as some endpoint that has just come along.
-fn visit(to: iroh.base.EndpointAddr, password: Option<str>)
-    needs { iroh.Iroh, iroh.Hooks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { iroh.BindError }
+fn visit(to: hex2f_iroh.base.EndpointAddr, password: Option<str>)
+    needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { hex2f_iroh.BindError }
 {
-    let e = iroh.Endpoint.bind(examples.setup(""))?
+    let e = hex2f_iroh.Endpoint.bind(examples.setup(""))?
     if password is .Some(p) { examples.say("  password accepted: ${show_password(e, to, p)}") }
     match try e.connect(to, std.bytes.of_str(ECHO)) {
         .Err(why) => examples.say("  $why")
@@ -72,14 +72,14 @@ fn visit(to: iroh.base.EndpointAddr, password: Option<str>)
     e.close() ?? ()
 }
 
-pub fn main() fails { iroh.BindError } {
-    let list = std.sync.Shared.new_mutex(Set.new<iroh.base.EndpointId>())
+pub fn main() fails { hex2f_iroh.BindError } {
+    let list = std.sync.Shared.new_mutex(Set.new<hex2f_iroh.base.EndpointId>())
     defer std.sync.Shared.release_mutex(move list)
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, Guests.Listed(list), iroh.Hooks.Bouncer } {
-        iroh.run() {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, Guests.Listed(list), hex2f_iroh.Hooks.Bouncer } {
+        hex2f_iroh.run() {
             let o = examples.setup(ECHO)
             o.alpns.push(std.bytes.of_str(AUTH))
-            let server = iroh.Endpoint.bind(o)?
+            let server = hex2f_iroh.Endpoint.bind(o)?
             scope {
                 let serving = fork { server.serve { c =>
                     if c.alpn() == std.bytes.of_str(AUTH) { check(c, "secret!!") } else { examples.echo(c) }

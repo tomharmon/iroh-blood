@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Packet protection, RFC 9001 section 5, with the per-path nonce of the multipath draft.
 

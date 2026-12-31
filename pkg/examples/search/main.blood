@@ -14,7 +14,7 @@ priv const ALPN: str = "iroh-example/text-search/0"
 priv const MAX_QUERY: u64 = 64
 
 /// Answers queries until the client goes.
-fn answer(c: iroh.Connection, texts: Vec<str>) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll } {
+fn answer(c: hex2f_iroh.Connection, texts: Vec<str>) needs { hex2f_iroh.Iroh, std.tasks.Tasks, std.sys.Poll } {
     let _ = c.serve_bi { send, recv =>
         // Asks for a reset if they say more than they should.
         match try recv.read_to_end(MAX_QUERY) {
@@ -32,20 +32,20 @@ fn answer(c: iroh.Connection, texts: Vec<str>) needs { iroh.Iroh, std.tasks.Task
     }
 }
 
-fn query(c: iroh.Connection, word: str) -> u64 needs { iroh.Iroh, std.sys.Poll } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
+fn query(c: hex2f_iroh.Connection, word: str) -> u64 needs { hex2f_iroh.Iroh, std.sys.Poll } fails { hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
     let (send, recv) = c.open_bi()?
     send.write(std.bytes.of_str(word))?
     send.finish()?
     std.bytes.load_u64_be(recv.read_exact(8)?, 0)
 }
 
-pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+pub fn main() -> u8 fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
         let args = std.os.args()
         if args.len() > 1 && args[0] == "listen" {
             let texts = args[1..args.len()].to_vec()
-            iroh.run() {
-                let e = iroh.Endpoint.bind(examples.setup(ALPN))?
+            hex2f_iroh.run() {
+                let e = hex2f_iroh.Endpoint.bind(examples.setup(ALPN))?
                 scope {
                     let serving = fork { e.serve { c => answer(c, texts) } }
                     defer serving.join_ok()
@@ -56,13 +56,13 @@ pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionEr
             }
             return 0
         }
-        let to: Option<iroh.base.EndpointAddr> = if args.len() > 2 && args[0] == "query" { examples.parse_addr(args[1..args.len() - 1]) } else { .None }
+        let to: Option<hex2f_iroh.base.EndpointAddr> = if args.len() > 2 && args[0] == "query" { examples.parse_addr(args[1..args.len() - 1]) } else { .None }
         let .Some(addr) = to else {
             examples.say("usage: search listen TEXT... | search query ADDRESS WORD")
             return 2
         }
-        iroh.run() {
-            let e = iroh.Endpoint.bind(examples.setup(""))?
+        hex2f_iroh.run() {
+            let e = hex2f_iroh.Endpoint.bind(examples.setup(""))?
             let c = e.connect(addr, std.bytes.of_str(ALPN))?
             examples.say("found ${query(c, args[args.len() - 1])?} matches")
             c.close(0, b"bye!")

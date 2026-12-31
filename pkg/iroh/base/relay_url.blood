@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 /// The address of a relay server, always an absolute URL whose path ends in `/`, so that a relay
 /// served under a prefix keeps it when `relay` or `ping` is joined on.

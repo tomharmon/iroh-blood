@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 // Signed packets: a DNS message under its author's own key, so that anyone may pass it on and
 // nobody can alter it. Format: 32 bytes of key, 64 of signature, 8 of timestamp, then the message.
@@ -23,7 +23,7 @@ pub enum PacketError {
 @derive(Eq)
 pub struct SignedPacket {
     priv bytes: Vec<u8>
-    priv author: iroh.base.EndpointId
+    priv author: hex2f_iroh.base.EndpointId
 }
 
 /// What the author signs: the message as BEP 44 frames a mutable value of the BitTorrent DHT.
@@ -35,7 +35,7 @@ priv fn signable(timestamp: u64, message: [u8]) -> Vec<u8> {
 
 /// Signs the TXT records `values` of `name`, a name within the author's own zone. The timestamp, in
 /// microseconds since 1970, decides which of two packets is newer.
-pub fn SignedPacket.sign(key: iroh.base.SecretKey, timestamp: u64, name: str, values: Vec<str>, ttl: u32) -> SignedPacket fails { PacketError } {
+pub fn SignedPacket.sign(key: hex2f_iroh.base.SecretKey, timestamp: u64, name: str, values: Vec<str>, ttl: u32) -> SignedPacket fails { PacketError } {
     let full = in_zone(name, key.public())
     let answers = values.map { v => Record { name: full.clone(), ttl, data: .Txt(std.bytes.of_str(v)) } }
     let message = encode_response(0, 0, .None, answers) catch { BadMessage {} => fail .BadDns }
@@ -59,13 +59,13 @@ pub fn SignedPacket.from_bytes(bytes: [u8]) -> SignedPacket fails { PacketError 
 pub fn SignedPacket.from_bytes_unchecked(bytes: [u8]) -> SignedPacket fails { PacketError } {
     if bytes.len() < HEADER { fail .TooShort }
     if bytes.len() > MAX_PACKET_BYTES { fail .TooLarge(bytes.len()) }
-    let author = iroh.base.EndpointId.from_bytes(bytes[0..32]) catch { _ => fail .BadKey }
+    let author = hex2f_iroh.base.EndpointId.from_bytes(bytes[0..32]) catch { _ => fail .BadKey }
     let _ = decode(bytes[HEADER..bytes.len()]) catch { BadMessage {} => fail .BadDns }
     SignedPacket { bytes: bytes.to_vec(), author }
 }
 
 /// Reads what a pkarr relay stores under `author`: the packet without its key.
-pub fn SignedPacket.from_relay_payload(author: iroh.base.EndpointId, payload: [u8]) -> SignedPacket fails { PacketError } {
+pub fn SignedPacket.from_relay_payload(author: hex2f_iroh.base.EndpointId, payload: [u8]) -> SignedPacket fails { PacketError } {
     let whole = author.to_bytes().to_vec()
     whole.push_bytes(payload)
     SignedPacket.from_bytes(whole)?
@@ -75,10 +75,10 @@ pub fn SignedPacket.as_bytes(p: SignedPacket) -> [u8] from { p } { p.bytes.view_
 
 pub fn SignedPacket.to_relay_payload(p: SignedPacket) -> Vec<u8> { p.bytes[32..p.bytes.len()].to_vec() }
 
-pub fn SignedPacket.author(p: SignedPacket) -> iroh.base.EndpointId { p.author }
+pub fn SignedPacket.author(p: SignedPacket) -> hex2f_iroh.base.EndpointId { p.author }
 
-priv fn SignedPacket.signature(p: SignedPacket) -> iroh.base.Signature fails { PacketError } {
-    iroh.base.Signature.from_bytes(p.bytes[32..96]) catch { _ => fail .BadSignature }
+priv fn SignedPacket.signature(p: SignedPacket) -> hex2f_iroh.base.Signature fails { PacketError } {
+    hex2f_iroh.base.Signature.from_bytes(p.bytes[32..96]) catch { _ => fail .BadSignature }
 }
 
 /// When the packet was signed, in microseconds since 1970.
@@ -108,7 +108,7 @@ pub fn SignedPacket.supersedes(p: SignedPacket, other: SignedPacket) -> bool {
 }
 
 /// `name` made absolute in the zone of `author`: "@" is the zone itself.
-priv fn in_zone(name: str, author: iroh.base.EndpointId) -> str {
+priv fn in_zone(name: str, author: hex2f_iroh.base.EndpointId) -> str {
     let zone = author.to_z32()
     let bare = canonical(name)
     if bare.is_empty() || bare == "@" { return zone }

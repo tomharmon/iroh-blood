@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// Numbers from `start` up to but not including `end`.
 @derive(Copy, Eq, Show)

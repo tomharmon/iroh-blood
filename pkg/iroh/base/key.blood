@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 /// Why text or bytes did not name a key.
 @derive(Copy, Eq, Show)

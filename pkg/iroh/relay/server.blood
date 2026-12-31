@@ -1,4 +1,4 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // A relay server.
 
@@ -6,16 +6,16 @@ namespace iroh.relay
 pub shareable service Gate default Gate.Open {
     /// Admits the endpoint `id`, which has proven to be that, or says why not. `token` is what it
     /// brought for authorization.
-    fn admit(id: iroh.base.EndpointId, token: Option<str>) -> Result<(), str>;
+    fn admit(id: hex2f_iroh.base.EndpointId, token: Option<str>) -> Result<(), str>;
 }
 
 pub layer Gate.Open(): Gate {
-    fn admit(_id: iroh.base.EndpointId, _token: Option<str>) -> Result<(), str> { .Ok(()) }
+    fn admit(_id: hex2f_iroh.base.EndpointId, _token: Option<str>) -> Result<(), str> { .Ok(()) }
 }
 
 /// Admits those who bring one of `tokens`.
 pub layer Gate.Tokens(tokens: Vec<str>): Gate {
-    fn admit(_id: iroh.base.EndpointId, token: Option<str>) -> Result<(), str> {
+    fn admit(_id: hex2f_iroh.base.EndpointId, token: Option<str>) -> Result<(), str> {
         if token is .Some(t) { if tokens.contains(t) { return .Ok(()) } }
         .Err("not authorized")
     }
@@ -24,7 +24,7 @@ pub layer Gate.Tokens(tokens: Vec<str>): Gate {
 pub struct ServerOptions {
     /// The addresses that clients know this relay by. Clients sign them, so that nobody can pass
     /// their proof on to another relay; without any, that protection is off.
-    pub urls: Vec<iroh.base.RelayUrl> = []
+    pub urls: Vec<hex2f_iroh.base.RelayUrl> = []
     /// Clients older than this are refused.
     pub min_version: Version = .V1
     /// Encrypts connections, unless something in front of the relay does.
@@ -85,7 +85,7 @@ pub fn serve(listener: std.os.Fd, options: ServerOptions)
 
 /// A connection before and during its time as a websocket.
 priv struct Guest {
-    stream: iroh.net.Stream
+    stream: hex2f_iroh.net.Stream
     arrived: std.bytes.Bytes
     socket: Socket
     messages: Vec<Vec<u8>>
@@ -94,7 +94,7 @@ priv struct Guest {
 priv fn serve_one(move fd: std.os.Fd, options: ServerOptions)
     needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
 {
-    let until = iroh.net.after_ms(ENTRY_MS)
+    let until = hex2f_iroh.net.after_ms(ENTRY_MS)
     let opened = try open(move fd, options, until)
     let .Ok(stream) = move opened else { return }
     let guest = Guest { stream, arrived: std.bytes.Bytes.new(), socket: Socket.server(), messages: [] }
@@ -104,11 +104,11 @@ priv fn serve_one(move fd: std.os.Fd, options: ServerOptions)
     stream.close()
 }
 
-priv fn open(move fd: std.os.Fd, options: ServerOptions, until: u64) -> iroh.net.Stream
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+priv fn open(move fd: std.os.Fd, options: ServerOptions, until: u64) -> hex2f_iroh.net.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
     let .Some(certificate) = options.certificate else {
-        return iroh.net.Stream.plain(move fd) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
+        return hex2f_iroh.net.Stream.plain(move fd) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path }) }
     }
     let opened: Option<tls.Server> = try {
         let identity = tls.ServerIdentity.from_pem(certificate.chain_pem, certificate.key_pem, [])?
@@ -118,7 +118,7 @@ priv fn open(move fd: std.os.Fd, options: ServerOptions, until: u64) -> iroh.net
         std.sys.Net.close_quiet(move fd)
         fail .Tls("unusable server certificate")
     }
-    let made = try iroh.net.accept_tls(server, move fd, until)
+    let made = try hex2f_iroh.net.accept_tls(server, move fd, until)
     tls.Tls.close_server(move server)
     match move made {
         .Ok(s) => s
@@ -127,7 +127,7 @@ priv fn open(move fd: std.os.Fd, options: ServerOptions, until: u64) -> iroh.net
 }
 
 /// Moves bytes both ways, and answers whether there may be more to take at once.
-priv fn Guest.step(mut g: Guest) -> bool needs { std.sys.Net, tls.Tls } fails { iroh.net.StreamError } {
+priv fn Guest.step(mut g: Guest) -> bool needs { std.sys.Net, tls.Tls } fails { hex2f_iroh.net.StreamError } {
     let stream = move g.stream
     let (read, flow) = stream.receive(mut g.arrived)
     let (written, sent) = read.send(g.socket.outgoing())
@@ -139,7 +139,7 @@ priv fn Guest.step(mut g: Guest) -> bool needs { std.sys.Net, tls.Tls } fails { 
 }
 
 /// Sends all that waits to go out.
-priv fn Guest.flush(mut g: Guest, until: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError } {
+priv fn Guest.flush(mut g: Guest, until: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { hex2f_iroh.net.StreamError } {
     let _ = g.step()?
     while g.stream.wants_write() {
         g.stream.wait(until)?
@@ -148,12 +148,12 @@ priv fn Guest.flush(mut g: Guest, until: u64) needs { std.sys.Net, std.sys.Poll,
 }
 
 priv fn Guest.attend(mut g: Guest, options: ServerOptions, until: u64)
-    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
-    let found: Option<iroh.net.HttpHead> = .None
+    let found: Option<hex2f_iroh.net.HttpHead> = .None
     while found.is_none() {
         let more = g.step()?
-        found = iroh.net.HttpHead.read(g.arrived) catch { iroh.net.BadHttp {} => fail .BadReply }
+        found = hex2f_iroh.net.HttpHead.read(g.arrived) catch { hex2f_iroh.net.BadHttp {} => fail .BadReply }
         if found.is_none() && !more { g.stream.wait(until)? }
     }
     let .Some(head) = found else { return }
@@ -182,7 +182,7 @@ priv fn http_reply(status: str, fields: Vec<str>) -> str {
 }
 
 /// Proves to a client behind a captive portal that it talks to us and not to the portal.
-priv fn portal_answer(head: iroh.net.HttpHead) -> Vec<str> {
+priv fn portal_answer(head: hex2f_iroh.net.HttpHead) -> Vec<str> {
     let challenge = head.field("x-iroh-challenge") ?? ""
     if challenge.is_empty() || challenge.len() >= 64 { return [] }
     for i in 0..challenge.len() {
@@ -195,8 +195,8 @@ priv fn portal_answer(head: iroh.net.HttpHead) -> Vec<str> {
 }
 
 /// Lets a client in, and passes messages until one side has had enough.
-priv fn Guest.relay(mut g: Guest, head: iroh.net.HttpHead, options: ServerOptions, until: u64)
-    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+priv fn Guest.relay(mut g: Guest, head: hex2f_iroh.net.HttpHead, options: ServerOptions, until: u64)
+    needs { Switchboard, Gate, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
     let chosen = choose_version(head, options)
     let key = head.field("sec-websocket-key") ?? ""
@@ -245,7 +245,7 @@ priv fn Guest.relay(mut g: Guest, head: iroh.net.HttpHead, options: ServerOption
     }
 }
 
-priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { iroh.net.StreamError } {
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { hex2f_iroh.net.StreamError } {
     std.sys.Random.bytes(n) catch { std.os.Errno { .. } => fail .Tls("no randomness") }
 }
 
@@ -261,7 +261,7 @@ priv fn push_text(mut out: std.bytes.Bytes, text: str) {
 }
 
 /// The newest version that both sides speak. Version 3 needs an address to sign.
-priv fn choose_version(head: iroh.net.HttpHead, options: ServerOptions) -> Option<Version> {
+priv fn choose_version(head: hex2f_iroh.net.HttpHead, options: ServerOptions) -> Option<Version> {
     for v in [Version.V3, .V2, .V1] {
         if v < options.min_version || (v == .V3 && options.urls.is_empty()) { continue }
         if head.lists("sec-websocket-protocol", v.name()) { return .Some(v) }
@@ -270,10 +270,10 @@ priv fn choose_version(head: iroh.net.HttpHead, options: ServerOptions) -> Optio
 }
 
 /// Checks a client's proof of who it is against each address it may have dialed.
-priv fn examine(proof: [u8], challenge: [u8], urls: Option<Vec<iroh.base.RelayUrl>>) -> Result<iroh.base.EndpointId, str> {
+priv fn examine(proof: [u8], challenge: [u8], urls: Option<Vec<hex2f_iroh.base.RelayUrl>>) -> Result<hex2f_iroh.base.EndpointId, str> {
     if proof.len() != 98 || proof[0] != CLIENT_PROOF || proof[33] != 64 { return .Err("malformed proof") }
-    let .Ok(id) = try iroh.base.EndpointId.from_bytes(proof[1..33]) else { return .Err("malformed key") }
-    let .Ok(signature) = try iroh.base.Signature.from_bytes(proof[34..98]) else { return .Err("malformed signature") }
+    let .Ok(id) = try hex2f_iroh.base.EndpointId.from_bytes(proof[1..33]) else { return .Err("malformed key") }
+    let .Ok(signature) = try hex2f_iroh.base.Signature.from_bytes(proof[34..98]) else { return .Err("malformed signature") }
     let bounds: Vec<Option<str>> = [.None]
     if urls is .Some(list) { bounds = list.map { u => u.signing_form() }.filter { b => b.is_some() } }
     for b in bounds { if id.verify(what_to_sign(challenge, b), signature) { return .Ok(id) } }
@@ -281,12 +281,12 @@ priv fn examine(proof: [u8], challenge: [u8], urls: Option<Vec<iroh.base.RelayUr
 }
 
 /// Takes what has arrived apart into messages.
-priv fn Guest.sort_arrived(mut g: Guest) fails { iroh.net.StreamError } {
+priv fn Guest.sort_arrived(mut g: Guest) fails { hex2f_iroh.net.StreamError } {
     g.socket.receive(g.arrived, mut g.messages) catch { BadSocket {} => fail .BadReply }
     g.arrived.clear()
 }
 
-priv fn Guest.next_message(mut g: Guest, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError } {
+priv fn Guest.next_message(mut g: Guest, until: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { hex2f_iroh.net.StreamError } {
     loop {
         g.sort_arrived()?
         if g.messages.try_remove(0) is .Some(m) { return m }
@@ -296,8 +296,8 @@ priv fn Guest.next_message(mut g: Guest, until: u64) -> Vec<u8> needs { std.sys.
 }
 
 /// Serves a client that has been let in.
-priv fn Guest.converse(mut g: Guest, id: iroh.base.EndpointId, version: Version)
-    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+priv fn Guest.converse(mut g: Guest, id: hex2f_iroh.base.EndpointId, version: Version)
+    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
     let slot = std.sync.IoSlot.new()
     let inbox = slot.inbox()
@@ -313,12 +313,12 @@ priv fn Guest.converse(mut g: Guest, id: iroh.base.EndpointId, version: Version)
     if done is .Err(e) { fail e }
 }
 
-priv fn Guest.pass_messages(mut g: Guest, mut slot: std.sync.IoSlot, inbox: std.sync.WaitSource, id: iroh.base.EndpointId, seat: u64)
-    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { iroh.net.StreamError }
+priv fn Guest.pass_messages(mut g: Guest, mut slot: std.sync.IoSlot, inbox: std.sync.WaitSource, id: hex2f_iroh.base.EndpointId, seat: u64)
+    needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
     let pings = PingTracker.new()
     let quiet_ms = PING_MS + 1000 + (random_bytes(1)?[0] % 5).to_u64() * 1000
-    let next_ping = iroh.net.after_ms(quiet_ms)
+    let next_ping = hex2f_iroh.net.after_ms(quiet_ms)
     let frame = std.bytes.Bytes.new()
     loop {
         if !g.stream.is_congested() {
@@ -332,21 +332,21 @@ priv fn Guest.pass_messages(mut g: Guest, mut slot: std.sync.IoSlot, inbox: std.
             for m in all { g.say(mut frame, m) }
         }
         let more = g.step()?
-        if !g.arrived.is_empty() { next_ping = iroh.net.after_ms(quiet_ms) }
+        if !g.arrived.is_empty() { next_ping = hex2f_iroh.net.after_ms(quiet_ms) }
         g.sort_arrived()?
         for raw in std.mem.take(mut g.messages) {
             let message = ToRelay.decode(raw) catch { BadFrame {} => fail .BadReply }
             match message {
                 .Datagrams { to, datagrams } => Switchboard.with { mut h => h.relay(id, to, datagrams) }
                 .Ping(data) => g.say(mut frame, .Pong(data))
-                .Pong(data) => pings.received(iroh.net.now_ns(), data)
+                .Pong(data) => pings.received(hex2f_iroh.net.now_ns(), data)
             }
         }
         if g.socket.is_closed() {
             let _ = g.step()?
             return
         }
-        let now = iroh.net.now_ns()
+        let now = hex2f_iroh.net.now_ns()
         if pings.deadline() is .Some(at) { if now >= at { fail .TimedOut } }
         if now >= next_ping {
             let raw = random_bytes(8)?
@@ -354,7 +354,7 @@ priv fn Guest.pass_messages(mut g: Guest, mut slot: std.sync.IoSlot, inbox: std.
             for i in 0..8 { data[i] = raw[i] }
             pings.sent(now, data)
             g.say(mut frame, .Ping(data))
-            next_ping = iroh.net.after_ms(quiet_ms)
+            next_ping = hex2f_iroh.net.after_ms(quiet_ms)
         }
         if more || g.socket.has_outgoing() { continue }
         let wake = std.num.min(next_ping, pings.deadline() ?? next_ping)

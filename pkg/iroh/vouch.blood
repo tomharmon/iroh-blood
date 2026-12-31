@@ -1,7 +1,7 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// Whether the proof shows that we talk to the host it names, going by the authorities in `trust`.
-fn is_genuine(proof: iroh.quic.ServerProof, trust: tls.TrustStore, now: std.time.Timestamp) -> bool {
+fn is_genuine(proof: hex2f_iroh.quic.ServerProof, trust: tls.TrustStore, now: std.time.Timestamp) -> bool {
     // The verifier wants the certificates end to end in one buffer.
     let all = std.bytes.Bytes.new()
     let spans: Vec<std.bytes.Span> = []
@@ -9,7 +9,7 @@ fn is_genuine(proof: iroh.quic.ServerProof, trust: tls.TrustStore, now: std.time
         spans.push(std.bytes.Span { off: all.len().to_u32(), len: der.len().to_u32() })
         all.push_bytes(der)
     }
-    let checked = try tls.verify_server_chain(trust, all.view_of(), spans, iroh.net.server_name(proof.host), now)
+    let checked = try tls.verify_server_chain(trust, all.view_of(), spans, hex2f_iroh.net.server_name(proof.host), now)
     let .Ok(verified) = checked else { return false }
     let .Some(scheme) = tls.SigScheme.from_code(proof.scheme) else { return false }
     if !scheme.takes(verified.leaf.key) { return false }

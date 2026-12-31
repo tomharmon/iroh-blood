@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Address tokens: proof, sealed by us and carried by the client, that it receives at an address.
 

@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Endpoints whose only connection is a transport of the application's.
 
@@ -12,7 +12,7 @@ fn carry(from: Transport, to: Transport, name: str) needs { Iroh, std.sys.Poll }
 }
 
 test "endpoints talk over a transport of our own" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let server = Endpoint.bind(Options { alpns: [b"echo".to_vec()], binds: [], transports: [TRANSPORT_TEST], ..direct_options() })?
             let client = Endpoint.bind(Options { binds: [], transports: [TRANSPORT_TEST], ..direct_options() })?
@@ -44,7 +44,7 @@ test "endpoints talk over a transport of our own" {
 }
 
 test "a direct path stands by for a better transport" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {
             let prefer: Map<u64, Bias> = Map.new()
             prefer.insert(TRANSPORT_TEST, Bias { head_start: 10_000_000 })
@@ -53,7 +53,7 @@ test "a direct path stands by for a better transport" {
             let client = Endpoint.bind(o)?
             let .Some(a) = client.transport(TRANSPORT_TEST) else { fail Unmet.NotOnline }
             let .Some(b) = server.transport(TRANSPORT_TEST) else { fail Unmet.NotOnline }
-            let there = iroh.base.EndpointAddr.new(server.id()).with(.Custom(iroh.base.CustomAddr { transport: TRANSPORT_TEST, data: b"server".to_vec() }))
+            let there = hex2f_iroh.base.EndpointAddr.new(server.id()).with(.Custom(hex2f_iroh.base.CustomAddr { transport: TRANSPORT_TEST, data: b"server".to_vec() }))
             scope {
                 let forth = fork { carry(a, b, "client") }
                 defer forth.join_ok()

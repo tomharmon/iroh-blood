@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// Where a datagram goes to or came from.
 ///
@@ -6,7 +6,7 @@ namespace iroh.quic
 /// number their transport chose, so the engine needs to know nothing about them.
 @derive(Copy, Eq, Ord, Hash)
 pub enum Route {
-    Ip(iroh.base.IpPort)
+    Ip(hex2f_iroh.base.IpPort)
     Handle(u64)
 }
 

@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// A connection to another endpoint, or a name for one that has ended.
 ///
@@ -7,13 +7,13 @@ namespace iroh
 @derive(Copy, Eq, Hash)
 pub struct Connection {
     priv endpoint: Endpoint
-    priv id: iroh.quic.ConnId
+    priv id: hex2f_iroh.quic.ConnId
 }
 
 /// Why a connection is of no more use.
 @derive(Eq)
 pub enum ConnectionError {
-    Lost(iroh.quic.CloseReason)
+    Lost(hex2f_iroh.quic.CloseReason)
     Interrupted
 }
 
@@ -27,13 +27,13 @@ impl Show for ConnectionError {
 }
 
 /// The engine's side of a connection, unless it is long gone.
-fn State.connection(s: State, c: Connection) -> Option<view iroh.quic.Connection> {
+fn State.connection(s: State, c: Connection) -> Option<view hex2f_iroh.quic.Connection> {
     let .Some(n) = s.nodes.get_view(c.endpoint.number) else { return .None }
     n.quic.get(c.id)
 }
 
 /// Why a connection has ended, or `.None` while it has not.
-fn State.ending(s: State, c: Connection) -> Option<iroh.quic.CloseReason> {
+fn State.ending(s: State, c: Connection) -> Option<hex2f_iroh.quic.CloseReason> {
     let .Some(n) = s.nodes.get_view(c.endpoint.number) else { return .Some(.Local { code: 0, reason: [] }) }
     if n.quic.get(c.id) is .Some(q) { return q.close_reason() }
     // So long ago that nothing is left of it.
@@ -41,7 +41,7 @@ fn State.ending(s: State, c: Connection) -> Option<iroh.quic.CloseReason> {
 }
 
 /// Has `act` work on a connection, and the result sent.
-fn State.work(mut s: State, c: Connection, act: |mut iroh.quic.Connection, u64| -> ()) -> bool {
+fn State.work(mut s: State, c: Connection, act: |mut hex2f_iroh.quic.Connection, u64| -> ()) -> bool {
     let found = false
     let _ = s.stir(c.endpoint.number) { mut n, now => found = n.quic.with(c.id) { mut q => act(mut q, now) } }
     found
@@ -53,8 +53,8 @@ pub fn Connection.endpoint(c: Connection) -> Endpoint { c.endpoint }
 pub fn Connection.number(c: Connection) -> u64 { c.id.raw }
 
 /// Who is on the other side. `.None` only before the handshake is done.
-pub fn Connection.remote_id(c: Connection) -> Option<iroh.base.EndpointId> needs { Iroh } {
-    let out: Option<iroh.base.EndpointId> = .None
+pub fn Connection.remote_id(c: Connection) -> Option<hex2f_iroh.base.EndpointId> needs { Iroh } {
+    let out: Option<hex2f_iroh.base.EndpointId> = .None
     Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.peer() } }
     out
 }
@@ -67,8 +67,8 @@ pub fn Connection.alpn(c: Connection) -> Vec<u8> needs { Iroh } {
 }
 
 /// How both sides agreed on their keys, once they have; see `QuicConfig.key_exchange`.
-pub fn Connection.key_group(c: Connection) -> Option<iroh.quic.KeyGroup> needs { Iroh } {
-    let out: Option<iroh.quic.KeyGroup> = .None
+pub fn Connection.key_group(c: Connection) -> Option<hex2f_iroh.quic.KeyGroup> needs { Iroh } {
+    let out: Option<hex2f_iroh.quic.KeyGroup> = .None
     Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.key_group() } }
     out
 }
@@ -83,7 +83,7 @@ pub fn Connection.is_client(c: Connection) -> bool needs { Iroh } {
 /// Waits until the other side has proven who it is. False if it did not take our early data, in which
 /// case all streams opened before are gone.
 pub fn Connection.wait_handshake(c: Connection) -> bool needs { Iroh, std.sys.Poll } fails { ConnectionError } {
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let taken = true
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
         // Someone may connect only to leave at once. That still counts as having been here.
@@ -104,15 +104,15 @@ pub fn Connection.close(c: Connection, code: u64, reason: [u8]) needs { Iroh } {
     Iroh.with { mut s => { let _ = s.work(c) { mut q, now => q.close(now, code, reason) } } }
 }
 
-pub fn Connection.close_reason(c: Connection) -> Option<iroh.quic.CloseReason> needs { Iroh } {
-    let out: Option<iroh.quic.CloseReason> = .None
+pub fn Connection.close_reason(c: Connection) -> Option<hex2f_iroh.quic.CloseReason> needs { Iroh } {
+    let out: Option<hex2f_iroh.quic.CloseReason> = .None
     Iroh.with { mut s => out = s.ending(c) }
     out
 }
 
 /// Waits until the connection has ended, and answers why.
-pub fn Connection.wait_closed(c: Connection) -> iroh.quic.CloseReason needs { Iroh, std.sys.Poll } fails { Interrupted } {
-    let out: Option<iroh.quic.CloseReason> = .None
+pub fn Connection.wait_closed(c: Connection) -> hex2f_iroh.quic.CloseReason needs { Iroh, std.sys.Poll } fails { Interrupted } {
+    let out: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
         out = s.ending(c)
         out.is_some()
@@ -133,10 +133,10 @@ pub fn Connection.export_secret(c: Connection, label: str, context: [u8], len: u
 /// An open way to the other side.
 pub struct PathView {
     pub id: u32
-    pub addr: iroh.base.TransportAddr
+    pub addr: hex2f_iroh.base.TransportAddr
     /// Data goes this way. The others stand by.
     pub is_selected: bool
-    pub stats: iroh.quic.PathStats
+    pub stats: hex2f_iroh.quic.PathStats
 }
 
 pub fn Connection.paths(c: Connection) -> Vec<PathView> needs { Iroh } {
@@ -193,7 +193,7 @@ pub enum DatagramError {
     /// The other side takes none.
     Unsupported
     TooLarge
-    Lost(iroh.quic.CloseReason)
+    Lost(hex2f_iroh.quic.CloseReason)
     Interrupted
 }
 
@@ -242,7 +242,7 @@ pub fn Connection.send_datagram_wait(c: Connection, data: [u8]) needs { Iroh, st
     if failure is .Some(f) { fail f.clone() }
 }
 
-priv fn datagram_failure(r: Result<(), iroh.quic.DatagramError>) -> Option<DatagramError> {
+priv fn datagram_failure(r: Result<(), hex2f_iroh.quic.DatagramError>) -> Option<DatagramError> {
     let .Err(e) = r else { return .None }
     match e {
         .Unsupported => .Some(.Unsupported)
@@ -255,7 +255,7 @@ priv fn datagram_failure(r: Result<(), iroh.quic.DatagramError>) -> Option<Datag
 /// Waits for a datagram.
 pub fn Connection.read_datagram(c: Connection) -> Vec<u8> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let got: Option<Vec<u8>> = .None
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
         let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q => got = q.receive_datagram() } } }
         if got.is_none() { why = s.ending(c) }
@@ -305,9 +305,9 @@ pub fn Connection.accept_bi(c: Connection) -> (SendStream, RecvStream) needs { I
     (SendStream { connection: c, id }, RecvStream { connection: c, id })
 }
 
-priv fn Connection.open(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+priv fn Connection.open(c: Connection, dir: hex2f_iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let got: Option<u64> = .None
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
         why = s.ending(c)
         if why.is_none() { let _ = s.work(c) { mut q, _ => got = q.streams.open(dir) } }
@@ -317,9 +317,9 @@ priv fn Connection.open(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iroh, 
     got ?? 0
 }
 
-fn Connection.await_stream(c: Connection, dir: iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
+fn Connection.await_stream(c: Connection, dir: hex2f_iroh.quic.Dir) -> u64 needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let got: Option<u64> = .None
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Connection(c.id.raw), .None) { mut s =>
         let _ = s.on_node(c.endpoint.number) { mut n, _ => { let _ = n.quic.with(c.id) { mut q => got = q.streams.accept(dir) } } }
         // Streams that made it here before the end are still good.
@@ -338,14 +338,14 @@ pub fn Connection.set_receive_window(c: Connection, bytes: u64) needs { Iroh } {
 
 /// What all paths did together since the beginning. The round trip and whatever else describes one path
 /// only is that of the best one.
-pub fn Connection.stats(c: Connection) -> iroh.quic.PathStats needs { Iroh } {
-    let out = iroh.quic.PathStats {}
+pub fn Connection.stats(c: Connection) -> hex2f_iroh.quic.PathStats needs { Iroh } {
+    let out = hex2f_iroh.quic.PathStats {}
     Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.stats() } }
     out
 }
 
 /// Changes how many streams of a kind the other side may have open at once.
-pub fn Connection.set_max_streams(c: Connection, dir: iroh.quic.Dir, max: u64) needs { Iroh } {
+pub fn Connection.set_max_streams(c: Connection, dir: hex2f_iroh.quic.Dir, max: u64) needs { Iroh } {
     Iroh.with { mut s => { let _ = s.work(c) { mut q, _ => q.streams.set_limit(dir, max) } } }
 }
 
@@ -355,7 +355,7 @@ pub enum WriteError {
     Stopped(u64)
     /// The stream was finished or reset before.
     Ended
-    Lost(iroh.quic.CloseReason)
+    Lost(hex2f_iroh.quic.CloseReason)
     Interrupted
 }
 
@@ -437,7 +437,7 @@ pub fn SendStream.reset(w: SendStream, code: u64) needs { Iroh } {
 pub fn SendStream.wait_done(w: SendStream) -> Option<u64> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let c = w.connection
     let code: Option<u64> = .None
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: w.id }, .None) { mut s =>
         let .Some(q) = s.connection(c) else {
             why = s.ending(c)
@@ -458,7 +458,7 @@ pub fn SendStream.wait_done(w: SendStream) -> Option<u64> needs { Iroh, std.sys.
 /// If the path closes, the stream waits until you choose another. Better not to open a stream at all
 /// while the path you want is not there: what waits takes up the room that all streams of the
 /// connection share.
-pub fn SendStream.set_affinity(w: SendStream, affinity: iroh.quic.Affinity) needs { Iroh } {
+pub fn SendStream.set_affinity(w: SendStream, affinity: hex2f_iroh.quic.Affinity) needs { Iroh } {
     Iroh.with { mut s => { let _ = s.work(w.connection) { mut q, _ => { let _ = q.streams.set_affinity(w.id, affinity) } } } }
 }
 
@@ -490,7 +490,7 @@ pub enum ReadError {
     TooShort(u64)
     /// The stream is longer than the limit given.
     TooLong
-    Lost(iroh.quic.CloseReason)
+    Lost(hex2f_iroh.quic.CloseReason)
     Interrupted
 }
 
@@ -600,9 +600,9 @@ pub fn RecvStream.read_unordered(r: RecvStream, max: u64) -> Option<(u64, Vec<u8
 pub fn RecvStream.wait_reset(r: RecvStream) -> Option<u64> needs { Iroh, std.sys.Poll } fails { ConnectionError } {
     let c = r.connection
     let code: Option<u64> = .None
-    let why: Option<iroh.quic.CloseReason> = .None
+    let why: Option<hex2f_iroh.quic.CloseReason> = .None
     let _ = wait_until(c.endpoint.number, .Stream { connection: c.id.raw, id: r.id }, .None) { mut s =>
-        let arrival: iroh.quic.Arrival = if s.connection(c) is .Some(q) { q.streams.arrival(r.id) } else { .Incomplete }
+        let arrival: hex2f_iroh.quic.Arrival = if s.connection(c) is .Some(q) { q.streams.arrival(r.id) } else { .Incomplete }
         match arrival {
             .Complete | .Gone => return true
             .Reset(n) => {

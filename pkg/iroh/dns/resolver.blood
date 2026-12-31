@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 // Asking name servers.
 
@@ -150,7 +150,7 @@ priv fn cached_lookup(cache: std.sync.Shared<std.sync.Mutex<Cache>>, config: Dns
     let key = (canonical(name), kind)
     let hit: Option<Option<Vec<Data>>> = .None
     cache.with_mutex { mut c =>
-        if c.entries.get_view(key) is .Some(e) { if e.until > iroh.net.now_ns() { hit = .Some(e.data.clone()) } }
+        if c.entries.get_view(key) is .Some(e) { if e.until > hex2f_iroh.net.now_ns() { hit = .Some(e.data.clone()) } }
     }
     if hit is .Some(known) { return known.clone() ?? fail .NoSuchName }
     if config.use_system && config.nameservers.is_empty() && kind != .Txt {
@@ -172,7 +172,7 @@ priv fn cached_lookup(cache: std.sync.Shared<std.sync.Mutex<Cache>>, config: Dns
 
 priv fn Cache.store(mut c: Cache, key: (str, Kind), data: Option<Vec<Data>>, ttl_s: u64) {
     if c.entries.len() >= MAX_CACHED { c.entries.clear() }
-    let until = iroh.net.now_ns() + std.num.min(ttl_s, MAX_TTL_S) * 1_000_000_000
+    let until = hex2f_iroh.net.now_ns() + std.num.min(ttl_s, MAX_TTL_S) * 1_000_000_000
     c.entries.insert((key.0.clone(), key.1), Cached { until, data: data.clone() })
 }
 
@@ -205,7 +205,7 @@ priv fn ask_everyone(config: DnsConfig, name: str, kind: Kind, deadline: u64) ->
         .Deferred => {
             if first.is_empty() { first = move spare } else {
                 // The others get half of the time.
-                let now = iroh.net.now_ns()
+                let now = hex2f_iroh.net.now_ns()
                 let half = now + (std.num.max(deadline, now) - now) / 2
                 let asked = try ask(first, name, kind, half)
                 match asked {
@@ -273,7 +273,7 @@ priv fn exchange(servers: Vec<Nameserver>, name: str, kind: Kind, deadline: u64)
     let rest = servers.filter { s => s.protocol != .Udp }
     if !udp.is_empty() {
         // Leave time for the others, should UDP be blocked.
-        let now = iroh.net.now_ns()
+        let now = hex2f_iroh.net.now_ns()
         let until = if rest.is_empty() { deadline } else { now + (std.num.max(deadline, now) - now) * 2 / 3 }
         match try ask_udp(udp, id, query, name, kind, until) {
             .Ok(got) => {
@@ -287,7 +287,7 @@ priv fn exchange(servers: Vec<Nameserver>, name: str, kind: Kind, deadline: u64)
         }
     }
     for s in rest {
-        if iroh.net.now_ns() >= deadline { break }
+        if hex2f_iroh.net.now_ns() >= deadline { break }
         match try ask_stream(s, query, deadline) {
             .Ok(m) => if m.id == id || s.protocol == .Https { return judge(m)? } else { last = .Failed("answer to another question") }
             .Err(e) => { last = .Failed("$e") }
@@ -314,25 +314,25 @@ priv const ROUNDS: u64 = 4
 priv fn ask_udp(servers: Vec<Nameserver>, id: u16, query: Vec<u8>, name: str, kind: Kind, deadline: u64) -> (Message, std.sys.SocketAddr)
     needs { std.sys.Net, std.sys.Poll } fails { DnsError }
 {
-    let sockets = iroh.net.UdpPair.any()
+    let sockets = hex2f_iroh.net.UdpPair.any()
     let got = race_udp(sockets, servers, id, query, name, kind, deadline)
     sockets.close()
     got ?? fail .TimedOut
 }
 
-priv fn race_udp(sockets: iroh.net.UdpPair, servers: Vec<Nameserver>, id: u16, query: Vec<u8>, name: str, kind: Kind, deadline: u64)
+priv fn race_udp(sockets: hex2f_iroh.net.UdpPair, servers: Vec<Nameserver>, id: u16, query: Vec<u8>, name: str, kind: Kind, deadline: u64)
     -> Option<(Message, std.sys.SocketAddr)> needs { std.sys.Net, std.sys.Poll }
 {
     let turn: u64 = 0
     let refused: Option<(Message, std.sys.SocketAddr)> = .None
     let buffer = std.bytes.Bytes.with_capacity(2048)
-    while iroh.net.now_ns() < deadline {
+    while hex2f_iroh.net.now_ns() < deadline {
         if turn < servers.len() * ROUNDS {
             let _ = sockets.send(servers[turn % servers.len()].addr, query)
         }
         turn += 1
         let pause = if turn % servers.len() == 0 { ASK_AGAIN_MS } else { NEXT_SERVER_MS }
-        let until = std.num.min(deadline, iroh.net.after_ms(pause))
+        let until = std.num.min(deadline, hex2f_iroh.net.after_ms(pause))
         loop {
             buffer.clear()
             while sockets.receive(mut buffer) is .Some(from) {
@@ -350,13 +350,13 @@ priv fn race_udp(sockets: iroh.net.UdpPair, servers: Vec<Nameserver>, id: u16, q
     refused
 }
 
-priv fn trust() -> tls.TrustStore needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
+priv fn trust() -> tls.TrustStore needs { std.sys.TlsRoots } fails { hex2f_iroh.net.StreamError } {
     tls.TrustStore.system() catch { _ => fail .Tls("no trusted roots") }
 }
 
 /// Asks one server over a stream of its own.
 priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { iroh.net.StreamError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { hex2f_iroh.net.StreamError }
 {
     let host = s.server_name.clone() ?? s.addr.ip().text()
     let framed = std.bytes.Bytes.new()
@@ -366,11 +366,11 @@ priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
         framed.push_str("Content-Type: application/dns-message\r\nContent-Length: ${query.len()}\r\nConnection: close\r\n\r\n")
     } else { framed.push_u16_be(query.len().to_u16()) }
     framed.push_bytes(query)
-    let stream = if s.protocol == .Tcp { iroh.net.dial([s.addr], deadline)? } else {
+    let stream = if s.protocol == .Tcp { hex2f_iroh.net.dial([s.addr], deadline)? } else {
         let client = tls.Client.from_config(tls.ClientConfig {
-            server_name: iroh.net.server_name(host), roots: trust()?, alpn: if s.protocol == .Https { ["http/1.1"] } else { [] }
+            server_name: hex2f_iroh.net.server_name(host), roots: trust()?, alpn: if s.protocol == .Https { ["http/1.1"] } else { [] }
         })
-        let dialed = try iroh.net.dial_tls([s.addr], client, deadline)
+        let dialed = try hex2f_iroh.net.dial_tls([s.addr], client, deadline)
         client.close()
         match move dialed {
             .Ok(open) => open
@@ -378,7 +378,7 @@ priv fn ask_stream(s: Nameserver, query: Vec<u8>, deadline: u64) -> Message
         }
     }
     if s.protocol == .Https {
-        let reply = iroh.net.exchange(move stream, framed, MAX_ANSWER, deadline)?
+        let reply = hex2f_iroh.net.exchange(move stream, framed, MAX_ANSWER, deadline)?
         if reply.head.status() != 200 { fail .BadReply }
         return decode(reply.body) catch { BadMessage {} => fail .BadReply }
     }

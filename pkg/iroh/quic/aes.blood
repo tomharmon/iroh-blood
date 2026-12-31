@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // AES in the forward direction on single blocks, which is all QUIC header protection asks for and
 // the one AES form `std.crypto` does not expose. All sixteen bytes go through the S-box at once, and

@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 // Connecting to a server known by name, with or without TLS, directly or through a proxy.
 
@@ -13,7 +13,7 @@ pub enum Roots {
 }
 
 /// The trust store to verify servers with.
-pub fn Roots.store(r: Roots) -> tls.TrustStore needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
+pub fn Roots.store(r: Roots) -> tls.TrustStore needs { std.sys.TlsRoots } fails { hex2f_iroh.net.StreamError } {
     let store = if r is .Only(_) { tls.TrustStore.new() } else {
         tls.TrustStore.system() catch { _ => fail .Tls("cannot read the system's trusted certificates") }
     }
@@ -65,7 +65,7 @@ pub fn Proxy.from_env() -> Option<Proxy> needs { std.sys.Env } {
 @derive(Eq)
 pub enum DialError {
     Dns(DnsError)
-    Stream(iroh.net.StreamError)
+    Stream(hex2f_iroh.net.StreamError)
     /// The proxy answered with this status instead of opening a tunnel.
     ProxyRefused(u16)
 }
@@ -88,17 +88,17 @@ pub struct DialOptions {
     pub prefer_v6: bool = false
 }
 
-priv fn client(host: str, roots: Roots) -> tls.Client needs { std.sys.TlsRoots } fails { iroh.net.StreamError } {
-    tls.Client.from_config(tls.ClientConfig { server_name: iroh.net.server_name(host), roots: roots.store()?, alpn: ["http/1.1"] })
+priv fn client(host: str, roots: Roots) -> tls.Client needs { std.sys.TlsRoots } fails { hex2f_iroh.net.StreamError } {
+    tls.Client.from_config(tls.ClientConfig { server_name: hex2f_iroh.net.server_name(host), roots: roots.store()?, alpn: ["http/1.1"] })
 }
 
-priv fn dial_one(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> iroh.net.Stream
+priv fn dial_one(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> hex2f_iroh.net.Stream
     needs { Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DialError }
 {
     let addrs = resolve(host, port, options.prefer_v6, deadline) catch { e => fail .Dns(e) }
-    if !is_tls { return iroh.net.dial(addrs, deadline) catch { e => fail .Stream(e) } }
+    if !is_tls { return hex2f_iroh.net.dial(addrs, deadline) catch { e => fail .Stream(e) } }
     let c = client(host, options.roots) catch { e => fail .Stream(e) }
-    let dialed = try iroh.net.dial_tls(addrs, c, deadline)
+    let dialed = try hex2f_iroh.net.dial_tls(addrs, c, deadline)
     c.close()
     match move dialed {
         .Ok(s) => s
@@ -107,7 +107,7 @@ priv fn dial_one(host: str, port: u16, is_tls: bool, options: DialOptions, deadl
 }
 
 /// Connects to `host`, encrypted if `is_tls`. The stream is meant for HTTP/1.1.
-pub fn dial(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> iroh.net.Stream
+pub fn dial(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: u64) -> hex2f_iroh.net.Stream
     needs { Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { DialError }
 {
     let .Some(proxy) = options.proxy else { return dial_one(host, port, is_tls, options, deadline)? }
@@ -136,7 +136,7 @@ pub fn dial(host: str, port: u16, is_tls: bool, options: DialOptions, deadline: 
     }
 }
 
-priv fn open_tunnel(move s: iroh.net.Stream, proxy: Proxy, target: str, deadline: u64) -> iroh.net.Stream
+priv fn open_tunnel(move s: hex2f_iroh.net.Stream, proxy: Proxy, target: str, deadline: u64) -> hex2f_iroh.net.Stream
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DialError }
 {
     let request = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
@@ -148,7 +148,7 @@ priv fn open_tunnel(move s: iroh.net.Stream, proxy: Proxy, target: str, deadline
     let got = std.bytes.Bytes.new()
     loop {
         stream = stream.receive_some(mut got, deadline) catch { e => fail .Stream(e) }
-        match try iroh.net.HttpHead.read(got) {
+        match try hex2f_iroh.net.HttpHead.read(got) {
             .Ok(.None) => {}
             .Ok(.Some(head)) => {
                 // Nobody speaks in the tunnel before we do.

@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// A packet we sent and have not heard about.
 struct SentPacket {
@@ -181,7 +181,7 @@ struct Path {
     peer_status_seq: Option<u64>
     /// Tell the peer its address as seen on this path.
     want_report: bool
-    observed: Option<iroh.base.IpPort>
+    observed: Option<hex2f_iroh.base.IpPort>
     observed_seq: Option<u64>
     stats: PathStats
     /// How the spin bit of the next packet is.

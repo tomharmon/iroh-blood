@@ -18,7 +18,7 @@ struct Entry {
     was_relayed: bool = false
 }
 
-fn Entry.note(mut e: Entry, addr: iroh.base.TransportAddr, stats: iroh.quic.PathStats) {
+fn Entry.note(mut e: Entry, addr: hex2f_iroh.base.TransportAddr, stats: hex2f_iroh.quic.PathStats) {
     e.fastest = std.num.min(e.fastest, stats.rtt)
     e.slowest = std.num.max(e.slowest, stats.rtt)
     if addr.is_ip() { e.was_direct = true }
@@ -26,16 +26,16 @@ fn Entry.note(mut e: Entry, addr: iroh.base.TransportAddr, stats: iroh.quic.Path
 }
 
 /// Passes on every connection that comes up.
-layer iroh.Hooks.Reporting(news: std.sync.Channel<iroh.Connection>): iroh.Hooks {
-    fn after_handshake(c: iroh.Connection) -> Option<iroh.Rejection> {
+layer hex2f_iroh.Hooks.Reporting(news: std.sync.Channel<hex2f_iroh.Connection>): hex2f_iroh.Hooks {
+    fn after_handshake(c: hex2f_iroh.Connection) -> Option<hex2f_iroh.Rejection> {
         let _ = news.try_send(c)
         .None
     }
 }
 
 /// Keeps the book up to date for as long as a connection lasts.
-fn watch(c: iroh.Connection, book: std.sync.Shared<std.sync.Mutex<Map<iroh.base.EndpointId, Entry>>>)
-    needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio }
+fn watch(c: hex2f_iroh.Connection, book: std.sync.Shared<std.sync.Mutex<Map<hex2f_iroh.base.EndpointId, Entry>>>)
+    needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio }
 {
     let .Some(who) = c.remote_id() else { return }
     examples.say("${who.short()}: connected, ${std.text.from_utf8(c.alpn()) ?? ""}")
@@ -62,8 +62,8 @@ fn watch(c: iroh.Connection, book: std.sync.Shared<std.sync.Mutex<Map<iroh.base.
 }
 
 /// Watches the next connection, while a task of its own waits for the one after that.
-fn follow(news: std.sync.Channel<iroh.Connection>, book: std.sync.Shared<std.sync.Mutex<Map<iroh.base.EndpointId, Entry>>>)
-    needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio }
+fn follow(news: std.sync.Channel<hex2f_iroh.Connection>, book: std.sync.Shared<std.sync.Mutex<Map<hex2f_iroh.base.EndpointId, Entry>>>)
+    needs { hex2f_iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio }
 {
     let .Ok(c) = try news.recv() else { return }
     scope {
@@ -74,7 +74,7 @@ fn follow(news: std.sync.Channel<iroh.Connection>, book: std.sync.Shared<std.syn
     }
 }
 
-fn show(book: std.sync.Shared<std.sync.Mutex<Map<iroh.base.EndpointId, Entry>>>) needs { std.sys.Stdio } {
+fn show(book: std.sync.Shared<std.sync.Mutex<Map<hex2f_iroh.base.EndpointId, Entry>>>) needs { std.sys.Stdio } {
     let lines: Vec<str> = []
     book.with_mutex { mut b => b.for_each { who, e =>
         lines.push("  ${who.short()}: ${e.open} open, ${e.closed} closed, round trip ${e.fastest} to ${e.slowest} us, direct ${e.was_direct}, relayed ${e.was_relayed}")
@@ -83,7 +83,7 @@ fn show(book: std.sync.Shared<std.sync.Mutex<Map<iroh.base.EndpointId, Entry>>>)
 }
 
 /// The protocol: whoever connects gets a greeting after a while.
-fn greet(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Clock } {
+fn greet(c: hex2f_iroh.Connection) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Clock } {
     let .Ok(s) = try c.open_uni() else { return }
     std.sys.Clock.sleep(std.time.millis(500))
     s.write(b"hi") ?? ()
@@ -92,8 +92,8 @@ fn greet(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Clock } {
 }
 
 /// Connects, and waits for the greeting.
-fn visit(to: iroh.base.EndpointAddr, o: iroh.Options) needs { iroh.Iroh, iroh.Hooks, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    let .Ok(e) = try iroh.Endpoint.bind(o) else { return }
+fn visit(to: hex2f_iroh.base.EndpointAddr, o: hex2f_iroh.Options) needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let .Ok(e) = try hex2f_iroh.Endpoint.bind(o) else { return }
     if (try e.connect(to, std.bytes.of_str(ALPN))) is .Ok(c) {
         if (try c.accept_uni()) is .Ok(r) { let _ = r.read_to_end(10) ?? [] }
         c.close(23, b"bye")
@@ -101,14 +101,14 @@ fn visit(to: iroh.base.EndpointAddr, o: iroh.Options) needs { iroh.Iroh, iroh.Ho
     e.close() ?? ()
 }
 
-pub fn main() fails { iroh.BindError } {
-    let news = std.sync.Channel.unbounded<iroh.Connection>()
+pub fn main() fails { hex2f_iroh.BindError } {
+    let news = std.sync.Channel.unbounded<hex2f_iroh.Connection>()
     defer news.release()
-    let book = std.sync.Shared.new_mutex(Map.new<iroh.base.EndpointId, Entry>())
+    let book = std.sync.Shared.new_mutex(Map.new<hex2f_iroh.base.EndpointId, Entry>())
     defer std.sync.Shared.release_mutex(move book)
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Reporting(news) } {
-        iroh.run() {
-            let server = iroh.Endpoint.bind(examples.setup(ALPN))?
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Reporting(news) } {
+        hex2f_iroh.run() {
+            let server = hex2f_iroh.Endpoint.bind(examples.setup(ALPN))?
             scope {
                 let monitoring = fork { follow(news, book) }
                 defer monitoring.join_ok()

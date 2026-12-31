@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // The tasks behind the endpoints: one supervisor, which starts all others, and for each endpoint one
 // that moves its datagrams.
@@ -9,7 +9,7 @@ namespace iroh
 @inline
 pub fn run<R>(body: || -> R fails E) -> R
     needs {
-        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     } fails E
 {
     scope {
@@ -32,7 +32,7 @@ priv fn wind_down() needs { Iroh } {
 /// Starts a task for each job, until everything is over.
 priv fn supervise()
     needs {
-        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let perch = Perch.at(0, .Endpoint)
@@ -60,7 +60,7 @@ priv fn supervise()
 
 priv fn work()
     needs {
-        Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let next: Option<Job> = .None
@@ -94,7 +94,7 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
     let arrived = Arrivals.new()
     let lot = std.bytes.Bytes.new()
     loop {
-        let departing: Vec<(iroh.base.IpPort, Vec<u8>)> = []
+        let departing: Vec<(hex2f_iroh.base.IpPort, Vec<u8>)> = []
         let is_busy = false
         let is_done = true
         let renew = false
@@ -131,7 +131,7 @@ priv fn drive(endpoint: u64) needs { Iroh, Hooks, std.sys.Net, std.sys.Poll } {
 
 /// What came of one turn of an endpoint.
 struct Turn {
-    departing: Vec<(iroh.base.IpPort, Vec<u8>)>
+    departing: Vec<(hex2f_iroh.base.IpPort, Vec<u8>)>
     /// There is more to do right away.
     is_busy: bool
     is_done: bool
@@ -170,7 +170,7 @@ fn State.turn(mut s: State, endpoint: u64, arrived: Arrivals) -> Turn {
 }
 
 /// Notes which ports the sockets have now.
-fn State.rebound(mut s: State, endpoint: u64, bound: Vec<iroh.base.IpPort>) {
+fn State.rebound(mut s: State, endpoint: u64, bound: Vec<hex2f_iroh.base.IpPort>) {
     let _ = s.seats.modify(endpoint) { mut seat => seat.bound = bound.clone() }
     s.ring(endpoint, .Surveyor)
 }

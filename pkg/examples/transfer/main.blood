@@ -95,7 +95,7 @@ fn Request.decode(body: [u8]) -> Option<Request> {
     .Some(.Download(if body[1] == 0 { .Bytes(n) } else { .Micros(n) }))
 }
 
-fn read_request(r: iroh.RecvStream) -> Option<Request> needs { iroh.Iroh, std.sys.Poll } {
+fn read_request(r: hex2f_iroh.RecvStream) -> Option<Request> needs { hex2f_iroh.Iroh, std.sys.Poll } {
     let .Ok(head) = try r.read_exact(4) else { return .None }
     let size = std.bytes.load_u32_be(head, 0).to_u64()
     if size > 32 { return .None }
@@ -104,16 +104,16 @@ fn read_request(r: iroh.RecvStream) -> Option<Request> needs { iroh.Iroh, std.sy
 }
 
 /// Sends as much as asked for, and waits for the other side to confirm that it has it all.
-fn send(s: iroh.SendStream, r: iroh.RecvStream, how: Length) -> u64
-    needs { iroh.Iroh, std.sys.Poll } fails { iroh.WriteError, iroh.ReadError }
+fn send(s: hex2f_iroh.SendStream, r: hex2f_iroh.RecvStream, how: Length) -> u64
+    needs { hex2f_iroh.Iroh, std.sys.Poll } fails { hex2f_iroh.WriteError, hex2f_iroh.ReadError }
 {
     let data: Vec<u8> = Vec.filled(CHUNK, 0xab)
-    let began = iroh.net.now_ns()
+    let began = hex2f_iroh.net.now_ns()
     let total: u64 = 0
     loop {
         let n = match how {
             .Bytes(all) => std.num.min(CHUNK, all - total)
-            .Micros(t) => if iroh.net.now_ns() - began < t * 1_000 { CHUNK } else { 0 }
+            .Micros(t) => if hex2f_iroh.net.now_ns() - began < t * 1_000 { CHUNK } else { 0 }
         }
         if n == 0 { break }
         s.write(data[0..n])?
@@ -125,7 +125,7 @@ fn send(s: iroh.SendStream, r: iroh.RecvStream, how: Length) -> u64
 }
 
 /// Reads all there is, then confirms by ending our side of the stream.
-fn drain(s: iroh.SendStream, r: iroh.RecvStream) -> u64 needs { iroh.Iroh, std.sys.Poll } fails { iroh.WriteError, iroh.ReadError } {
+fn drain(s: hex2f_iroh.SendStream, r: hex2f_iroh.RecvStream) -> u64 needs { hex2f_iroh.Iroh, std.sys.Poll } fails { hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
     let total: u64 = 0
     while r.read(1_048_576)? is .Some(d) { total += d.len() }
     s.finish()?
@@ -133,13 +133,13 @@ fn drain(s: iroh.SendStream, r: iroh.RecvStream) -> u64 needs { iroh.Iroh, std.s
 }
 
 fn say_speed(what: str, bytes: u64, began: u64) needs { std.sys.Stdio } {
-    let us = std.num.max((iroh.net.now_ns() - began) / 1_000, 1)
+    let us = std.num.max((hex2f_iroh.net.now_ns() - began) / 1_000, 1)
     // Bytes per microsecond are megabytes per second.
     examples.say("$what $bytes bytes in ${us / 1_000} ms, ${bytes / us} MB/s")
 }
 
 /// Tells whenever the connection takes another path, until it ends.
-fn watch_paths(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
+fn watch_paths(c: hex2f_iroh.Connection) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } {
     let seen: u64 = 0
     loop {
         let events = c.path_events(mut seen) ?? []
@@ -154,14 +154,14 @@ fn watch_paths(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdi
     }
 }
 
-fn serve(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
+fn serve(c: hex2f_iroh.Connection) needs { hex2f_iroh.Iroh, std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
     let who = if c.remote_id() is .Some(id) { id.short() } else { return }
     examples.say("[$who] connected")
     scope {
         let watching = fork { watch_paths(c) }
         defer watching.join_ok()
         let why = c.serve_bi { s, r =>
-            let began = iroh.net.now_ns()
+            let began = hex2f_iroh.net.now_ns()
             match read_request(r) {
                 .None => s.reset(0)
                 .Some(.Download(how)) => { let n: Option<u64> = try send(s, r, how); if n is .Some(x) { say_speed("[$who] sent", x, began) } }
@@ -172,22 +172,22 @@ fn serve(c: iroh.Connection) needs { iroh.Iroh, std.tasks.Tasks, std.sys.Poll, s
     }
 }
 
-fn download(c: iroh.Connection, how: Length) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    let began = iroh.net.now_ns()
+fn download(c: hex2f_iroh.Connection, how: Length) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
+    let began = hex2f_iroh.net.now_ns()
     let (s, r) = c.open_bi()?
     s.write(Request.Download(how).encode())?
     say_speed("received", drain(s, r)?, began)
 }
 
-fn upload(c: iroh.Connection, how: Length) needs { iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    let began = iroh.net.now_ns()
+fn upload(c: hex2f_iroh.Connection, how: Length) needs { hex2f_iroh.Iroh, std.sys.Poll, std.sys.Stdio } fails { hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
+    let began = hex2f_iroh.net.now_ns()
     let (s, r) = c.open_bi()?
     s.write(Request.Upload.encode())?
     say_speed("sent", send(s, r, how)?, began)
 }
 
 fn provide_data()
-    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { iroh.BindError }
+    needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Env, std.sys.Stdio } fails { hex2f_iroh.BindError }
 {
     let e = open(examples.setup(ALPN))?
     scope {
@@ -200,20 +200,20 @@ fn provide_data()
 }
 
 /// With the key from the environment, if there is one.
-fn open(o: iroh.Options) -> iroh.Endpoint needs { iroh.Iroh, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { iroh.BindError } {
+fn open(o: hex2f_iroh.Options) -> hex2f_iroh.Endpoint needs { hex2f_iroh.Iroh, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { hex2f_iroh.BindError } {
     let hex = std.sys.Env.var("IROH_SECRET") ?? ""
-    if hex.is_empty() { return iroh.Endpoint.bind(o)? }
-    let key = iroh.base.SecretKey.parse(hex) catch { why => {
+    if hex.is_empty() { return hex2f_iroh.Endpoint.bind(o)? }
+    let key = hex2f_iroh.base.SecretKey.parse(hex) catch { why => {
         examples.say("IROH_SECRET is no key: $why")
-        return iroh.Endpoint.bind(o)?
+        return hex2f_iroh.Endpoint.bind(o)?
     } }
     defer key.wipe()
-    iroh.Endpoint.bind_as(key, o)?
+    hex2f_iroh.Endpoint.bind_as(key, o)?
 }
 
 fn fetch(f: Fetch) -> u8
-    needs { iroh.Iroh, iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
-    fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError }
+    needs { hex2f_iroh.Iroh, hex2f_iroh.Hooks, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError }
 {
     let .Some(to) = examples.parse_addr(f.to) else {
         examples.say("that is no address of an endpoint")
@@ -221,9 +221,9 @@ fn fetch(f: Fetch) -> u8
     }
     let how: Length = if f.size is .Some(n) { .Bytes(n) } else { .Micros(f.seconds * 1_000_000) }
     let e = open(examples.setup(""))?
-    let began = iroh.net.now_ns()
+    let began = hex2f_iroh.net.now_ns()
     let c = e.connect(to, std.bytes.of_str(ALPN))?
-    examples.say("connected after ${(iroh.net.now_ns() - began) / 1_000_000} ms")
+    examples.say("connected after ${(hex2f_iroh.net.now_ns() - began) / 1_000_000} ms")
     scope {
         let watching = fork { watch_paths(c) }
         defer watching.join_ok()
@@ -246,11 +246,11 @@ fn fetch(f: Fetch) -> u8
     0
 }
 
-pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+pub fn main() -> u8 fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
         let command = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
         let code: u8 = 0
-        iroh.run() {
+        hex2f_iroh.run() {
             match command {
                 .Provide(_) => provide_data()?
                 .Fetch(f) => { code = fetch(f)? }

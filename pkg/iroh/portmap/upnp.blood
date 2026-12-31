@@ -1,4 +1,4 @@
-namespace iroh.portmap
+namespace hex2f_iroh.portmap
 
 // The texts of UPnP: finding a router, reading what it offers, and asking it for a port. No I/O in
 // here.
@@ -13,7 +13,7 @@ fn search_text() -> str {
 /// Where the device that answered describes itself. Only an address of its own will do, or anyone in
 /// the network could make us send requests anywhere.
 fn description_url(answer: [u8], from: std.sys.SocketAddr) -> Option<(std.sys.SocketAddr, str)> {
-    let .Some(head) = iroh.net.HttpHead.read(answer) catch { iroh.net.BadHttp {} => .None } else { return .None }
+    let .Some(head) = hex2f_iroh.net.HttpHead.read(answer) catch { hex2f_iroh.net.BadHttp {} => .None } else { return .None }
     let .Some(location) = head.field("location") else { return .None }
     let url = std.url.parse(location) catch { std.Malformed { .. } => return .None }
     if url.scheme != "http" { return .None }

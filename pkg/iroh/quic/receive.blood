@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // What arrives: finding out which path and keys a packet belongs to, and acting on its frames.
 
@@ -8,7 +8,7 @@ namespace iroh.quic
 /// Whatever is wrong with the datagram is either ignored, since anyone can send garbage, or ends
 /// the connection, if only the peer could have sent it.
 pub fn Connection.receive(
-    mut c: Connection, now: u64, from: Route, datagram: [u8], key: iroh.base.SecretKey, mut vault: TicketVault
+    mut c: Connection, now: u64, from: Route, datagram: [u8], key: hex2f_iroh.base.SecretKey, mut vault: TicketVault
 ) {
     if c.phase == .Drained { return }
     let path: Option<u32> = .None
@@ -110,7 +110,7 @@ priv fn Connection.may_roam(c: Connection) -> bool {
 
 /// Handles one packet, returning whether it could be decrypted.
 priv fn Connection.on_packet(
-    mut c: Connection, now: u64, from: Route, datagram: [u8], head: PacketHead, id: u32, key: iroh.base.SecretKey
+    mut c: Connection, now: u64, from: Route, datagram: [u8], head: PacketHead, id: u32, key: hex2f_iroh.base.SecretKey
     mut vault: TicketVault
 ) -> bool fails { TransportError } {
     match head.kind {
@@ -296,7 +296,7 @@ priv fn Connection.cid_path(c: Connection, named: Option<u32>) -> Option<u32> fa
 }
 
 priv fn Connection.on_frame(
-    mut c: Connection, now: u64, from: Route, level: Level, here: u32, move f: Frame, key: iroh.base.SecretKey, mut vault: TicketVault
+    mut c: Connection, now: u64, from: Route, level: Level, here: u32, move f: Frame, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault
 ) fails { TransportError } {
     match move f {
         // Blocked notices tell us only that a limit works.
@@ -513,7 +513,7 @@ priv fn Connection.on_path_abandon(mut c: Connection, now: u64, id: u32, code: u
 // The handshake.
 
 priv fn Connection.on_crypto(
-    mut c: Connection, now: u64, level: Level, offset: u64, data: [u8], key: iroh.base.SecretKey, mut vault: TicketVault
+    mut c: Connection, now: u64, level: Level, offset: u64, data: [u8], key: hex2f_iroh.base.SecretKey, mut vault: TicketVault
 ) fails { TransportError } {
     let slot = crypto_slot(level)
     if offset + data.len() > c.crypto_in[slot].read_at + c.config.crypto_buffer {
@@ -530,7 +530,7 @@ priv fn Connection.on_crypto(
 
 /// Goes on connecting after an `Event.Judge` whose proof turned out good. Without this the
 /// connection never gets anywhere, so `close` it if the proof is bad.
-fn Connection.approve(mut c: Connection, now: u64, key: iroh.base.SecretKey, mut vault: TicketVault) {
+fn Connection.approve(mut c: Connection, now: u64, key: hex2f_iroh.base.SecretKey, mut vault: TicketVault) {
     let done = try {
         c.tls.approve(key, mut vault, now / MILLIS) catch { TlsError { alert, why } => fail TransportError.new(.Crypto(alert), why) }
         c.pump_tls(now)?

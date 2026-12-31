@@ -1,10 +1,10 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Finding the addresses of other endpoints, and making our own known.
 
 /// Something that is known about an endpoint, and who says so.
 pub struct Located {
-    pub info: iroh.dns.EndpointInfo
+    pub info: hex2f_iroh.dns.EndpointInfo
     /// "memory", "dns", "pkarr" or "hooks".
     pub source: str
     /// When it was published, in microseconds of Unix time, if the source tells.
@@ -13,10 +13,10 @@ pub struct Located {
 
 /// Remembers addresses of another endpoint, in addition to those it already knows, for when we
 /// connect to it by its identity alone. Any user data replaces the earlier.
-pub fn Endpoint.remember(e: Endpoint, info: iroh.dns.EndpointInfo) needs { Iroh } {
+pub fn Endpoint.remember(e: Endpoint, info: hex2f_iroh.dns.EndpointInfo) needs { Iroh } {
     Iroh.with { mut s =>
         let _ = s.seats.modify(e.number) { mut seat =>
-            let all = seat.known.lookup(info.id) ?? iroh.dns.EndpointInfo.new(info.id)
+            let all = seat.known.lookup(info.id) ?? hex2f_iroh.dns.EndpointInfo.new(info.id)
             for a in info.addrs() { all.add(a) }
             all.user_data = info.user_data.clone()
             seat.known.insert(info.id, all)
@@ -26,14 +26,14 @@ pub fn Endpoint.remember(e: Endpoint, info: iroh.dns.EndpointInfo) needs { Iroh 
 }
 
 /// What `remember` was told about an endpoint.
-pub fn Endpoint.recall(e: Endpoint, id: iroh.base.EndpointId) -> Option<iroh.dns.EndpointInfo> needs { Iroh } {
-    let out: Option<iroh.dns.EndpointInfo> = .None
+pub fn Endpoint.recall(e: Endpoint, id: hex2f_iroh.base.EndpointId) -> Option<hex2f_iroh.dns.EndpointInfo> needs { Iroh } {
+    let out: Option<hex2f_iroh.dns.EndpointInfo> = .None
     Iroh.with { mut s => if s.seats.get_view(e.number) is .Some(seat) { out = seat.known.lookup(id) } }
     out
 }
 
 /// Forgets what `remember` was told about an endpoint. False if there was nothing.
-pub fn Endpoint.forget(e: Endpoint, id: iroh.base.EndpointId) -> bool needs { Iroh } {
+pub fn Endpoint.forget(e: Endpoint, id: hex2f_iroh.base.EndpointId) -> bool needs { Iroh } {
     let out = false
     Iroh.with { mut s => { let _ = s.seats.modify(e.number) { mut seat => out = seat.known.remove(id).is_some() } } }
     out
@@ -41,8 +41,8 @@ pub fn Endpoint.forget(e: Endpoint, id: iroh.base.EndpointId) -> bool needs { Ir
 
 /// Asks every source about an endpoint, and waits for all the answers. Connecting does this by
 /// itself, and does not wait for more than it needs.
-pub fn Endpoint.locate(e: Endpoint, id: iroh.base.EndpointId) -> Vec<Located>
-    needs { Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+pub fn Endpoint.locate(e: Endpoint, id: hex2f_iroh.base.EndpointId) -> Vec<Located>
+    needs { Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let out = std.sync.Channel.unbounded<Located>()
     let _ = search(e, id, out)
@@ -50,7 +50,7 @@ pub fn Endpoint.locate(e: Endpoint, id: iroh.base.EndpointId) -> Vec<Located>
 }
 
 /// Changes what is published along with our addresses.
-pub fn Endpoint.set_user_data(e: Endpoint, data: Option<iroh.dns.UserData>) needs { Iroh } {
+pub fn Endpoint.set_user_data(e: Endpoint, data: Option<hex2f_iroh.dns.UserData>) needs { Iroh } {
     Iroh.with { mut s =>
         let _ = s.seats.modify(e.number) { mut seat => seat.options.user_data = data.clone() }
         s.ring(e.number, .Publisher)
@@ -60,8 +60,8 @@ pub fn Endpoint.set_user_data(e: Endpoint, data: Option<iroh.dns.UserData>) need
 // Looking.
 
 /// Looks up an endpoint for someone who wants to connect to it.
-fn look_up(endpoint: u64, id: iroh.base.EndpointId)
-    needs { Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+fn look_up(endpoint: u64, id: hex2f_iroh.base.EndpointId)
+    needs { Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let me: Option<Endpoint> = .None
     Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, _ =>
@@ -85,11 +85,11 @@ fn look_up(endpoint: u64, id: iroh.base.EndpointId)
 }
 
 /// Asks all sources at once, and passes on what they find as it comes. Answers what went wrong.
-priv fn search(e: Endpoint, id: iroh.base.EndpointId, found: std.sync.Channel<Located>) -> Vec<str>
-    needs { Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+priv fn search(e: Endpoint, id: hex2f_iroh.base.EndpointId, found: std.sync.Channel<Located>) -> Vec<str>
+    needs { Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let lookups: Vec<Lookup> = []
-    let dial = iroh.dns.DialOptions {}
+    let dial = hex2f_iroh.dns.DialOptions {}
     let endpoint = e.number
     Iroh.with { mut s => if s.seats.get_view(endpoint) is .Some(seat) {
         lookups = seat.options.lookups.clone()
@@ -112,18 +112,18 @@ priv fn search(e: Endpoint, id: iroh.base.EndpointId, found: std.sync.Channel<Lo
 struct Fruitless { what: str }
 
 /// Asks one source.
-priv fn ask(e: Endpoint, id: iroh.base.EndpointId, where: Lookup, dial: iroh.dns.DialOptions, found: std.sync.Channel<Located>)
-    needs { Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Fruitless }
+priv fn ask(e: Endpoint, id: hex2f_iroh.base.EndpointId, where: Lookup, dial: hex2f_iroh.dns.DialOptions, found: std.sync.Channel<Located>)
+    needs { Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Fruitless }
 {
     match where {
         .Dns(origin) => {
-            let info = iroh.dns.find_endpoint_staggered(id, origin, STAGGER_MS, iroh.dns.TIMEOUT_MS) catch { why => fail Fruitless { what: "dns: $why" } }
+            let info = hex2f_iroh.dns.find_endpoint_staggered(id, origin, STAGGER_MS, hex2f_iroh.dns.TIMEOUT_MS) catch { why => fail Fruitless { what: "dns: $why" } }
             let _ = found.try_send(Located { info, source: "dns", updated_at: .None })
         }
         .Pkarr(o) => {
             if !o.resolves { return }
             let packet = PkarrClient { url: o.url.clone(), dial: dial.clone() }.resolve(id) catch { why => fail Fruitless { what: "pkarr: $why" } }
-            let info = iroh.dns.EndpointInfo.from_packet(packet) catch { why => fail Fruitless { what: "pkarr: $why" } }
+            let info = hex2f_iroh.dns.EndpointInfo.from_packet(packet) catch { why => fail Fruitless { what: "pkarr: $why" } }
             let _ = found.try_send(Located { info, source: "pkarr", updated_at: .Some(packet.timestamp()) })
         }
         .Hooks => Hooks.find(e, id) { info => if info.id == id { let _ = found.try_send(Located { info: info.clone(), source: "hooks", updated_at: .None }) } } catch {
@@ -139,10 +139,10 @@ priv const STAGGER_MS: [u64; 6] = [200, 300, 600, 1_000, 2_000, 3_000]
 
 /// Keeps our addresses published by way of the endpoint's lookup number `which` until it closes.
 fn publish(endpoint: u64, which: u64)
-    needs { Iroh, Hooks, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    needs { Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let perch = Perch.at(endpoint, .Publisher)
-    let done: Option<iroh.dns.EndpointInfo> = .None
+    let done: Option<hex2f_iroh.dns.EndpointInfo> = .None
     let failures: u64 = 0
     // When to publish even if nothing has changed.
     let again_at: Option<u64> = .None
@@ -151,18 +151,18 @@ fn publish(endpoint: u64, which: u64)
         Iroh.with { mut s => plan = s.publish_plan(endpoint, which) }
         let .Some(p) = plan else { break }
         let is_worthwhile = p.info.has_addrs() || p.info.user_data.is_some() || done.is_some()
-        let is_due = if again_at is .Some(t) { iroh.net.now_ns() >= t } else { false }
+        let is_due = if again_at is .Some(t) { hex2f_iroh.net.now_ns() >= t } else { false }
         if is_worthwhile && (is_due || done != .Some(p.info.clone())) && !(failures > 0 && !is_due) {
             match p.how {
                 .Pkarr(o) => {
                     if put_while_open(endpoint, o, p.info, p.dial) {
                         failures = 0
                         done = .Some(p.info.clone())
-                        again_at = .Some(iroh.net.after_ms(o.republish_ms))
+                        again_at = .Some(hex2f_iroh.net.after_ms(o.republish_ms))
                     } else {
                         // Ever more patience with a server that is having a hard time.
                         failures += 1
-                        again_at = .Some(iroh.net.after_ms(std.num.min(failures, MAX_REST_S) * 1_000))
+                        again_at = .Some(hex2f_iroh.net.after_ms(std.num.min(failures, MAX_REST_S) * 1_000))
                     }
                 }
                 .Hooks => {
@@ -183,8 +183,8 @@ priv const MAX_REST_S: u64 = 60
 priv struct PublishPlan {
     me: Endpoint
     how: Lookup
-    info: iroh.dns.EndpointInfo
-    dial: iroh.dns.DialOptions
+    info: hex2f_iroh.dns.EndpointInfo
+    dial: hex2f_iroh.dns.DialOptions
 }
 
 priv fn State.publish_plan(mut s: State, endpoint: u64, which: u64) -> Option<PublishPlan> {
@@ -192,7 +192,7 @@ priv fn State.publish_plan(mut s: State, endpoint: u64, which: u64) -> Option<Pu
     let .Some(seat) = s.seats.get_view(endpoint) else { return .None }
     if n.is_closing || which >= seat.options.lookups.len() { return .None }
     let how = seat.options.lookups[which].clone()
-    let all = iroh.dns.EndpointInfo.from_addr(n.addr())
+    let all = hex2f_iroh.dns.EndpointInfo.from_addr(n.addr())
     all.user_data = seat.options.user_data.clone()
     let info = seat.options.publish.apply(all)
     if how is .Pkarr(o) { info = o.filter.apply(info) }
@@ -200,8 +200,8 @@ priv fn State.publish_plan(mut s: State, endpoint: u64, which: u64) -> Option<Pu
 }
 
 /// Publishes to a pkarr relay, unless the endpoint closes meanwhile.
-priv fn put_while_open(endpoint: u64, o: PkarrOptions, info: iroh.dns.EndpointInfo, dial: iroh.dns.DialOptions) -> bool
-    needs { Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+priv fn put_while_open(endpoint: u64, o: PkarrOptions, info: hex2f_iroh.dns.EndpointInfo, dial: hex2f_iroh.dns.DialOptions) -> bool
+    needs { Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let key = key_of(endpoint)
     let signed = try info.sign(key, unix_us(), o.ttl)

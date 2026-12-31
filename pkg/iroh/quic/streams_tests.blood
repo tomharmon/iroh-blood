@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 priv struct StreamPair { a: Streams, b: Streams, rng: std.rand.Rng, loss: u64 }
 

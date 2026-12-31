@@ -1,11 +1,11 @@
-namespace iroh
+namespace hex2f_iroh
 
 // The UDP sockets of an endpoint.
 
 /// A socket to bind.
 @derive(Copy)
 pub struct Bind {
-    pub addr: iroh.base.IpPort
+    pub addr: hex2f_iroh.base.IpPort
     /// The network this socket serves, as the number of leading bits of `addr` that make it up.
     /// Datagrams go out of the socket with the narrowest network their destination is in.
     pub prefix_len: u8 = 0
@@ -18,8 +18,8 @@ pub struct Bind {
 /// Any free port, on IPv4 and, where the system has it, IPv6.
 pub fn any_port() -> Vec<Bind> {
     [
-        Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0)) }
-        Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.unspecified_v6(0)), is_required: false }
+        Bind { addr: hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.unspecified(0)) }
+        Bind { addr: hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.unspecified_v6(0)), is_required: false }
     ]
 }
 
@@ -27,7 +27,7 @@ pub fn any_port() -> Vec<Bind> {
 pub enum BindError {
     /// Two sockets of the same family want to be the default.
     TwoDefaults
-    Failed { addr: iroh.base.IpPort, why: str }
+    Failed { addr: hex2f_iroh.base.IpPort, why: str }
     /// The system had no randomness for us.
     NoRandomness
 }
@@ -43,7 +43,7 @@ impl Show for BindError {
 }
 
 priv linear struct Bound {
-    udp: iroh.net.Udp
+    udp: hex2f_iroh.net.Udp
     wish: Bind
 }
 
@@ -57,7 +57,7 @@ fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { Bind
     let all = Vec.new_linear<Bound>()
     let failure: Option<BindError> = .None
     for w in wishes {
-        match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
+        match move try hex2f_iroh.net.Udp.bind(w.addr.socket_addr()) {
             .Ok(udp) => all.push_linear(Bound { udp: move udp, wish: w })
             .Err(e) => if w.is_required && failure.is_none() { failure = .Some(.Failed { addr: w.addr, why: "$e" }) }
         }
@@ -71,8 +71,8 @@ fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { Bind
 }
 
 /// The addresses the sockets are bound to.
-fn Sockets.addrs(s: Sockets) -> Vec<iroh.base.IpPort> {
-    let out: Vec<iroh.base.IpPort> = []
+fn Sockets.addrs(s: Sockets) -> Vec<hex2f_iroh.base.IpPort> {
+    let out: Vec<hex2f_iroh.base.IpPort> = []
     for i in 0..s.all.len_linear() {
         let b = s.all.view_linear()[i]
         out.push(b.wish.addr.with_port(b.udp.port()))
@@ -83,7 +83,7 @@ fn Sockets.addrs(s: Sockets) -> Vec<iroh.base.IpPort> {
 /// Sends datagrams in their order, each from the socket that suits its destination best. Those that
 /// follow each other to one address, and have one size, leave together; a shorter one can be their last.
 /// `lot` is scratch space, passed in so that it need not be made anew each time.
-fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot: std.bytes.Bytes) needs { std.sys.Net } {
+fn Sockets.send(s: Sockets, datagrams: Vec<(hex2f_iroh.base.IpPort, Vec<u8>)>, mut lot: std.bytes.Bytes) needs { std.sys.Net } {
     let at: u64 = 0
     while at < datagrams.len() {
         let to = datagrams[at].0
@@ -91,9 +91,9 @@ fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot
         let end = at + 1
         lot.clear()
         lot.push_bytes(datagrams[at].1)
-        while end < datagrams.len() && end - at < iroh.net.MAX_LOT {
+        while end < datagrams.len() && end - at < hex2f_iroh.net.MAX_LOT {
             let len = datagrams[end].1.len()
-            if len == 0 || len > size || lot.len() + len > iroh.net.MAX_LOT_SIZE || datagrams[end].0 != to { break }
+            if len == 0 || len > size || lot.len() + len > hex2f_iroh.net.MAX_LOT_SIZE || datagrams[end].0 != to { break }
             lot.push_bytes(datagrams[end].1)
             end += 1
             if len < size { break }
@@ -104,7 +104,7 @@ fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot
 }
 
 /// The socket that suits a destination best.
-priv fn Sockets.pick(s: Sockets, to: iroh.base.IpPort) -> Option<u64> {
+priv fn Sockets.pick(s: Sockets, to: hex2f_iroh.base.IpPort) -> Option<u64> {
     let best: Option<u64> = .None
     let best_len: u64 = 0
     for i in 0..s.all.len_linear() {
@@ -125,14 +125,14 @@ priv fn Sockets.pick(s: Sockets, to: iroh.base.IpPort) -> Option<u64> {
 struct Arrivals {
     priv bytes: std.bytes.Bytes
     /// Who sent each, and where it ends.
-    priv marks: Vec<(iroh.base.IpPort, u64)>
+    priv marks: Vec<(hex2f_iroh.base.IpPort, u64)>
 }
 
 fn Arrivals.new() -> Arrivals { Arrivals { bytes: std.bytes.Bytes.new(), marks: [] } }
 
 fn Arrivals.is_empty(a: Arrivals) -> bool { a.marks.is_empty() }
 
-fn Arrivals.each(a: Arrivals, take: |iroh.base.IpPort, [u8]| -> ()) {
+fn Arrivals.each(a: Arrivals, take: |hex2f_iroh.base.IpPort, [u8]| -> ()) {
     let start: u64 = 0
     for m in a.marks {
         take(m.0, a.bytes.view_of()[start..m.1])
@@ -151,7 +151,7 @@ fn Sockets.receive(s: Sockets, mut into: Arrivals, max: u64) needs { std.sys.Net
             if into.marks.len() >= max { break }
             let at = into.bytes.len()
             let .Some((from, size)) = s.all.view_linear()[i].udp.receive_lot(mut into.bytes) else { break }
-            let who = iroh.base.IpPort.new(from)
+            let who = hex2f_iroh.base.IpPort.new(from)
             while at < into.bytes.len() {
                 at = std.num.min(at + size, into.bytes.len())
                 into.marks.push((who, at))
@@ -188,10 +188,10 @@ fn Sockets.renew(move s: Sockets) -> Sockets needs { std.sys.Net } {
     let made = Vec.new_linear<Bound>()
     for i in 0..wishes.len() {
         let w = wishes[i]
-        let again = try iroh.net.Udp.bind(ports[i].socket_addr())
+        let again = try hex2f_iroh.net.Udp.bind(ports[i].socket_addr())
         match move again {
             .Ok(udp) => made.push_linear(Bound { udp: move udp, wish: w })
-            .Err(_) => match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
+            .Err(_) => match move try hex2f_iroh.net.Udp.bind(w.addr.socket_addr()) {
                 .Ok(udp) => made.push_linear(Bound { udp: move udp, wish: w })
                 .Err(_) => {}
             }

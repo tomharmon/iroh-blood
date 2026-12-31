@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// Keys for both directions at one encryption level.
 struct LevelKeys {

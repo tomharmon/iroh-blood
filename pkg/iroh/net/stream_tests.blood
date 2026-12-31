@@ -1,4 +1,4 @@
-namespace iroh.net
+namespace hex2f_iroh.net
 
 /// Sends `total` bytes, and answers whether they came back followed by a clean end.
 priv fn talk(port: u16, total: u64) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { StreamError } {

@@ -9,7 +9,7 @@ priv const ALPN: str = "iroh-example/echo/0"
 
 /// Takes what one endpoint wants to send, and hands it to the other as coming from `name`. Ends with the
 /// endpoint.
-fn carry(from: iroh.Transport, to: iroh.Transport, name: str) needs { iroh.Iroh, std.sys.Poll } {
+fn carry(from: hex2f_iroh.Transport, to: hex2f_iroh.Transport, name: str) needs { hex2f_iroh.Iroh, std.sys.Poll } {
     loop {
         let some = from.outgoing(64) ?? []
         if some.is_empty() { return }
@@ -18,27 +18,27 @@ fn carry(from: iroh.Transport, to: iroh.Transport, name: str) needs { iroh.Iroh,
     }
 }
 
-fn settings(keep_ip: bool) -> iroh.Options {
+fn settings(keep_ip: bool) -> hex2f_iroh.Options {
     // Without sockets, our transport is all there is. With them, prefer it nevertheless.
-    let prefer: Map<u64, iroh.Bias> = Map.new()
-    prefer.insert(iroh.TRANSPORT_TEST, iroh.Bias { head_start: 1_000_000 })
-    iroh.Options {
-        binds: if keep_ip { iroh.any_port() } else { [] }
-        transports: [iroh.TRANSPORT_TEST]
-        path_policy: iroh.PathPolicy { custom: move prefer }
+    let prefer: Map<u64, hex2f_iroh.Bias> = Map.new()
+    prefer.insert(hex2f_iroh.TRANSPORT_TEST, hex2f_iroh.Bias { head_start: 1_000_000 })
+    hex2f_iroh.Options {
+        binds: if keep_ip { hex2f_iroh.any_port() } else { [] }
+        transports: [hex2f_iroh.TRANSPORT_TEST]
+        path_policy: hex2f_iroh.PathPolicy { custom: move prefer }
         alpns: [std.bytes.of_str(ALPN)]
-        ..iroh.direct_options()
+        ..hex2f_iroh.direct_options()
     }
 }
 
-pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+pub fn main() fails { hex2f_iroh.BindError, hex2f_iroh.ConnectError, hex2f_iroh.ConnectionError, hex2f_iroh.WriteError, hex2f_iroh.ReadError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, hex2f_iroh.dns.Dns.Live, hex2f_iroh.Iroh.Live, hex2f_iroh.Hooks.Open } {
         let keep_ip = std.os.args().contains("--keep-ip")
-        iroh.run() {
-            let server = iroh.Endpoint.bind(settings(keep_ip))?
-            let client = iroh.Endpoint.bind(settings(keep_ip))?
-            let .Some(here) = client.transport(iroh.TRANSPORT_TEST) else { return }
-            let .Some(there) = server.transport(iroh.TRANSPORT_TEST) else { return }
+        hex2f_iroh.run() {
+            let server = hex2f_iroh.Endpoint.bind(settings(keep_ip))?
+            let client = hex2f_iroh.Endpoint.bind(settings(keep_ip))?
+            let .Some(here) = client.transport(hex2f_iroh.TRANSPORT_TEST) else { return }
+            let .Some(there) = server.transport(hex2f_iroh.TRANSPORT_TEST) else { return }
             // Goes into the server's address, by which the client learns how to reach it.
             there.set_addrs([std.bytes.of_str("server")])
             scope {

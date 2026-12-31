@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 /// An address on a transport this library does not know: a registered transport number and bytes
 /// only that transport understands.

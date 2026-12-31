@@ -1,11 +1,11 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // The client's end of a relay connection.
 
 @derive(Eq)
 pub enum RelayError {
-    Dial(iroh.dns.DialError)
-    Stream(iroh.net.StreamError)
+    Dial(hex2f_iroh.dns.DialError)
+    Stream(hex2f_iroh.net.StreamError)
     /// The relay speaks none of the protocol versions we would settle for.
     NoCommonVersion
     /// The server answered the upgrade request with this status, so it may not be a relay at all.
@@ -55,7 +55,7 @@ priv enum Phase {
 /// A client's side of the protocol, apart from the bytes of its connection: feed it what arrives
 /// with `receive`, and send what `outgoing` answers.
 pub struct Link {
-    priv relay: iroh.base.RelayUrl
+    priv relay: hex2f_iroh.base.RelayUrl
     priv min_version: Version
     priv version: Version
     priv phase: Phase
@@ -108,11 +108,11 @@ pub fn Link.close(mut l: Link) { l.socket.close() }
 
 /// Takes bytes that have arrived and appends the messages in them to `into`. `key` proves who we
 /// are when the relay asks.
-pub fn Link.receive(mut l: Link, bytes: [u8], key: iroh.base.SecretKey, mut into: Vec<FromRelay>) fails { RelayError } {
+pub fn Link.receive(mut l: Link, bytes: [u8], key: hex2f_iroh.base.SecretKey, mut into: Vec<FromRelay>) fails { RelayError } {
     let messages: Vec<Vec<u8>> = []
     if l.phase is .Upgrading(accept) {
         l.head.push_bytes(bytes)
-        let .Some(head) = iroh.net.HttpHead.read(l.head) catch { iroh.net.BadHttp {} => fail .Violation } else { return }
+        let .Some(head) = hex2f_iroh.net.HttpHead.read(l.head) catch { hex2f_iroh.net.BadHttp {} => fail .Violation } else { return }
         l.version = l.check_upgrade(head, accept)?
         l.phase = .Greeting
         let rest = l.head.view_of()[head.len..l.head.len()].to_vec()
@@ -127,7 +127,7 @@ pub fn Link.receive(mut l: Link, bytes: [u8], key: iroh.base.SecretKey, mut into
 }
 
 /// Answers the protocol version that the relay chose.
-priv fn Link.check_upgrade(l: Link, head: iroh.net.HttpHead, accept: str) -> Version fails { RelayError } {
+priv fn Link.check_upgrade(l: Link, head: hex2f_iroh.net.HttpHead, accept: str) -> Version fails { RelayError } {
     let status = head.status()
     if status == 426 { fail .NoCommonVersion }
     if status != 101 { fail .NotUpgraded(status) }
@@ -139,7 +139,7 @@ priv fn Link.check_upgrade(l: Link, head: iroh.net.HttpHead, accept: str) -> Ver
 }
 
 /// Takes one message of the handshake.
-priv fn Link.shake(mut l: Link, message: [u8], key: iroh.base.SecretKey) fails { RelayError } {
+priv fn Link.shake(mut l: Link, message: [u8], key: hex2f_iroh.base.SecretKey) fails { RelayError } {
     if message.is_empty() { fail .Violation }
     let body = message[1..message.len()]
     match message[0] {
@@ -190,15 +190,15 @@ priv fn read_reason(body: [u8]) -> str {
 /// A link and the connection that carries it.
 pub struct Session {
     priv link: Link
-    priv stream: iroh.net.Stream
+    priv stream: hex2f_iroh.net.Stream
     priv arrived: std.bytes.Bytes
     /// Messages that came together with the end of the handshake.
     priv early: Vec<FromRelay>
 }
 
 /// Connects to a relay as the endpoint with `key`.
-pub fn connect(options: LinkOptions, key: iroh.base.SecretKey, how: iroh.dns.DialOptions, deadline: u64) -> Session
-    needs { iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RelayError }
+pub fn connect(options: LinkOptions, key: hex2f_iroh.base.SecretKey, how: hex2f_iroh.dns.DialOptions, deadline: u64) -> Session
+    needs { hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { RelayError }
 {
     let url = options.relay.url
     let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Stream(.Tls("no randomness")) }
@@ -206,7 +206,7 @@ pub fn connect(options: LinkOptions, key: iroh.base.SecretKey, how: iroh.dns.Dia
     for i in 0..32 { seed[i] = raw[i] }
     let link = Link.new(options, seed)?
     let port = url.port() ?? fail .BadUrl
-    let stream = iroh.dns.dial(url.host().to_owned(), port, url.is_tls(), how, deadline) catch { e => fail .Dial(e) }
+    let stream = hex2f_iroh.dns.dial(url.host().to_owned(), port, url.is_tls(), how, deadline) catch { e => fail .Dial(e) }
     let session = Session { link, stream, arrived: std.bytes.Bytes.new(), early: [] }
     let shaken = try session.shake(key, deadline)
     if shaken is .Err(e) {
@@ -217,7 +217,7 @@ pub fn connect(options: LinkOptions, key: iroh.base.SecretKey, how: iroh.dns.Dia
 }
 
 /// Moves the handshake to its end.
-priv fn Session.shake(mut s: Session, key: iroh.base.SecretKey, deadline: u64)
+priv fn Session.shake(mut s: Session, key: hex2f_iroh.base.SecretKey, deadline: u64)
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { RelayError }
 {
     let early: Vec<FromRelay> = []
@@ -248,14 +248,14 @@ pub fn Session.watch(s: Session, mut slot: std.sync.IoSlot) -> std.sync.WaitSour
 pub fn Session.wants_write(s: Session) -> bool { s.stream.wants_write() }
 
 /// Waits until `step` may have something to do, after it has answered false.
-pub fn Session.wait(s: Session, deadline: u64) needs { std.sys.Poll } fails { iroh.net.StreamError } {
+pub fn Session.wait(s: Session, deadline: u64) needs { std.sys.Poll } fails { hex2f_iroh.net.StreamError } {
     s.stream.wait(deadline)?
 }
 
 /// Sends what is queued and appends what has arrived to `into`, without waiting for either. Answers
 /// whether there may be more to take at once. After a failure there is nothing left to do but to
 /// `close`.
-pub fn Session.step(mut s: Session, key: iroh.base.SecretKey, mut into: Vec<FromRelay>) -> bool
+pub fn Session.step(mut s: Session, key: hex2f_iroh.base.SecretKey, mut into: Vec<FromRelay>) -> bool
     needs { std.sys.Net, tls.Tls } fails { RelayError }
 {
     into.append_move(std.mem.take(mut s.early))

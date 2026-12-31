@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // QUIC frames, including the extensions iroh relies on: datagrams, ACK frequency, address
 // discovery, multipath, and iroh's own NAT traversal.
@@ -68,17 +68,17 @@ pub enum Frame {
     ImmediateAck
     AckFrequency { seq: u64, threshold: u64, max_delay_us: u64, reordering: u64 }
     /// The address the peer sees us send from.
-    ObservedAddr { seq: u64, addr: iroh.base.IpPort }
+    ObservedAddr { seq: u64, addr: hex2f_iroh.base.IpPort }
     PathAbandon { path: u32, code: u64 }
     PathStatus { path: u32, seq: u64, backup: bool }
     MaxPathId(u32)
     PathsBlocked(u32)
     PathCidsBlocked { path: u32, next_seq: u64 }
     /// An address the server can be reached at.
-    AddAddress { seq: u64, addr: iroh.base.IpPort }
+    AddAddress { seq: u64, addr: hex2f_iroh.base.IpPort }
     RemoveAddress { seq: u64 }
     /// The client asks the server to probe this address, opening the way for it.
-    ReachOut { round: u64, addr: iroh.base.IpPort }
+    ReachOut { round: u64, addr: hex2f_iroh.base.IpPort }
 }
 
 priv const F_OBSERVED: u64 = 0x9f81a6
@@ -112,7 +112,7 @@ priv fn push_fields(mut out: std.bytes.Bytes, kind: u64, fields: [u64]) {
     for v in fields { push_varint(mut out, v) }
 }
 
-priv fn push_ip_port(mut out: std.bytes.Bytes, addr: iroh.base.IpPort) {
+priv fn push_ip_port(mut out: std.bytes.Bytes, addr: hex2f_iroh.base.IpPort) {
     match addr.socket_addr() {
         .V4 { ip, port } => {
             out.push_bytes(ip.octets())
@@ -126,7 +126,7 @@ priv fn push_ip_port(mut out: std.bytes.Bytes, addr: iroh.base.IpPort) {
 }
 
 /// Address frames come in pairs of types, the odd one for IPv6.
-priv fn push_addr_frame(mut out: std.bytes.Bytes, kind: u64, seq: u64, addr: iroh.base.IpPort) {
+priv fn push_addr_frame(mut out: std.bytes.Bytes, kind: u64, seq: u64, addr: hex2f_iroh.base.IpPort) {
     push_varint(mut out, if addr.is_v6() { kind + 1 } else { kind })
     push_varint(mut out, seq)
     push_ip_port(mut out, addr)
@@ -297,16 +297,16 @@ priv fn token64(mut r: std.bytes.Reader) -> u64 fails { TransportError } {
     v
 }
 
-priv fn addr_field(mut r: std.bytes.Reader, v6: bool) -> iroh.base.IpPort fails { TransportError } {
+priv fn addr_field(mut r: std.bytes.Reader, v6: bool) -> hex2f_iroh.base.IpPort fails { TransportError } {
     let .Some(seen) = r.take(if v6 { 16 } else { 4 }) else { fail truncated() }
     let ip = seen.to_vec()
     let .Some(port) = r.u16_be() else { fail truncated() }
     if !v6 {
-        return iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(ip, 0)), port))
+        return hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(ip, 0)), port))
     }
     let raw: [u8; 16] = [0; 16]
     for i in 0..16 { raw[i] = ip[i] }
-    iroh.base.IpPort.new(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(raw), port))
+    hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(raw), port))
 }
 
 priv fn read_ack(mut r: std.bytes.Reader, path: Option<u32>, ecn: bool) -> AckFrame fails { TransportError } {

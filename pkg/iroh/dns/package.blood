@@ -1,10 +1,10 @@
 Package {
-    name: "iroh.dns"
+    name: "hex2f_iroh.dns"
     version: "0.1.0"
     caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env]
     deps: [
-        Dep { name: "iroh.base", caps: [.Random] }
-        Dep { name: "iroh.net", caps: [.Fs, .Net, .Clock, .Random] }
+        Dep { name: "hex2f_iroh.base", caps: [.Random] }
+        Dep { name: "hex2f_iroh.net", caps: [.Fs, .Net, .Clock, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 // Just enough arithmetic modulo p = 2^255 - 19 to answer one question: do these 32 bytes name a
 // point on edwards25519? Inputs are public keys, so nothing here needs to be constant time.

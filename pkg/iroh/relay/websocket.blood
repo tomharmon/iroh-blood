@@ -1,4 +1,4 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // Websockets, RFC 6455, as far as binary messages need them. Written out here because the `http`
 // package, which has them too, would demand the right to start processes.

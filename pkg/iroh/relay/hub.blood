@@ -1,4 +1,4 @@
-namespace iroh.relay
+namespace hex2f_iroh.relay
 
 // Who is connected to a relay server, and what waits to be sent to them.
 
@@ -7,7 +7,7 @@ priv const MAX_WAITING: u64 = 512
 
 /// One connection to the relay.
 priv struct Seat {
-    owner: iroh.base.EndpointId
+    owner: hex2f_iroh.base.EndpointId
     version: Version
     waiting: Vec<FromRelay>
     /// Set when the connection is to end.
@@ -20,10 +20,10 @@ pub struct Hub {
     priv next_seat: u64
     priv seats: Map<u64, Seat>
     /// The seats of an endpoint, the latest last. Only that one receives.
-    priv by_owner: Map<iroh.base.EndpointId, Vec<u64>>
+    priv by_owner: Map<hex2f_iroh.base.EndpointId, Vec<u64>>
     /// Whom each endpoint has sent something, and who will want to know when it leaves.
-    priv reached: Map<iroh.base.EndpointId, Set<iroh.base.EndpointId>>
-    priv bells: iroh.net.Bells
+    priv reached: Map<hex2f_iroh.base.EndpointId, Set<hex2f_iroh.base.EndpointId>>
+    priv bells: hex2f_iroh.net.Bells
     priv counts: RelayCounts
 }
 
@@ -40,11 +40,11 @@ pub struct RelayCounts {
 }
 
 fn Hub.new() -> Hub {
-    Hub { next_seat: 0, seats: Map.new(), by_owner: Map.new(), reached: Map.new(), bells: iroh.net.Bells.new(), counts: RelayCounts {} }
+    Hub { next_seat: 0, seats: Map.new(), by_owner: Map.new(), reached: Map.new(), bells: hex2f_iroh.net.Bells.new(), counts: RelayCounts {} }
 }
 
 /// Seats a client, and answers the number of its seat.
-fn Hub.enter(mut h: Hub, owner: iroh.base.EndpointId, version: Version, move bell: std.sync.InboxSignal) -> u64 {
+fn Hub.enter(mut h: Hub, owner: hex2f_iroh.base.EndpointId, version: Version, move bell: std.sync.InboxSignal) -> u64 {
     let id = h.next_seat
     h.next_seat += 1
     h.counts.accepted += 1
@@ -78,7 +78,7 @@ fn Hub.leave(mut h: Hub, seat: u64) {
 
 priv fn latest(seats: Vec<u64>) -> Option<u64> { if seats.is_empty() { .None } else { .Some(seats[seats.len() - 1]) } }
 
-priv fn Hub.active(h: Hub, owner: iroh.base.EndpointId) -> Option<u64> {
+priv fn Hub.active(h: Hub, owner: hex2f_iroh.base.EndpointId) -> Option<u64> {
     if h.by_owner.lookup(owner) is .Some(all) { latest(all) } else { .None }
 }
 
@@ -104,7 +104,7 @@ fn Hub.put(mut h: Hub, seat: u64, message: FromRelay) -> bool {
 }
 
 /// Passes datagrams on.
-fn Hub.relay(mut h: Hub, from: iroh.base.EndpointId, to: iroh.base.EndpointId, datagrams: Datagrams) {
+fn Hub.relay(mut h: Hub, from: hex2f_iroh.base.EndpointId, to: hex2f_iroh.base.EndpointId, datagrams: Datagrams) {
     h.counts.bytes_in += datagrams.bytes.len()
     let size = datagrams.bytes.len()
     let .Some(seat) = h.active(to) else {
@@ -130,7 +130,7 @@ fn Hub.take(mut h: Hub, seat: u64) -> Option<Vec<FromRelay>> {
 }
 
 /// Ends every connection of an endpoint. Answers whether there was one.
-fn Hub.dismiss(mut h: Hub, owner: iroh.base.EndpointId) -> bool {
+fn Hub.dismiss(mut h: Hub, owner: hex2f_iroh.base.EndpointId) -> bool {
     let all = h.by_owner.lookup(owner) ?? []
     for id in all {
         if h.seats.index_of_opt(id) is .Some(at) { h.seats.with_value_mut(at) { mut s => s.is_dismissed = true } }
@@ -165,7 +165,7 @@ pub fn counts() -> RelayCounts needs { Switchboard } {
 }
 
 /// Ends the connections of an endpoint, and answers whether there were any.
-pub fn disconnect(id: iroh.base.EndpointId) -> bool needs { Switchboard } {
+pub fn disconnect(id: hex2f_iroh.base.EndpointId) -> bool needs { Switchboard } {
     let found = false
     Switchboard.with { mut h => found = h.dismiss(id) }
     found

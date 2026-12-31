@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 test "proxies come from their URLs" {
     assert Proxy.parse("http://us%40er:pw@proxy.test")? == Proxy { is_tls: false, host: "proxy.test", port: 80, credentials: "us@er:pw" }
@@ -8,11 +8,11 @@ test "proxies come from their URLs" {
 
 /// Takes one request to open a tunnel, answers it with `status`, and then echoes one message.
 /// Answers the request.
-priv fn proxy_once(listener: std.os.Fd, status: u16) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { iroh.net.StreamError, std.sys.IoError } {
+priv fn proxy_once(listener: std.os.Fd, status: u16) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { hex2f_iroh.net.StreamError, std.sys.IoError } {
     let fd = std.sys.Net.accept(listener)?
-    let s = iroh.net.Stream.plain(move fd)?
+    let s = hex2f_iroh.net.Stream.plain(move fd)?
     let got = std.bytes.Bytes.new()
-    let until = iroh.net.after_ms(5000)
+    let until = hex2f_iroh.net.after_ms(5000)
     s = s.receive_some(mut got, until)?
     s = s.send_all(std.bytes.of_str("HTTP/1.1 $status Whatever\r\n\r\n"), until)?
     if status == 200 {
@@ -32,7 +32,7 @@ priv fn through_proxy(status: u16) -> (str, Result<str, DialError>)
     let options = DialOptions { proxy: .Some(Proxy.parse("http://user:pw@127.0.0.1:${std.sys.Net.local_port(listener)?}")?) }
     scope {
         let proxy = fork { (try { proxy_once(listener, status)? }).ok() ?? "" }
-        let until = iroh.net.after_ms(5000)
+        let until = hex2f_iroh.net.after_ms(5000)
         let echoed = try {
             let s = dial("far.test", 99, false, options, until)?
             s = s.send_all(b"hello", until) catch { e => fail DialError.Stream(e) }

@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // What the network around us is like, worked out from measurements. No I/O in here; `survey` does that.
 
@@ -21,7 +21,7 @@ pub enum AddrSource {
 /// An address at which others may reach us without a relay.
 @derive(Copy, Eq, Show)
 pub struct DirectAddr {
-    pub addr: iroh.base.IpPort
+    pub addr: hex2f_iroh.base.IpPort
     pub source: AddrSource
 }
 
@@ -31,7 +31,7 @@ pub enum Probe { Https, QuicV4, QuicV6 }
 
 @derive(Eq)
 pub struct Latency {
-    pub relay: iroh.base.RelayUrl
+    pub relay: hex2f_iroh.base.RelayUrl
     pub probe: Probe
     /// The round trip in microseconds.
     pub rtt: u64
@@ -39,8 +39,8 @@ pub struct Latency {
 
 /// Where a relay sees us.
 struct Sighting {
-    relay: iroh.base.RelayUrl
-    at: iroh.base.IpPort
+    relay: hex2f_iroh.base.RelayUrl
+    at: hex2f_iroh.base.IpPort
     rtt: u64
 }
 
@@ -51,15 +51,15 @@ pub struct Report {
     pub udp_v4: bool = false
     pub udp_v6: bool = false
     /// Our public address and port, as the nearest relay sees them.
-    pub global_v4: Option<iroh.base.IpPort> = .None
-    pub global_v6: Option<iroh.base.IpPort> = .None
+    pub global_v4: Option<hex2f_iroh.base.IpPort> = .None
+    pub global_v6: Option<hex2f_iroh.base.IpPort> = .None
     /// Whether different relays see us at different addresses. That makes direct connections hard.
     /// `.None` if we could not ask two of them.
     pub mapping_varies_v4: Option<bool> = .None
     pub mapping_varies_v6: Option<bool> = .None
     pub latencies: Vec<Latency> = []
     /// The relay that suits us best.
-    pub preferred: Option<iroh.base.RelayUrl> = .None
+    pub preferred: Option<hex2f_iroh.base.RelayUrl> = .None
     /// Whether something between us and the internet makes us log in first, if we asked.
     pub captive_portal: Option<bool> = .None
 }
@@ -68,14 +68,14 @@ pub struct Report {
 pub fn Report.has_udp(r: Report) -> bool { r.udp_v4 || r.udp_v6 }
 
 /// The shortest round trip to a relay, in microseconds, by whatever means.
-pub fn Report.latency(r: Report, relay: iroh.base.RelayUrl) -> Option<u64> {
+pub fn Report.latency(r: Report, relay: hex2f_iroh.base.RelayUrl) -> Option<u64> {
     let best: Option<u64> = .None
     for l in r.latencies { if l.relay == relay { best = earlier(best, .Some(l.rtt)) } }
     best
 }
 
 /// Puts together what was measured.
-fn Report.of(sightings: Vec<Sighting>, https: Vec<(iroh.base.RelayUrl, u64)>, captive_portal: Option<bool>) -> Report {
+fn Report.of(sightings: Vec<Sighting>, https: Vec<(hex2f_iroh.base.RelayUrl, u64)>, captive_portal: Option<bool>) -> Report {
     let v4 = sightings.filter { s => !s.at.is_v6() }
     let v6 = sightings.filter { s => s.at.is_v6() }
     let latencies: Vec<Latency> = []
@@ -89,7 +89,7 @@ fn Report.of(sightings: Vec<Sighting>, https: Vec<(iroh.base.RelayUrl, u64)>, ca
     }
 }
 
-priv fn nearest(seen: Vec<Sighting>) -> Option<iroh.base.IpPort> {
+priv fn nearest(seen: Vec<Sighting>) -> Option<hex2f_iroh.base.IpPort> {
     let best: Option<Sighting> = .None
     for s in seen { if (if best is .Some(b) { s.rtt < b.rtt } else { true }) { best = .Some(s.clone()) } }
     if best is .Some(b) { .Some(b.at) } else { .None }
@@ -137,15 +137,15 @@ fn History.conclude(mut h: History, now: u64, report: Report, is_full: bool) -> 
     } }
     if is_full { h.full_at = .Some(now) }
     h.past.retain { p => p.0 + MEMORY_US >= now }
-    let previous: Option<iroh.base.RelayUrl> = if last is .Some(l) { l.preferred.clone() } else { .None }
+    let previous: Option<hex2f_iroh.base.RelayUrl> = if last is .Some(l) { l.preferred.clone() } else { .None }
     out.preferred = h.prefer(out, previous)
     h.past.push((now, out.clone()))
     out
 }
 
 /// The relay that lately was nearest among those in reach.
-priv fn History.prefer(h: History, now: Report, previous: Option<iroh.base.RelayUrl>) -> Option<iroh.base.RelayUrl> {
-    let best: Option<(iroh.base.RelayUrl, u64)> = .None
+priv fn History.prefer(h: History, now: Report, previous: Option<hex2f_iroh.base.RelayUrl>) -> Option<hex2f_iroh.base.RelayUrl> {
+    let best: Option<(hex2f_iroh.base.RelayUrl, u64)> = .None
     for l in now.latencies {
         let rtt = l.rtt
         for p in h.past { if p.1.latency(l.relay) is .Some(before) { rtt = std.num.min(rtt, before) } }
@@ -165,12 +165,12 @@ priv fn History.prefer(h: History, now: Report, previous: Option<iroh.base.Relay
 /// What there is to say about our addresses.
 struct Whereabouts {
     /// What our sockets are bound to.
-    bound: Vec<iroh.base.IpPort>
+    bound: Vec<hex2f_iroh.base.IpPort>
     /// The addresses of this machine's interfaces, with port 0.
-    interfaces: Vec<iroh.base.IpPort>
+    interfaces: Vec<hex2f_iroh.base.IpPort>
     report: Option<Report> = .None
-    portmapped: Option<iroh.base.IpPort> = .None
-    configured: Vec<iroh.base.IpPort> = []
+    portmapped: Option<hex2f_iroh.base.IpPort> = .None
+    configured: Vec<hex2f_iroh.base.IpPort> = []
 }
 
 /// Every address at which someone may reach us directly, the most telling source first.
@@ -202,6 +202,6 @@ fn Whereabouts.direct_addrs(w: Whereabouts) -> Vec<DirectAddr> {
     out
 }
 
-priv fn add_direct(mut to: Vec<DirectAddr>, addr: iroh.base.IpPort, source: AddrSource) {
+priv fn add_direct(mut to: Vec<DirectAddr>, addr: hex2f_iroh.base.IpPort, source: AddrSource) {
     if !to.any({ d => d.addr == addr }) { to.push(DirectAddr { addr, source }) }
 }

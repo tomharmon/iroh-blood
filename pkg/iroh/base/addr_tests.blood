@@ -1,4 +1,4 @@
-namespace iroh.base
+namespace hex2f_iroh.base
 
 test "custom addresses keep their text and binary forms" {
     let mac = CustomAddr { transport: 1, data: [0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6] }

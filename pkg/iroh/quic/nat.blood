@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // iroh's NAT traversal, coordinated inside the connection it improves.
 //
@@ -24,7 +24,7 @@ priv const PROBE_ATTEMPTS: u64 = 9
 
 @derive(Copy)
 priv struct Candidate {
-    addr: iroh.base.IpPort
+    addr: hex2f_iroh.base.IpPort
     /// The number the server knows this address by.
     seq: u64
     /// Probes left in this round.
@@ -37,17 +37,17 @@ struct Nat {
     side: Side
     max_local: u64
     max_remote: u64
-    local: Map<iroh.base.IpPort, u64>
+    local: Map<hex2f_iroh.base.IpPort, u64>
     next_seq: u64
     remote: Vec<Candidate>
     round: u64
     attempt: u64
     /// Probes to send as soon as possible.
-    due: Vec<iroh.base.IpPort>
+    due: Vec<hex2f_iroh.base.IpPort>
     /// Challenges awaiting an answer, with the address each went to.
-    asked: Map<u64, iroh.base.IpPort>
+    asked: Map<u64, hex2f_iroh.base.IpPort>
     /// Addresses that answered, waiting for a path number.
-    to_open: Vec<iroh.base.IpPort>
+    to_open: Vec<hex2f_iroh.base.IpPort>
     retry_at: Option<u64>
 }
 
@@ -59,7 +59,7 @@ priv fn new_nat(side: Side) -> Nat {
 }
 
 /// Offers one of our addresses. A server must tell the client; a client saves it for its next round.
-fn Nat.add_local(mut n: Nat, addr: iroh.base.IpPort) -> Option<Frame> fails { NatError } {
+fn Nat.add_local(mut n: Nat, addr: hex2f_iroh.base.IpPort) -> Option<Frame> fails { NatError } {
     if n.local.contains(addr) { return .None }
     if n.local.len() >= n.max_local { fail .TooManyAddresses }
     let seq = n.next_seq
@@ -68,13 +68,13 @@ fn Nat.add_local(mut n: Nat, addr: iroh.base.IpPort) -> Option<Frame> fails { Na
     if n.side == .Client { .None } else { .Some(.AddAddress { seq, addr }) }
 }
 
-fn Nat.remove_local(mut n: Nat, addr: iroh.base.IpPort) -> Option<Frame> {
+fn Nat.remove_local(mut n: Nat, addr: hex2f_iroh.base.IpPort) -> Option<Frame> {
     let .Some(seq) = n.local.remove(addr) else { return .None }
     if n.side == .Client { .None } else { .Some(.RemoveAddress { seq }) }
 }
 
 /// Records an address of the server's; true if it is news.
-fn Nat.add_remote(mut n: Nat, seq: u64, addr: iroh.base.IpPort) -> bool {
+fn Nat.add_remote(mut n: Nat, seq: u64, addr: hex2f_iroh.base.IpPort) -> bool {
     for i in 0..n.remote.len() {
         if n.remote[i].seq == seq {
             if n.remote[i].addr == addr { return false }
@@ -87,7 +87,7 @@ fn Nat.add_remote(mut n: Nat, seq: u64, addr: iroh.base.IpPort) -> bool {
     true
 }
 
-fn Nat.remove_remote(mut n: Nat, seq: u64) -> Option<iroh.base.IpPort> {
+fn Nat.remove_remote(mut n: Nat, seq: u64) -> Option<hex2f_iroh.base.IpPort> {
     for i in 0..n.remote.len() {
         if n.remote[i].seq == seq {
             let addr = n.remote[i].addr
@@ -120,7 +120,7 @@ fn Nat.start_round(mut n: Nat, now: u64, initial_rtt: u64) -> Vec<Frame> fails {
 }
 
 /// The client wants to be reached at `addr`.
-fn Nat.on_reach_out(mut n: Nat, now: u64, initial_rtt: u64, round: u64, addr: iroh.base.IpPort) {
+fn Nat.on_reach_out(mut n: Nat, now: u64, initial_rtt: u64, round: u64, addr: hex2f_iroh.base.IpPort) {
     if round < n.round { return }
     if round > n.round {
         n.round = round
@@ -156,7 +156,7 @@ fn Nat.retry(mut n: Nat, now: u64, initial_rtt: u64) {
 }
 
 /// Matches an answer to a probe, returning whether it was one.
-fn Nat.on_response(mut n: Nat, token: u64, from: iroh.base.IpPort) -> bool {
+fn Nat.on_response(mut n: Nat, token: u64, from: hex2f_iroh.base.IpPort) -> bool {
     if n.asked.lookup(token) != .Some(from) { return false }
     let _ = n.asked.remove(token)
     for i in 0..n.remote.len() { if n.remote[i].addr == from { n.remote[i].left = 0 } }

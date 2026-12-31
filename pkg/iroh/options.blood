@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // How to set up an endpoint. Start from `options()`, which suits most, and change what you need:
 //
@@ -12,7 +12,7 @@ pub enum RelayMode {
     Default
     /// Those it tries new versions on.
     Staging
-    Only(iroh.relay.RelayMap)
+    Only(hex2f_iroh.relay.RelayMap)
 }
 
 /// The default relays, or the staging ones if the environment variable `IROH_FORCE_STAGING_RELAYS` is
@@ -21,11 +21,11 @@ pub fn RelayMode.from_env() -> RelayMode needs { std.sys.Env } {
     if (std.sys.Env.var("IROH_FORCE_STAGING_RELAYS") ?? "").is_empty() { .Default } else { .Staging }
 }
 
-fn RelayMode.map(m: RelayMode) -> iroh.relay.RelayMap {
+fn RelayMode.map(m: RelayMode) -> hex2f_iroh.relay.RelayMap {
     match m {
-        .Off => iroh.relay.RelayMap.empty()
-        .Default => iroh.relay.RelayMap.production()
-        .Staging => iroh.relay.RelayMap.staging()
+        .Off => hex2f_iroh.relay.RelayMap.empty()
+        .Default => hex2f_iroh.relay.RelayMap.production()
+        .Staging => hex2f_iroh.relay.RelayMap.staging()
         .Only(map) => map.clone()
     }
 }
@@ -50,7 +50,7 @@ pub struct PkarrOptions {
     pub resolves: bool = true
     /// What to publish. With a relay others can find out the rest, and it does not tell the world where
     /// we are.
-    pub filter: iroh.dns.AddrFilter = .RelayOnly
+    pub filter: hex2f_iroh.dns.AddrFilter = .RelayOnly
     /// How long others may remember what we publish, in seconds.
     pub ttl: u32 = 30
     /// How often to publish even if nothing changed.
@@ -65,17 +65,17 @@ pub struct Options {
     pub binds: Vec<Bind> = any_port()
     pub relays: RelayMode = .Off
     /// Relays that speak only older versions of the relay protocol are not used.
-    pub min_relay_version: iroh.relay.Version = .V1
+    pub min_relay_version: hex2f_iroh.relay.Version = .V1
     pub lookups: Vec<Lookup> = []
     /// Which of our addresses to publish anywhere.
-    pub publish: iroh.dns.AddrFilter = .All
+    pub publish: hex2f_iroh.dns.AddrFilter = .All
     /// Published along with our addresses.
-    pub user_data: Option<iroh.dns.UserData> = .None
+    pub user_data: Option<hex2f_iroh.dns.UserData> = .None
     /// Addresses at which we know to be reachable, such as those of a port forwarded by hand.
-    pub external_addrs: Vec<iroh.base.IpPort> = []
-    pub quic: iroh.quic.QuicConfig = iroh.quic.QuicConfig {}
+    pub external_addrs: Vec<hex2f_iroh.base.IpPort> = []
+    pub quic: hex2f_iroh.quic.QuicConfig = hex2f_iroh.quic.QuicConfig {}
     /// How to reach relays and other servers: whom to trust, and by what proxy.
-    pub dial: iroh.dns.DialOptions = iroh.dns.DialOptions {}
+    pub dial: hex2f_iroh.dns.DialOptions = hex2f_iroh.dns.DialOptions {}
     /// Ask the router to forward a port to us.
     pub portmap: bool = true
     /// Measure relays over HTTPS where QUIC does not get through.
@@ -98,7 +98,7 @@ pub struct Options {
 pub fn options() -> Options {
     Options {
         relays: .Default
-        lookups: [.Pkarr(PkarrOptions { url: PKARR_PRODUCTION }), .Dns(iroh.dns.ORIGIN_PRODUCTION)]
+        lookups: [.Pkarr(PkarrOptions { url: PKARR_PRODUCTION }), .Dns(hex2f_iroh.dns.ORIGIN_PRODUCTION)]
     }
 }
 
@@ -106,7 +106,7 @@ pub fn options() -> Options {
 pub fn staging_options() -> Options {
     Options {
         relays: .Staging
-        lookups: [.Pkarr(PkarrOptions { url: PKARR_STAGING }), .Dns(iroh.dns.ORIGIN_STAGING)]
+        lookups: [.Pkarr(PkarrOptions { url: PKARR_STAGING }), .Dns(hex2f_iroh.dns.ORIGIN_STAGING)]
     }
 }
 
@@ -114,7 +114,7 @@ pub fn staging_options() -> Options {
 pub fn direct_options() -> Options { Options { portmap: false } }
 
 /// Limits that the rest of iroh relies on.
-fn sane(c: iroh.quic.QuicConfig) -> iroh.quic.QuicConfig {
+fn sane(c: hex2f_iroh.quic.QuicConfig) -> hex2f_iroh.quic.QuicConfig {
     let out = c.clone()
     // Fewer paths, or fewer addresses, would keep connections from ever becoming direct.
     if out.max_paths is .Some(n) { if n < 8 { out.max_paths = .Some(8) } }

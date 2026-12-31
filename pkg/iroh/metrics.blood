@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// What an endpoint has counted since it was bound.
 pub struct Metrics {

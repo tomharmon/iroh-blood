@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 /// The connection IDs we gave the peer for one path.
 struct LocalCids {

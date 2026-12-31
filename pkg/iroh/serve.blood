@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // Serving protocols: a task for every connection, and for every stream if need be.
 //

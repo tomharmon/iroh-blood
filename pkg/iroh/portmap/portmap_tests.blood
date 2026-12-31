@@ -1,4 +1,4 @@
-namespace iroh.portmap
+namespace hex2f_iroh.portmap
 
 priv const ME: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
 
@@ -71,7 +71,7 @@ test "routers are looked for where they usually are" {
 enum Speaks { Pcp, NatPmp, Upnp }
 
 /// Answers `count` datagrams as a router that speaks one protocol would.
-fn play_router(udp: iroh.net.Udp, speaks: Speaks, http_port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn play_router(udp: hex2f_iroh.net.Udp, speaks: Speaks, http_port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let slot = std.sync.IoSlot.new()
     defer slot.close() ?? ()
     let src = udp.watch(mut slot)?
@@ -97,7 +97,7 @@ fn play_router(udp: iroh.net.Udp, speaks: Speaks, http_port: u16) needs { std.sy
 }
 
 /// The part of a UPnP router that speaks HTTP. It knows only permanent mappings, and port 7000 is taken.
-fn play_upnp(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError, iroh.net.StreamError } {
+fn play_upnp(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError, hex2f_iroh.net.StreamError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let slot = std.sync.IoSlot.new()
     defer slot.close() ?? ()
@@ -105,13 +105,13 @@ fn play_upnp(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, tls.Tls } f
     loop {
         let _ = std.sync.wait_any(mut slot, [src], .None) catch { std.tasks.Cancelled {} | std.sys.IoError { .. } => return }
         let .Ok(fd) = move try std.sys.Net.accept_nonblocking(listener) else { continue }
-        let stream = iroh.net.Stream.plain(move fd)?
-        let deadline = iroh.net.after_ms(2_000)
+        let stream = hex2f_iroh.net.Stream.plain(move fd)?
+        let deadline = hex2f_iroh.net.after_ms(2_000)
         let got = std.bytes.Bytes.new()
         let request = ""
         loop {
             stream = stream.receive_some(mut got, deadline)?
-            let head = iroh.net.HttpHead.read(got) catch { iroh.net.BadHttp {} => .None }
+            let head = hex2f_iroh.net.HttpHead.read(got) catch { hex2f_iroh.net.BadHttp {} => .None }
             let .Some(h) = head else { continue }
             if got.len() < h.len + (std.num.parse_u64(h.field("content-length") ?? "0") ?? 0) { continue }
             request = std.text.from_utf8_slice(got.view_of()) ?? ""
@@ -140,7 +140,7 @@ fn upnp_reply(request: str) -> (str, str) {
 fn try_router(speaks: Speaks) -> Mapping
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { std.sys.IoError, PortmapError }
 {
-    let udp = iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
+    let udp = hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.localhost(0))?
     defer udp.close()
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

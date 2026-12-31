@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 /// Why a connection was turned down, as told to the other side.
 pub struct Rejection {
@@ -14,15 +14,15 @@ pub struct Unfindable { pub why: str }
 /// own in place of `Hooks.Open` with whichever of these you need.
 pub shareable service Hooks default Hooks.Open {
     /// Asked before we connect to someone. Answering false makes that fail.
-    fn before_connect(_e: Endpoint, _to: iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool { true }
+    fn before_connect(_e: Endpoint, _to: hex2f_iroh.base.EndpointAddr, _alpns: Vec<Vec<u8>>) -> bool { true }
     /// Asked once a connection is up and both sides have proven who they are, whoever started it.
     /// Answer why to close it at once, before the application gets to see it.
     fn after_handshake(_c: Connection) -> Option<Rejection> { .None }
     /// Finds addresses of an endpoint, for endpoints with `Lookup.Hooks`. Take what time you need, and
     /// call `found` as often as you have something.
-    fn find(_e: Endpoint, _id: iroh.base.EndpointId, _found: |iroh.dns.EndpointInfo| -> ()) fails { Unfindable } {}
+    fn find(_e: Endpoint, _id: hex2f_iroh.base.EndpointId, _found: |hex2f_iroh.dns.EndpointInfo| -> ()) fails { Unfindable } {}
     /// Makes our addresses known, for endpoints with `Lookup.Hooks`. Called whenever they change.
-    fn publish(_e: Endpoint, _info: iroh.dns.EndpointInfo) {}
+    fn publish(_e: Endpoint, _info: hex2f_iroh.dns.EndpointInfo) {}
     /// Takes lines for a key log, for connections with `QuicConfig.log_keys`. Append them to a file for
     /// Wireshark and the like. Whoever gets hold of them can read everything that was said.
     fn log_key(_line: str) {}

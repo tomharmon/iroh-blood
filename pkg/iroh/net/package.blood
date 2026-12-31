@@ -1,5 +1,5 @@
 Package {
-    name: "iroh.net"
+    name: "hex2f_iroh.net"
     version: "0.1.0"
     caps: [.Fs, .Net, .Clock, .Random]
     deps: [

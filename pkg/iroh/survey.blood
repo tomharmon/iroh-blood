@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // The task that keeps an endpoint informed about its place in the network: its addresses, how near the
 // relays are, and whether all that has just changed.
@@ -16,16 +16,16 @@ priv const REPORT_SPREAD_MS: u64 = 6_000
 /// What the surveyor remembers from one look to the next.
 struct Desk {
     history: History
-    interfaces: Vec<iroh.base.IpPort>
+    interfaces: Vec<hex2f_iroh.base.IpPort>
     /// Whom to believe when a relay says who it is. Loaded when first needed.
     trust: Option<tls.TrustStore>
 }
 
 /// What the surveyor needs to know about its endpoint.
 struct Brief {
-    relays: Vec<iroh.relay.RelayConfig>
-    home: Option<iroh.base.RelayUrl>
-    dial: iroh.dns.DialOptions
+    relays: Vec<hex2f_iroh.relay.RelayConfig>
+    home: Option<hex2f_iroh.base.RelayUrl>
+    dial: hex2f_iroh.dns.DialOptions
     has_v4: bool
     has_v6: bool
     probe_https: bool
@@ -58,51 +58,51 @@ fn State.brief(mut s: State, endpoint: u64) -> Option<Brief> {
 /// Keeps an endpoint's addresses and home relay up to date until it closes.
 fn survey(endpoint: u64)
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
     let desk = Desk { history: History.new(), interfaces: interface_addrs(), trust: .None }
     let perch = Perch.at(endpoint, .Surveyor)
-    let planned = iroh.net.now_ns()
+    let planned = hex2f_iroh.net.now_ns()
     let report_at = planned
     loop {
         let brief: Option<Brief> = .None
         Iroh.with { mut s => brief = s.brief(endpoint) }
         let .Some(b) = brief else { break }
         let interfaces = interface_addrs()
-        let has_moved = b.is_shaken || interfaces != desk.interfaces || iroh.net.now_ns() > planned + OVERSLEPT_NS
+        let has_moved = b.is_shaken || interfaces != desk.interfaces || hex2f_iroh.net.now_ns() > planned + OVERSLEPT_NS
         if has_moved { interfaces = arrive(endpoint) }
         desk.interfaces = interfaces.clone()
         // The addresses of our own interfaces are good to have even before anyone else has told us more.
         Iroh.with { mut s => s.update_addrs(endpoint, interfaces) }
-        if has_moved || b.is_due || iroh.net.now_ns() >= report_at {
+        if has_moved || b.is_due || hex2f_iroh.net.now_ns() >= report_at {
             // Without relays there is nobody to ask.
             let r: Option<Report> = if b.relays.is_empty() { .None } else { .Some(desk.look_around(endpoint, b, has_moved, mut perch)) }
             Iroh.with { mut s =>
                 s.file(endpoint, r)
                 s.update_addrs(endpoint, interfaces)
             }
-            report_at = iroh.net.after_ms(REPORT_MS + jittered(REPORT_SPREAD_MS))
+            report_at = hex2f_iroh.net.after_ms(REPORT_MS + jittered(REPORT_SPREAD_MS))
         }
-        planned = std.num.min(iroh.net.after_ms(TICK_MS), report_at)
+        planned = std.num.min(hex2f_iroh.net.after_ms(TICK_MS), report_at)
         if !perch.wait([], .Some(planned)) { break }
     }
     perch.leave()
 }
 
 /// The addresses of this machine, as far as the system tells: those of IPv4.
-priv fn interface_addrs() -> Vec<iroh.base.IpPort> needs { std.sys.Net } {
-    let out = (std.sys.Net.local_addrs() ?? []).map { ip => iroh.base.IpPort.new(std.sys.SocketAddr.v4(ip, 0)) }
+priv fn interface_addrs() -> Vec<hex2f_iroh.base.IpPort> needs { std.sys.Net } {
+    let out = (std.sys.Net.local_addrs() ?? []).map { ip => hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(ip, 0)) }
     out.sort_by { a, b => a.cmp(b) }
     out
 }
 
 /// Settles in a new network: new sockets, no stale names, and a word to every connection.
-priv fn arrive(endpoint: u64) -> Vec<iroh.base.IpPort> needs { Iroh, iroh.dns.Dns, std.sys.Net, std.sys.Poll } {
+priv fn arrive(endpoint: u64) -> Vec<hex2f_iroh.base.IpPort> needs { Iroh, hex2f_iroh.dns.Dns, std.sys.Net, std.sys.Poll } {
     // In between networks there is often a moment without any.
     let out = interface_addrs()
-    let give_up = iroh.net.after_ms(NO_NETWORK_MS)
-    while !out.any({ a => !a.is_loopback() }) && iroh.net.now_ns() < give_up {
+    let give_up = hex2f_iroh.net.after_ms(NO_NETWORK_MS)
+    while !out.any({ a => !a.is_loopback() }) && hex2f_iroh.net.now_ns() < give_up {
         if !doze(endpoint, 200) { return out }
         out = interface_addrs()
     }
@@ -110,8 +110,8 @@ priv fn arrive(endpoint: u64) -> Vec<iroh.base.IpPort> needs { Iroh, iroh.dns.Dn
         let _ = s.seats.modify(endpoint) { mut seat => seat.wants_new_sockets = !seat.bound.is_empty() }
         s.ring(endpoint, .Driver)
     }
-    iroh.dns.Dns.forget()
-    let _ = wait_until(endpoint, .Surveyor, .Some(iroh.net.after_ms(1_000))) { mut s =>
+    hex2f_iroh.dns.Dns.forget()
+    let _ = wait_until(endpoint, .Surveyor, .Some(hex2f_iroh.net.after_ms(1_000))) { mut s =>
         if s.seats.get_view(endpoint) is .Some(seat) { !seat.wants_new_sockets } else { true }
     } ?? false
     Iroh.with { mut s => { let _ = s.stir(endpoint) { mut n, now => n.network_changed(now, true) } } }
@@ -119,7 +119,7 @@ priv fn arrive(endpoint: u64) -> Vec<iroh.base.IpPort> needs { Iroh, iroh.dns.Dn
 }
 
 /// Works out our direct addresses from all that is known by now.
-fn State.update_addrs(mut s: State, endpoint: u64, interfaces: Vec<iroh.base.IpPort>) {
+fn State.update_addrs(mut s: State, endpoint: u64, interfaces: Vec<hex2f_iroh.base.IpPort>) {
     let .Some(seat) = s.seats.get_view(endpoint) else { return }
     let w = Whereabouts {
         bound: seat.bound.clone(), interfaces: interfaces.clone(), report: seat.report.clone(), portmapped: seat.portmapped
@@ -132,7 +132,7 @@ fn State.update_addrs(mut s: State, endpoint: u64, interfaces: Vec<iroh.base.IpP
 
 /// Files a report, and goes by it in the choice of the home relay.
 fn State.file(mut s: State, endpoint: u64, report: Option<Report>) {
-    let relays = iroh.relay.RelayMap.empty()
+    let relays = hex2f_iroh.relay.RelayMap.empty()
     let _ = s.seats.modify(endpoint) { mut seat => seat.report = report.clone() }
     if s.seats.get_view(endpoint) is .Some(seat) { relays = seat.relays.clone() }
     let _ = s.on_node(endpoint) { mut n, now =>
@@ -150,7 +150,7 @@ fn State.file(mut s: State, endpoint: u64, report: Option<Report>) {
 /// Something that a task found out for a report.
 enum Finding {
     /// The round trip to a relay by HTTPS, in microseconds.
-    Https { relay: iroh.base.RelayUrl, rtt: u64 }
+    Https { relay: hex2f_iroh.base.RelayUrl, rtt: u64 }
     /// Whether there is a captive portal.
     Portal(bool)
 }
@@ -166,10 +166,10 @@ priv const MAX_ASKED: u64 = 5
 /// Measures what there is to measure, for 3 seconds at most.
 fn Desk.look_around(mut d: Desk, endpoint: u64, b: Brief, is_major: bool, mut perch: Perch) -> Report
     needs {
-        Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
+        Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }
 {
-    let began = iroh.net.now_ns()
+    let began = hex2f_iroh.net.now_ns()
     let is_full = d.history.wants_full(now_us(), is_major)
     let relays = b.relays.clone()
     let dial = b.dial.clone()
@@ -196,7 +196,7 @@ fn Desk.look_around(mut d: Desk, endpoint: u64, b: Brief, is_major: bool, mut pe
         }
     }
     let seen: Vec<(u64, Sighting)> = []
-    let https: Vec<(iroh.base.RelayUrl, u64)> = []
+    let https: Vec<(hex2f_iroh.base.RelayUrl, u64)> = []
     let portal: Option<bool> = .None
     scope {
         let token = std.tasks.scope_token()
@@ -213,7 +213,7 @@ fn Desk.look_around(mut d: Desk, endpoint: u64, b: Brief, is_major: bool, mut pe
         let give_up = began + PROBES_MS * 1_000_000
         let is_rushed = false
         loop {
-            let proofs: Vec<(u64, iroh.quic.ServerProof)> = []
+            let proofs: Vec<(u64, hex2f_iroh.quic.ServerProof)> = []
             let is_waiting = false
             let is_over = true
             Iroh.with { mut s =>
@@ -245,7 +245,7 @@ fn Desk.look_around(mut d: Desk, endpoint: u64, b: Brief, is_major: bool, mut pe
             let goal: u64 = if is_full { std.num.min(2, to_ask.len()) } else { 1 }
             let has_enough = !seen.is_empty() && std.num.max(v4, v6) >= goal && (v4 > 0 || !ask_v4) && (v6 > 0 || !ask_v6)
             if has_enough || !is_waiting { break }
-            let now = iroh.net.now_ns()
+            let now = hex2f_iroh.net.now_ns()
             if !is_rushed && (!seen.is_empty() || (to_ping > 0 && https.len() == to_ping)) {
                 // Something is known. Whatever takes much longer than that is not worth the wait.
                 is_rushed = true
@@ -278,7 +278,7 @@ priv fn fastest(seen: Vec<(u64, Sighting)>, is_v6: bool) -> Option<u64> {
 }
 
 /// Checks whether relays are who they claim to be, and tells the node.
-priv fn Desk.judge(mut d: Desk, endpoint: u64, roots: iroh.dns.Roots, proofs: Vec<(u64, iroh.quic.ServerProof)>)
+priv fn Desk.judge(mut d: Desk, endpoint: u64, roots: hex2f_iroh.dns.Roots, proofs: Vec<(u64, hex2f_iroh.quic.ServerProof)>)
     needs { Iroh, std.sys.Clock, std.sys.TlsRoots }
 {
     if d.trust.is_none() { d.trust = (try roots.store()).ok() }
@@ -293,7 +293,7 @@ priv fn Desk.judge(mut d: Desk, endpoint: u64, roots: iroh.dns.Roots, proofs: Ve
 
 /// Whether the system knows a way to the IPv6 internet. It refuses to send if not.
 priv fn has_v6_route() -> bool needs { std.sys.Net } {
-    match move try iroh.net.Udp.bind(std.sys.SocketAddr.unspecified_v6(0)) {
+    match move try hex2f_iroh.net.Udp.bind(std.sys.SocketAddr.unspecified_v6(0)) {
         .Err(_) => false
         .Ok(udp) => {
             // An address from the range for documentation, where nobody will be bothered.
@@ -317,9 +317,9 @@ priv fn hand_in(endpoint: u64, finding: Option<Finding>) needs { Iroh } {
 }
 
 /// Has the node ask a relay where it sees us.
-priv fn ask_where(endpoint: u64, relay: iroh.relay.RelayConfig, v4: bool, v6: bool) needs { Iroh, iroh.dns.Dns, std.tasks.Tasks } {
-    let found = iroh.dns.resolve(relay.url.host().to_owned(), relay.quic_port ?? 0, false, iroh.net.after_ms(PROBES_MS)) ?? []
-    let addrs = found.map { a => iroh.base.IpPort.new(a) }
+priv fn ask_where(endpoint: u64, relay: hex2f_iroh.relay.RelayConfig, v4: bool, v6: bool) needs { Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks } {
+    let found = hex2f_iroh.dns.resolve(relay.url.host().to_owned(), relay.quic_port ?? 0, false, hex2f_iroh.net.after_ms(PROBES_MS)) ?? []
+    let addrs = found.map { a => hex2f_iroh.base.IpPort.new(a) }
     Iroh.with { mut s =>
         let _ = s.stir(endpoint) { mut n, now =>
             // One address of each kind will do.
@@ -336,14 +336,14 @@ priv fn ask_where(endpoint: u64, relay: iroh.relay.RelayConfig, v4: bool, v6: bo
 }
 
 /// Measures the round trip of an HTTPS request to a relay.
-priv fn time_https(endpoint: u64, relay: iroh.relay.RelayConfig, dial: iroh.dns.DialOptions)
-    needs { Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+priv fn time_https(endpoint: u64, relay: hex2f_iroh.relay.RelayConfig, dial: hex2f_iroh.dns.DialOptions)
+    needs { Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let out: Option<Finding> = .None
     if doze(endpoint, HEAD_START_MS) {
-        let deadline = iroh.net.after_ms(PROBES_MS)
+        let deadline = hex2f_iroh.net.after_ms(PROBES_MS)
         for _ in 0..HTTPS_TRIES {
-            if std.tasks.scope_cancelled() || iroh.net.now_ns() >= deadline { break }
+            if std.tasks.scope_cancelled() || hex2f_iroh.net.now_ns() >= deadline { break }
             if (try request(site_of(relay.url), "GET", relay.url.path_of("ping"), [], [], dial, deadline)) is .Ok(got) {
                 if got.0.head.status() == 200 {
                     out = .Some(.Https { relay: relay.url.clone(), rtt: got.1 })
@@ -357,17 +357,17 @@ priv fn time_https(endpoint: u64, relay: iroh.relay.RelayConfig, dial: iroh.dns.
 }
 
 /// Finds out whether something answers in place of the internet.
-priv fn look_for_portal(endpoint: u64, relay: iroh.relay.RelayConfig, dial: iroh.dns.DialOptions)
-    needs { Iroh, iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+priv fn look_for_portal(endpoint: u64, relay: hex2f_iroh.relay.RelayConfig, dial: hex2f_iroh.dns.DialOptions)
+    needs { Iroh, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 {
     let out: Option<Finding> = .None
     if doze(endpoint, HEAD_START_MS) {
         // Portals let nothing through unchanged that is not encrypted, so ask in the clear.
         let site = site_of(relay.url)
-        if site.is_tls { site = Site { port: iroh.relay.HTTP_PORT, is_tls: false, authority: site.host.clone(), ..site } }
+        if site.is_tls { site = Site { port: hex2f_iroh.relay.HTTP_PORT, is_tls: false, authority: site.host.clone(), ..site } }
         let challenge = "ts_${relay.url.host()}"
         let fields = ["X-Iroh-Challenge: $challenge"].to_vec()
-        if (try request(site, "GET", "/generate_204", fields, [], dial, iroh.net.after_ms(PORTAL_MS))) is .Ok(got) {
+        if (try request(site, "GET", "/generate_204", fields, [], dial, hex2f_iroh.net.after_ms(PORTAL_MS))) is .Ok(got) {
             let is_ours = got.0.head.status() == 204 && got.0.head.field("x-iroh-response") == .Some("response $challenge")
             out = .Some(.Portal(!is_ours))
         }

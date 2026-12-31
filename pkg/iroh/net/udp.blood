@@ -1,4 +1,4 @@
-namespace iroh.net
+namespace hex2f_iroh.net
 
 /// A bound, non-blocking UDP socket.
 pub struct Udp {

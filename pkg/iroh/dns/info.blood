@@ -1,4 +1,4 @@
-namespace iroh.dns
+namespace hex2f_iroh.dns
 
 // What an endpoint publishes about itself, and how that is written as TXT records.
 
@@ -29,30 +29,30 @@ impl Show for UserData {
 /// Where an endpoint can be reached, most important first, and what else it wants known.
 @derive(Eq)
 pub struct EndpointInfo {
-    pub id: iroh.base.EndpointId
-    priv addrs: Vec<iroh.base.TransportAddr>
+    pub id: hex2f_iroh.base.EndpointId
+    priv addrs: Vec<hex2f_iroh.base.TransportAddr>
     pub user_data: Option<UserData>
 }
 
-pub fn EndpointInfo.new(id: iroh.base.EndpointId) -> EndpointInfo { EndpointInfo { id, addrs: [], user_data: .None } }
+pub fn EndpointInfo.new(id: hex2f_iroh.base.EndpointId) -> EndpointInfo { EndpointInfo { id, addrs: [], user_data: .None } }
 
-pub fn EndpointInfo.from_addr(a: iroh.base.EndpointAddr) -> EndpointInfo {
+pub fn EndpointInfo.from_addr(a: hex2f_iroh.base.EndpointAddr) -> EndpointInfo {
     let info = EndpointInfo.new(a.id)
     for addr in a.addrs.to_vec_cloned() { info.add(addr) }
     info
 }
 
 /// Adds an address unless it is there already.
-pub fn EndpointInfo.add(mut i: EndpointInfo, addr: iroh.base.TransportAddr) {
+pub fn EndpointInfo.add(mut i: EndpointInfo, addr: hex2f_iroh.base.TransportAddr) {
     if !i.addrs.contains(addr) { i.addrs.push(addr.clone()) }
 }
 
-pub fn EndpointInfo.addrs(i: EndpointInfo) -> [iroh.base.TransportAddr] from { i } { i.addrs.view_of() }
+pub fn EndpointInfo.addrs(i: EndpointInfo) -> [hex2f_iroh.base.TransportAddr] from { i } { i.addrs.view_of() }
 
 pub fn EndpointInfo.has_addrs(i: EndpointInfo) -> bool { !i.addrs.is_empty() }
 
-pub fn EndpointInfo.to_addr(i: EndpointInfo) -> iroh.base.EndpointAddr {
-    let out = iroh.base.EndpointAddr.new(i.id)
+pub fn EndpointInfo.to_addr(i: EndpointInfo) -> hex2f_iroh.base.EndpointAddr {
+    let out = hex2f_iroh.base.EndpointAddr.new(i.id)
     for a in i.addrs { out = out.with(a.clone()) }
     out
 }
@@ -111,14 +111,14 @@ pub fn EndpointInfo.to_txt(i: EndpointInfo) -> Vec<str> {
 }
 
 /// Reads the TXT records of endpoint `id`. Addresses of a kind we do not know are left out.
-pub fn EndpointInfo.from_txt(id: iroh.base.EndpointId, records: Vec<str>) -> EndpointInfo fails { InfoError } {
+pub fn EndpointInfo.from_txt(id: hex2f_iroh.base.EndpointId, records: Vec<str>) -> EndpointInfo fails { InfoError } {
     let info = EndpointInfo.new(id)
-    let direct: Vec<iroh.base.TransportAddr> = []
+    let direct: Vec<hex2f_iroh.base.TransportAddr> = []
     for r in records {
         let at = r.find("=") catch { NotFound => fail .NotAnAttribute(r.clone()) }
         let value = r[at + 1..r.len()].clone()
         match r[0..at].clone() {
-            "relay" => if (try iroh.base.RelayUrl.parse(value)) is .Ok(url) { info.add(.Relay(url)) }
+            "relay" => if (try hex2f_iroh.base.RelayUrl.parse(value)) is .Ok(url) { info.add(.Relay(url)) }
             "addr" => if parse_direct(value) is .Some(a) { direct.push(a) }
             "user-data" => if info.user_data.is_none() { info.user_data = (try UserData.new(value)).ok() }
             other => fail .UnknownKey(other.clone())
@@ -128,24 +128,24 @@ pub fn EndpointInfo.from_txt(id: iroh.base.EndpointId, records: Vec<str>) -> End
     info
 }
 
-priv fn parse_direct(text: str) -> Option<iroh.base.TransportAddr> {
-    if (try iroh.base.IpPort.parse(text)) is .Ok(ip) { return .Some(.Ip(ip)) }
-    if (try iroh.base.CustomAddr.parse(text)) is .Ok(custom) { return .Some(.Custom(custom)) }
+priv fn parse_direct(text: str) -> Option<hex2f_iroh.base.TransportAddr> {
+    if (try hex2f_iroh.base.IpPort.parse(text)) is .Ok(ip) { return .Some(.Ip(ip)) }
+    if (try hex2f_iroh.base.CustomAddr.parse(text)) is .Ok(custom) { return .Some(.Custom(custom)) }
     .None
 }
 
 /// The DNS name under `origin` at which endpoint `id` is found.
-pub fn record_name(id: iroh.base.EndpointId, origin: str) -> str { "$RECORD_NAME.${id.to_z32()}.$origin" }
+pub fn record_name(id: hex2f_iroh.base.EndpointId, origin: str) -> str { "$RECORD_NAME.${id.to_z32()}.$origin" }
 
 /// The endpoint that a name of the form `_iroh.<endpoint>.<origin>` is about.
-pub fn id_of_name(name: str) -> iroh.base.EndpointId fails { InfoError } {
+pub fn id_of_name(name: str) -> hex2f_iroh.base.EndpointId fails { InfoError } {
     let labels = name.split(".")
     if labels.len() < 2 || labels[0] != RECORD_NAME { fail .WrongName(name.clone()) }
-    iroh.base.EndpointId.from_z32(labels[1]) catch { _ => fail .WrongName(name.clone()) }
+    hex2f_iroh.base.EndpointId.from_z32(labels[1]) catch { _ => fail .WrongName(name.clone()) }
 }
 
 /// Signs the information for publishing.
-pub fn EndpointInfo.sign(i: EndpointInfo, key: iroh.base.SecretKey, timestamp: u64, ttl: u32) -> SignedPacket fails { PacketError } {
+pub fn EndpointInfo.sign(i: EndpointInfo, key: hex2f_iroh.base.SecretKey, timestamp: u64, ttl: u32) -> SignedPacket fails { PacketError } {
     SignedPacket.sign(key, timestamp, RECORD_NAME, i.to_txt(), ttl)?
 }
 

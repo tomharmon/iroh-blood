@@ -1,4 +1,4 @@
-namespace iroh
+namespace hex2f_iroh
 
 // The task that keeps a port of the home router forwarded to an endpoint.
 
@@ -8,8 +8,8 @@ priv const RETRY_MS: u64 = 600_000
 /// Keeps a port forwarded until the endpoint closes, then gives it back.
 fn keep_port(endpoint: u64) needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     let perch = Perch.at(endpoint, .Portmapper)
-    let held: Option<iroh.portmap.Mapping> = .None
-    let wish: Option<iroh.portmap.Outside> = .None
+    let held: Option<hex2f_iroh.portmap.Mapping> = .None
+    let wish: Option<hex2f_iroh.portmap.Outside> = .None
     let asked_for: Option<PortWish> = .None
     let next_at: u64 = 0
     loop {
@@ -23,8 +23,8 @@ fn keep_port(endpoint: u64) needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.
             asked_for = .Some(w)
             next_at = 0
         }
-        if iroh.net.now_ns() >= next_at {
-            let places = iroh.portmap.Places { interfaces: private_ips() }
+        if hex2f_iroh.net.now_ns() >= next_at {
+            let places = hex2f_iroh.portmap.Places { interfaces: private_ips() }
             if places.interfaces.is_empty() { held = .None } else {
                 held = ask_routers(endpoint, places, w.port, wish)
                 Iroh.with { mut s => { let _ = s.on_node(endpoint) { mut n, _ => n.metrics.portmap_attempts += 1 } } }
@@ -32,10 +32,10 @@ fn keep_port(endpoint: u64) needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.
             if held is .Some(m) {
                 wish = .Some(m.outside)
                 // Renew in good time.
-                next_at = iroh.net.after_ms(std.num.max(m.lifetime.to_u64() * 500, 10_000))
-            } else { next_at = iroh.net.after_ms(RETRY_MS) }
-            let outside: Option<iroh.base.IpPort> = if held is .Some(m) {
-                .Some(iroh.base.IpPort.new(std.sys.SocketAddr.v4(m.outside.ip, m.outside.port)))
+                next_at = hex2f_iroh.net.after_ms(std.num.max(m.lifetime.to_u64() * 500, 10_000))
+            } else { next_at = hex2f_iroh.net.after_ms(RETRY_MS) }
+            let outside: Option<hex2f_iroh.base.IpPort> = if held is .Some(m) {
+                .Some(hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(m.outside.ip, m.outside.port)))
             } else { .None }
             Iroh.with { mut s => s.forwarded(endpoint, outside) }
         }
@@ -45,10 +45,10 @@ fn keep_port(endpoint: u64) needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.
     if held is .Some(m) { m.release() }
 }
 
-priv fn ask_routers(endpoint: u64, places: iroh.portmap.Places, port: u16, wish: Option<iroh.portmap.Outside>) -> Option<iroh.portmap.Mapping>
+priv fn ask_routers(endpoint: u64, places: hex2f_iroh.portmap.Places, port: u16, wish: Option<hex2f_iroh.portmap.Outside>) -> Option<hex2f_iroh.portmap.Mapping>
     needs { Iroh, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls }
 {
-    let got = while_open(endpoint) { try iroh.portmap.acquire(places, port, wish) }
+    let got = while_open(endpoint) { try hex2f_iroh.portmap.acquire(places, port, wish) }
     if got is .Ok(m) { .Some(m.clone()) } else { .None }
 }
 
@@ -70,7 +70,7 @@ priv fn State.port_wish(s: State, endpoint: u64) -> Option<PortWish> {
 }
 
 /// Notes what the router forwards to us now.
-priv fn State.forwarded(mut s: State, endpoint: u64, outside: Option<iroh.base.IpPort>) {
+priv fn State.forwarded(mut s: State, endpoint: u64, outside: Option<hex2f_iroh.base.IpPort>) {
     let is_new = false
     let _ = s.seats.modify(endpoint) { mut seat =>
         is_new = seat.portmapped != outside
@@ -83,5 +83,5 @@ priv fn State.forwarded(mut s: State, endpoint: u64, outside: Option<iroh.base.I
 
 /// Our addresses in networks that need a router to be reached from outside.
 priv fn private_ips() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } {
-    (std.sys.Net.local_addrs() ?? []).filter { ip => iroh.base.IpPort.new(std.sys.SocketAddr.v4(ip, 0)).is_private() }
+    (std.sys.Net.local_addrs() ?? []).filter { ip => hex2f_iroh.base.IpPort.new(std.sys.SocketAddr.v4(ip, 0)).is_private() }
 }

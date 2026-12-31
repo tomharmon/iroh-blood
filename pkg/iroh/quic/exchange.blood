@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // The key exchange of a handshake: X25519 alone, or together with ML-KEM-768. The hybrid holds as long
 // as either of the two does, so it protects what is said today from the quantum computers of tomorrow

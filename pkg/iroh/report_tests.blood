@@ -1,8 +1,8 @@
-namespace iroh
+namespace hex2f_iroh
 
-fn relay_url(name: str) -> iroh.base.RelayUrl fails { iroh.base.BadRelayUrl } { iroh.base.RelayUrl.parse("https://$name.example./")? }
+fn relay_url(name: str) -> hex2f_iroh.base.RelayUrl fails { hex2f_iroh.base.BadRelayUrl } { hex2f_iroh.base.RelayUrl.parse("https://$name.example./")? }
 
-fn ip_port(text: str) -> iroh.base.IpPort fails { std.Malformed } { iroh.base.IpPort.parse(text)? }
+fn ip_port(text: str) -> hex2f_iroh.base.IpPort fails { std.Malformed } { hex2f_iroh.base.IpPort.parse(text)? }
 
 test "a report tells hard NATs from easy ones" {
     let (a, b) = (relay_url("a")?, relay_url("b")?)
@@ -18,13 +18,13 @@ test "a report tells hard NATs from easy ones" {
 }
 
 /// A report by HTTPS alone, from relay names and milliseconds.
-fn timed(all: Vec<(str, u64)>) -> Report fails { iroh.base.BadRelayUrl } {
-    let https: Vec<(iroh.base.RelayUrl, u64)> = []
+fn timed(all: Vec<(str, u64)>) -> Report fails { hex2f_iroh.base.BadRelayUrl } {
+    let https: Vec<(hex2f_iroh.base.RelayUrl, u64)> = []
     for t in all { https.push((relay_url(t.0)?, t.1 * 1_000)) }
     Report.of([], https, .None)
 }
 
-fn prefers(r: Report, name: str) -> bool fails { iroh.base.BadRelayUrl } { r.preferred == .Some(relay_url(name)?) }
+fn prefers(r: Report, name: str) -> bool fails { hex2f_iroh.base.BadRelayUrl } { r.preferred == .Some(relay_url(name)?) }
 
 test "the preferred relay changes only for a clear gain" {
     let h = History.new()

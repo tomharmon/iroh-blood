@@ -1,4 +1,4 @@
-namespace iroh.quic
+namespace hex2f_iroh.quic
 
 // Two endpoints and a wire, with the server's treatment of newcomers varying.
 
@@ -44,8 +44,8 @@ priv fn Pair.note(mut p: Pair, who: str, event: Event) {
 
 /// Passes datagrams and time until nothing moves for `span`.
 priv fn Pair.run(mut p: Pair, span: u64) {
-    let client_key = iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
-    let server_key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    let client_key = hex2f_iroh.base.SecretKey.from_bytes(CLIENT_SECRET)
+    let server_key = hex2f_iroh.base.SecretKey.from_bytes(SERVER_SECRET)
     let end = p.now + span
     while p.now < end {
         while p.client.next_transmit(p.now) is .Some(t) { p.wire.push(Parcel { to_server: true, bytes: t.bytes.clone() }) }
@@ -75,7 +75,7 @@ priv fn Pair.run(mut p: Pair, span: u64) {
     server_key.wipe()
 }
 
-priv fn Pair.decide(mut p: Pair, id: u64, key: iroh.base.SecretKey) {
+priv fn Pair.decide(mut p: Pair, id: u64, key: hex2f_iroh.base.SecretKey) {
     if p.server.incoming(id) is .Some(i) {
         p.was_validated = i.validated
         p.offered = i.alpns.clone() ?? []
@@ -184,7 +184,7 @@ test "a client that speaks only another version is told ours" {
     let hello = Vec.filled(1200, 0u8)
     let head: [u8; 24] = [0xc0, 0x0a, 0x0a, 0x0a, 0x0a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0]
     for i in 0..24 { hello[i] = head[i] }
-    let key = iroh.base.SecretKey.from_bytes(SERVER_SECRET)
+    let key = hex2f_iroh.base.SecretKey.from_bytes(SERVER_SECRET)
     server.receive(SECONDS, ip(1, 100), hello, key)
     let short = hello[0..600].to_vec()
     server.receive(SECONDS, ip(1, 100), short, key)
