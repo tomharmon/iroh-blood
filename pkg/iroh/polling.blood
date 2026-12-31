@@ -8,8 +8,9 @@ pub fn Endpoint.watch(e: Endpoint, waker: std.sys.Waker) needs { Iroh } {
         if s.nodes.contains(e.number) {
             s.poll_owners.push(e.number)
             s.poll_wakers.push_linear(waker.share())
+        } else {
+            waker.wake()
         }
-        waker.wake()
     }
 }
 
@@ -161,3 +162,10 @@ pub fn Connection.try_write(c: Connection, id: u64, data: [u8]) -> u64 needs { I
 pub fn Connection.send_stream(c: Connection, id: u64) -> SendStream { SendStream { connection: c, id } }
 
 pub fn Connection.recv_stream(c: Connection, id: u64) -> RecvStream { RecvStream { connection: c, id } }
+
+/// Supplies newly discovered addresses to a pending or established connection.
+pub fn Endpoint.learn(e: Endpoint, address: hex2f_iroh.base.EndpointAddr) needs { Iroh } {
+    Iroh.with { mut s =>
+        let _ = s.stir(e.number) { mut n, now => n.learn(now, address) }
+    }
+}

@@ -15,13 +15,13 @@ pub fn run<R>(body: || -> R fails E) -> R
     scope {
         let supervisor = fork { supervise() }
         defer supervisor.join_ok()
-        defer wind_down()
+        defer shutdown()
         body()?
     }
 }
 
 /// Closes all endpoints, and has the supervisor end once they are gone.
-priv fn wind_down() needs { Iroh } {
+pub fn shutdown() needs { Iroh } {
     Iroh.with { mut s =>
         for e in s.nodes.keys_view().to_vec() { s.close(e) }
         s.is_over = true
@@ -30,7 +30,7 @@ priv fn wind_down() needs { Iroh } {
 }
 
 /// Starts a task for each job, until everything is over.
-priv fn supervise()
+pub fn supervise()
     needs {
         Iroh, Hooks, hex2f_iroh.dns.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls
     }

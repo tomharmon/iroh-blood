@@ -526,6 +526,17 @@ fn Node.found(mut n: Node, id: hex2f_iroh.base.EndpointId, addrs: [hex2f_iroh.ba
     n.tell(.Remote(id))
 }
 
+fn Node.learn(mut n: Node, now: u64, addr: hex2f_iroh.base.EndpointAddr) {
+    n.meet(now, addr.id)
+    let addrs = addr.addrs.to_vec_cloned()
+    n.found(addr.id, addrs)
+    for raw in n.links_of(addr.id) {
+        if n.links.get_view(raw) is .Some(l) && l.nat_authorized && l.is_client {
+            for a in addrs { n.open_path(now, raw, a) }
+        }
+    }
+}
+
 /// Notes that a lookup is over, with what went wrong on the way.
 fn Node.search_over(mut n: Node, now: u64, id: hex2f_iroh.base.EndpointId, errors: Vec<str>) {
     let failed = false
