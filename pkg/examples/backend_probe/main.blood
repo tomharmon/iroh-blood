@@ -1,0 +1,78 @@
+namespace examples.backend_probe
+
+priv const ALPN: str = "interop/1"
+
+/// Exercise the same TLS stream and HTTP reader used by the live relay client.
+priv fn https(port: u16, ca_path: str) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls }
+    fails { std.sys.IoError, tls.Error }
+{
+    let addr = std.sys.SocketAddr.localhost(port)
+    let roots = tls.TrustStore.from_pem(std.sys.Fs.read(ca_path)?)?
+    let client = tls.Client.from_config(tls.ClientConfig {
+        server_name: iroh.net.server_name("127.0.0.1")
+        roots
+    })
+    defer client.close()
+    let deadline = iroh.net.after_ms(5000)
+    let stream = iroh.net.dial_tls([addr], client, deadline) catch {
+        e => {
+            std.sys.Stdio.eprintln("HTTPS handshake: $e")
+            return 1
+        }
+    }
+    let reply = iroh.net.exchange(move stream, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096, deadline) catch {
+        e => {
+            std.sys.Stdio.eprintln("HTTPS exchange: $e")
+            return 1
+        }
+    }
+    if reply.head.status() == 200 && reply.body == b"awslc-probe" { 0 } else { 1 }
+}
+
+pub fn main() -> u8
+    fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.Interrupted,
+            iroh.ReadError, iroh.WriteError, std.sys.IoError, tls.Error }
+{
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        if command == "https" && args.len() == 3 {
+            let port = (try std.num.parse_u64(args[1])).ok() ?? 0
+            if port == 0 || port > 65535 { return 2 }
+            return https(port.to_u16(), args[2])?
+        }
+        iroh.run() {
+            let opts = iroh.Options {
+                alpns: [std.bytes.of_str(ALPN)]
+                binds: [iroh.Bind { addr: iroh.base.IpPort.new(std.sys.SocketAddr.localhost(0)) }]
+                ..iroh.direct_options()
+            }
+            let e = iroh.Endpoint.bind(opts)?
+            defer e.close() ?? ()
+            if command == "serve" {
+                examples.say(examples.show_addr(e.addr()))
+                let .Some(incoming) = e.accept()? else { return 1 }
+                let c = incoming.accept()?
+                let .Some(id) = c.remote_id() else { return 1 }
+                examples.say("accepted $id")
+                let (send, recv) = c.accept_bi()?
+                send.write(recv.read_to_end(1024)?)?
+                send.finish()?
+                let _ = c.wait_closed()?
+                return 0
+            }
+            if command == "connect" && args.len() == 3 {
+                let .Some(to) = examples.parse_addr(args[1..args.len()]) else { return 2 }
+                let c = e.connect(to, std.bytes.of_str(ALPN))?
+                if c.remote_id() != .Some(to.id) { return 1 }
+                let echoed = examples.ask(c, "hex2f-probe")?
+                c.close(0, b"done")
+                if echoed == "hex2f-probe" { return 0 }
+                return 1
+            }
+            examples.say("usage: backend-probe serve | connect ID ADDRESS | https PORT CA_PEM")
+            2
+        }
+    }
+}

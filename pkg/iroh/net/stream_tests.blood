@@ -87,6 +87,22 @@ test "datagrams go from one pair of sockets to another" {
     }
 }
 
+test "stock UDP preserves each datagram including the short last segment" {
+    provide { std.sys.Host } {
+        let a = Udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer a.close()
+        let b = Udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer b.close()
+        let from = std.sys.SocketAddr.localhost(a.port())
+        a.send_lot(std.sys.SocketAddr.localhost(b.port()), b"abcxyz!", 3)
+        let received = std.bytes.Bytes.new()
+        assert b.receive_lot(mut received) == .Some((from, 3))
+        assert b.receive_lot(mut received) == .Some((from, 3))
+        assert b.receive_lot(mut received) == .Some((from, 1))
+        assert received.view_of() == b"abcxyz!"
+    }
+}
+
 test "message heads are read once complete" {
     let text = b"GET /relay HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\n\r\nrest"
     for end in 0..text.len() - 4 { assert HttpHead.read(text[0..end])?.is_none() }

@@ -44,7 +44,7 @@ fn round(client: iroh.Endpoint, server: iroh.base.EndpointAddr, number: u64)
 }
 
 pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
         iroh.run() {
             let server = iroh.Endpoint.bind(examples.setup(ALPN))?
             let client = iroh.Endpoint.bind(examples.setup(""))?

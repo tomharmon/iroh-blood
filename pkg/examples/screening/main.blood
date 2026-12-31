@@ -20,7 +20,7 @@ fn screen(i: iroh.Incoming, attempts: std.sync.Shared<std.sync.Atomic<u64>>)
 }
 
 pub fn main() fails { iroh.BindError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
         let attempts = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move attempts)
         iroh.run() {

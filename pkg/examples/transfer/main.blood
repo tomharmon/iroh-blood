@@ -247,7 +247,7 @@ fn fetch(f: Fetch) -> u8
 }
 
 pub fn main() -> u8 fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
         let command = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
         let code: u8 = 0
         iroh.run() {

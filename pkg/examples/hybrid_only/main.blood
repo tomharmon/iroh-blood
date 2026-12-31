@@ -8,7 +8,7 @@ namespace examples.hybrid_only
 priv const ALPN: str = "iroh-example/hybrid-key-exchange-only/0"
 
 pub fn main() fails { iroh.BindError, iroh.ConnectError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
         iroh.run() {
             let o = examples.setup(ALPN)
             o.quic.key_exchange = .HybridOnly

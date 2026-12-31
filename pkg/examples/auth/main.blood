@@ -75,7 +75,7 @@ fn visit(to: iroh.base.EndpointAddr, password: Option<str>)
 pub fn main() fails { iroh.BindError } {
     let list = std.sync.Shared.new_mutex(Set.new<iroh.base.EndpointId>())
     defer std.sync.Shared.release_mutex(move list)
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, Guests.Listed(list), iroh.Hooks.Bouncer } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, Guests.Listed(list), iroh.Hooks.Bouncer } {
         iroh.run() {
             let o = examples.setup(ECHO)
             o.alpns.push(std.bytes.of_str(AUTH))

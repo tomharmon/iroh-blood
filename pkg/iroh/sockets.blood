@@ -47,11 +47,6 @@ priv linear struct Bound {
     wish: Bind
 }
 
-priv fn ready(move udp: iroh.net.Udp, wish: Bind) -> Bound needs { std.sys.Net } {
-    udp.speed_up()
-    Bound { udp, wish }
-}
-
 linear struct Sockets { all: Vec<Bound> }
 
 /// Binds every socket, or none if a required one fails.
@@ -63,7 +58,7 @@ fn open_sockets(wishes: Vec<Bind>) -> Sockets needs { std.sys.Net } fails { Bind
     let failure: Option<BindError> = .None
     for w in wishes {
         match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-            .Ok(udp) => all.push_linear(ready(move udp, w))
+            .Ok(udp) => all.push_linear(Bound { udp: move udp, wish: w })
             .Err(e) => if w.is_required && failure.is_none() { failure = .Some(.Failed { addr: w.addr, why: "$e" }) }
         }
     }
@@ -88,7 +83,7 @@ fn Sockets.addrs(s: Sockets) -> Vec<iroh.base.IpPort> {
 /// Sends datagrams in their order, each from the socket that suits its destination best. Those that
 /// follow each other to one address, and have one size, leave together; a shorter one can be their last.
 /// `lot` is scratch space, passed in so that it need not be made anew each time.
-fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+fn Sockets.send(s: Sockets, datagrams: Vec<(iroh.base.IpPort, Vec<u8>)>, mut lot: std.bytes.Bytes) needs { std.sys.Net } {
     let at: u64 = 0
     while at < datagrams.len() {
         let to = datagrams[at].0
@@ -195,9 +190,9 @@ fn Sockets.renew(move s: Sockets) -> Sockets needs { std.sys.Net } {
         let w = wishes[i]
         let again = try iroh.net.Udp.bind(ports[i].socket_addr())
         match move again {
-            .Ok(udp) => made.push_linear(ready(move udp, w))
+            .Ok(udp) => made.push_linear(Bound { udp: move udp, wish: w })
             .Err(_) => match move try iroh.net.Udp.bind(w.addr.socket_addr()) {
-                .Ok(udp) => made.push_linear(ready(move udp, w))
+                .Ok(udp) => made.push_linear(Bound { udp: move udp, wish: w })
                 .Err(_) => {}
             }
         }

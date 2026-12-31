@@ -11,5 +11,6 @@ Package {
         Dep { name: "iroh.dns", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
         Dep { name: "iroh.relay", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

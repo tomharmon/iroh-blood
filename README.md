@@ -11,8 +11,8 @@ needs from its companion crates. It speaks the same protocols: endpoints in Bloo
 each other, over the same relays and with the same address lookup.
 
 > **Not for production.** Blood itself is pre-alpha, its cryptography and TLS packages are unaudited, and
-> so is what this port adds to them: its own QUIC implementation and its own ML-KEM-768. That is why
-> programs have to say `tls.Unaudited`.
+> so is what this port adds to them: its own QUIC implementation and its own ML-KEM-768. This
+> experiment uses AWS-LC for HTTPS and relay TLS. It does not replace the peer QUIC crypto.
 
 ## A first program
 
@@ -29,7 +29,7 @@ fn echo(c: iroh.Connection) needs { iroh.Iroh, std.sys.Poll } fails { iroh.Conne
 }
 
 pub fn main() fails { iroh.BindError, iroh.ConnectError, iroh.ConnectionError, iroh.WriteError, iroh.ReadError, std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, iroh.dns.Dns.Live, iroh.Iroh.Live, iroh.Hooks.Open } {
         iroh.run() {
             let alpn = std.bytes.of_str(ALPN)
             let server = iroh.Endpoint.bind(iroh.Options { alpns: [alpn.clone()], ..iroh.direct_options() })?
@@ -65,24 +65,15 @@ Everything that touches the outside world comes in by the `provide` block, so te
 
 ## Using it
 
-Needs Blood 0.0.28, and for now a standard library of its own: Blood's cannot yet move many datagrams at
-once, which is most of what makes bulk transfers fast. [`std/build.sh`](std/build.sh) fetches the source of
-Blood 0.0.28, applies [a small patch](std/many-datagrams.patch) and builds the library. The Blood you have
-installed stays as it is. The patch is written in Blood, in the way the library makes its other
-system calls, and the port itself has no foreign code.
-
-```sh
-sh std/build.sh                                 # needs git; on Windows, run it in Git Bash
-export BLOOD_STD_STORE="$PWD/std/store"         # on Windows, use the path that the script prints
-```
-
-Without `BLOOD_STD_STORE`, Blood refuses `iroh.net` for calls it does not know, such as
-`std.sys.Net.set_buffer_sizes`. Programs that use iroh need it set when they are built, not when they run.
+This experiment builds with stock Blood 0.0.29 and no `BLOOD_STD_STORE` override. UDP sends and
+receives each datagram separately. This preserves semantics but does not retain the original Linux
+batching performance. The earlier stdlib patch is not used by this branch.
 
 In a workspace, copy `pkg/iroh` into yours and list it with its six subfolders as
 members, the way `workspace.blood` does here.
 
-To fetch it from Git, set `BLOOD_STD_STORE` as above. A package has to approve what the parts of iroh may do:
+A package has to approve what the parts of iroh may do. To use AWS-LC for its `tls.Tls` service,
+add this dependency and provide both AWS-LC layers as shown above:
 
 ```blood
 Package {
@@ -92,6 +83,7 @@ Package {
         Dep { name: "iroh", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env], source: .Git { url: "URL", rev: "REV", path: "pkg/iroh" } }
         Dep { name: "iroh.dns", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Env], source: .Git { url: "URL", rev: "REV", path: "pkg/iroh/dns" } }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [
         Grant { via: ["iroh", "iroh.base"], source: .Git { url: "URL", path: "pkg/iroh/base" }, caps: [.Random] }
@@ -123,6 +115,7 @@ are plain values that name a part of it, and can be copied freely.
 
 ## Speed
 
+Historical results from the original port, not measurements of this branch.
 Compared with upstream 1.7.0 on Linux, server and client in a container each with two cores and 512 MB,
 on one machine. Medians of five runs.
 
@@ -203,13 +196,32 @@ Simpler than upstream:
 
 ## Working on it
 
-With `BLOOD_STD_STORE` set as above:
+With stock Blood 0.0.29:
 
 ```sh
 blood test     # everything, without the Internet
 blood check
 blood lint
 ```
+
+### Backend and wire interoperability probe
+
+```sh
+blood build examples.backend_probe.main -o /tmp/hex2f-backend-probe
+node tools/check-backend.mjs /tmp/hex2f-backend-probe /path/to/iroh-interop
+```
+
+The harness uses the [biroh Rust Iroh 1.7.0 test peer](https://github.com/DwieDave/biroh/tree/885357ad35f800def2999a58cc72c19810da15c3/pkg/iroh/interop)
+and runs on loopback only. It checks HTTPS acceptance with a pinned test CA and rejection with
+an unrelated CA, then checks direct QUIC with the Rust peer in both roles. The QUIC probe tests
+the existing raw-public-key handshake; it does not exercise AWS-LC for QUIC, a relay, or NAT traversal.
+
+### What remains for peer QUIC
+
+Provide a separate backend for the crypto used by the QUIC engine. Blood 0.0.29's `crypto.awslc`
+can supply Ed25519, HMAC, and AES-GCM. Its public service does not expose all the QUIC operations:
+header protection, ChaCha20-Poly1305, and X25519/ML-KEM key exchange still need a backend.
+Do not infer that the peer path uses AWS-LC just because the examples supply `tls.awslc.Live`.
 
 ## License
 
