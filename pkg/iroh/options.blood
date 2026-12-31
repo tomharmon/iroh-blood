@@ -92,6 +92,8 @@ pub struct Options {
     pub retry_lifetime: u64 = 15_000_000
     /// How to pick the path to use among those that are open.
     pub path_policy: PathPolicy = PathPolicy {}
+    /// Wait for the application to authorize each peer before sharing local NAT candidates.
+    pub authorize_nat: bool = false
 }
 
 /// Everything as number 0 runs it: relays, and address lookup by DNS and pkarr.

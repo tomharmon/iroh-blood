@@ -25,6 +25,64 @@ fn echo_stream(send: SendStream, recv: RecvStream) needs { Iroh, std.sys.Poll } 
 
 enum StreamTrouble { Read(ReadError), Write(WriteError) }
 
+test "a shared poller drives an authenticated stream without blocking operations" {
+    let complete = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
+        run() {
+            let server = Endpoint.bind(loopback_options("poll"))?
+            let client = Endpoint.bind(loopback_options("poll"))?
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller) ?? ()
+            let token = std.sys.Token { raw: 1 }
+            let wake = poller.waker(token)?
+            defer wake.release()
+            server.watch(wake)
+            client.watch(wake)
+            assert server.try_accept().is_none()
+            let pending = client.start_dial(local_addr(server), ConnectOptions { alpns: [b"poll".to_vec()] })?
+            let sent: Option<Connection> = .None
+            let received: Option<Connection> = .None
+            let stream: Option<u64> = .None
+            let ready: Vec<std.sys.PollEvent> = []
+            let until = std.sys.Clock.now() + 5_000_000_000u64
+            let body: Vec<u8> = []
+            let eof = false
+            let took: Option<u64> = .None
+            while std.sys.Clock.now() < until && !eof {
+                if sent.is_none() { sent = pending.poll()? }
+                if received.is_none() && server.try_accept() is .Some(incoming) {
+                    received = .Some(incoming.start(.None)?.early())
+                }
+                if sent is .Some(c) && c.is_established() && stream.is_none() {
+                    assert c.remote_id() == .Some(server.id())
+                    let .Some(id) = c.try_open_bi() else { break }
+                    assert c.writable(id)
+                    assert !c.readable(id)
+                    assert c.try_write(id, b"hello")? == 5
+                    c.send_stream(id).finish()?
+                    stream = .Some(id)
+                }
+                if received is .Some(c) && c.is_established() {
+                    assert c.remote_id() == .Some(client.id())
+                    if took.is_none() { took = c.try_accept_bi() }
+                    if took is .Some(id) && c.readable(id) {
+                        assert stream == .Some(id)
+                        match move c.try_read(id, 5) {
+                            .Data(bytes) => { for byte in bytes { body.push(byte) }; continue }
+                            .Finished => { eof = true; break }
+                            _ => {}
+                        }
+                    }
+                }
+                ready.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000u64))?
+                assert ready.any { event => event.token.raw == token.raw }
+            }
+            eof && body == b"hello".to_vec()
+        }
+    }
+    assert complete
+}
+
 test "two endpoints talk over loopback" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, hex2f_iroh.dns.Dns.Live, Iroh.Live, Hooks.Open } {
         run() {

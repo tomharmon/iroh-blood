@@ -42,6 +42,7 @@ pub fn Endpoint.bind_as(key: hex2f_iroh.base.SecretKey, options: Options) -> End
                     has_lookup: !options.lookups.is_empty(), has_ip: !bound.is_empty(), has_relays: !(options.relays is .Off)
                     custom: options.transports.clone(), remembered_servers: options.remembered_servers
                     max_waiting: options.max_waiting, retry_lifetime: options.retry_lifetime
+                    authorize_nat: options.authorize_nat
                 })
                 number = s.add(move node, new_seat(options, relays, bound), key.duplicate(), move sockets)
                 // Whoever asks right away should at least hear of this machine's own addresses.
@@ -196,37 +197,17 @@ pub fn Endpoint.connect(e: Endpoint, to: hex2f_iroh.base.EndpointAddr, alpn: [u8
 pub fn Endpoint.dial(e: Endpoint, to: hex2f_iroh.base.EndpointAddr, how: ConnectOptions) -> Dialing
     needs { Iroh, Hooks, std.sys.Poll } fails { ConnectError }
 {
-    if how.alpns.is_empty() || how.alpns.any({ a => a.is_empty() }) { fail .NoProtocol }
-    if !Hooks.before_connect(e, to, how.alpns) { fail .Rejected }
-    if to.id == e.id { fail .Oneself }
-    let is_open = false
-    Iroh.with { mut s => is_open = s.on_node(e.number) { mut n, now => if !n.is_closing { n.seek(now, to) } } }
-    if !is_open { fail .EndpointClosed }
-    let failure: Option<ConnectError> = .None
-    let conn: Option<hex2f_iroh.quic.ConnId> = .None
+    let pending = e.start_dial(to, how)?
+    let out: Result<Option<Connection>, ConnectError> = .Ok(.None)
     let _ = wait_until(e.number, .Remote(to.id), .None) { mut s =>
-        failure = .Some(.EndpointClosed)
-        let settled = true
-        let _ = s.stir(e.number) { mut n, now =>
-            if n.is_closing { return }
-            match n.standing(to.id) {
-                .Sought => {
-                    settled = false
-                    failure = .None
-                }
-                .Lost(why) => { failure = .Some(.NoAddress(why.clone())) }
-                .Reachable => {
-                    failure = .None
-                    let quic: Option<hex2f_iroh.quic.QuicConfig> = if how.quic is .Some(q) { .Some(sane(q)) } else { .None }
-                    conn = .Some(n.dial(now, to.id, how.alpns, quic))
-                }
-            }
-        }
-        settled
+        out = s.poll_dial(pending)
+        !(out is .Ok(.None))
     } catch { Interrupted {} => fail .Interrupted }
-    if failure is .Some(f) { fail f.clone() }
-    let .Some(id) = conn else { fail .EndpointClosed }
-    Dialing { connection: Connection { endpoint: e, id } }
+    match move out {
+        .Ok(.Some(connection)) => Dialing { connection }
+        .Ok(.None) => fail .EndpointClosed
+        .Err(err) => fail err.clone()
+    }
 }
 
 /// A connection attempt of ours.
@@ -262,20 +243,13 @@ fn Connection.settle(c: Connection) -> Connection needs { Iroh, Hooks, std.sys.P
 
 /// Waits for the next connection attempt. `.None` once the endpoint is closed.
 pub fn Endpoint.accept(e: Endpoint) -> Option<Incoming> needs { Iroh, std.sys.Poll } fails { Interrupted } {
-    let out: Option<u64> = .None
+    let out: Option<Incoming> = .None
     let _ = wait_until(e.number, .Endpoint, .None) { mut s =>
-        let is_closed = true
-        let _ = s.on_node(e.number) { mut n, _ =>
-            is_closed = n.is_closing
-            // Some may have given up waiting.
-            while out.is_none() && !n.visitors.is_empty() {
-                let next = n.visitors.pop_front()
-                if next is .Some(v) { if n.quic.incoming(v).is_some() { out = .Some(v) } }
-            }
-        }
+        let (incoming, is_closed) = s.take_incoming(e)
+        out = incoming
         out.is_some() || is_closed
     }?
-    if out is .Some(id) { .Some(Incoming { endpoint: e, id }) } else { .None }
+    out
 }
 
 /// Someone who wants to connect. Decide within 30 seconds, or they are ignored.

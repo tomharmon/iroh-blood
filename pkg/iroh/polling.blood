@@ -1,0 +1,163 @@
+namespace hex2f_iroh
+
+/// Wakes an external poll loop when endpoint state changes. The caller chooses a token distinct
+/// from its own wake signals and socket tokens. Replacing or closing the endpoint releases it.
+pub fn Endpoint.watch(e: Endpoint, waker: std.sys.Waker) needs { Iroh } {
+    Iroh.with { mut s =>
+        s.detach_poller(e.number)
+        if s.nodes.contains(e.number) {
+            s.poll_owners.push(e.number)
+            s.poll_wakers.push_linear(waker.share())
+        }
+        waker.wake()
+    }
+}
+
+fn State.wake_poller(s: State, endpoint: u64) {
+    for i in 0..s.poll_owners.len() {
+        if s.poll_owners[i] == endpoint { s.poll_wakers.view_linear()[i].wake(); return }
+    }
+}
+
+fn State.detach_poller(mut s: State, endpoint: u64) {
+    for i in 0..s.poll_owners.len() {
+        if s.poll_owners[i] != endpoint { continue }
+        let _ = s.poll_owners.swap_remove(i) catch { NotFound => return }
+        let waker = s.poll_wakers.swap_remove(i) catch { NotFound => return }
+        waker.release()
+        return
+    }
+}
+
+/// A dial whose address lookup can progress without blocking the caller's event loop.
+pub struct PendingDial {
+    priv endpoint: Endpoint
+    priv peer: hex2f_iroh.base.EndpointId
+    priv options: ConnectOptions
+}
+
+pub fn Endpoint.start_dial(e: Endpoint, to: hex2f_iroh.base.EndpointAddr, how: ConnectOptions) -> PendingDial
+    needs { Iroh, Hooks } fails { ConnectError }
+{
+    if how.alpns.is_empty() || how.alpns.any({ a => a.is_empty() }) { fail .NoProtocol }
+    if !Hooks.before_connect(e, to, how.alpns) { fail .Rejected }
+    if to.id == e.id { fail .Oneself }
+    let open = false
+    Iroh.with { mut s =>
+        let _ = s.on_node(e.number) { mut n, now =>
+            if !n.is_closing {
+                n.seek(now, to)
+                open = true
+            }
+        }
+    }
+    if !open { fail .EndpointClosed }
+    PendingDial { endpoint: e, peer: to.id, options: how.clone() }
+}
+
+/// Takes the connection once an address is available. Stop polling this dial after success.
+pub fn PendingDial.poll(d: PendingDial) -> Option<Connection> needs { Iroh } fails { ConnectError } {
+    let out: Result<Option<Connection>, ConnectError> = .Ok(.None)
+    Iroh.with { mut s => out = s.poll_dial(d) }
+    match move out { .Ok(c) => c, .Err(e) => fail e.clone() }
+}
+
+fn State.poll_dial(mut s: State, d: PendingDial) -> Result<Option<Connection>, ConnectError> {
+    let e = d.endpoint
+    let out: Result<Option<Connection>, ConnectError> = .Err(.EndpointClosed)
+    let _ = s.stir(e.number) { mut n, now =>
+        if n.is_closing { return }
+        match n.standing(d.peer) {
+            .Sought => { out = .Ok(.None) }
+            .Lost(why) => { out = .Err(.NoAddress(why.clone())) }
+            .Reachable => {
+                let quic: Option<hex2f_iroh.quic.QuicConfig> = if d.options.quic is .Some(q) { .Some(sane(q)) } else { .None }
+                let id = n.dial(now, d.peer, d.options.alpns, quic)
+                out = .Ok(.Some(Connection { endpoint: e, id }))
+            }
+        }
+    }
+    out
+}
+
+/// Takes one incoming connection attempt without waiting for the next packet.
+pub fn Endpoint.try_accept(e: Endpoint) -> Option<Incoming> needs { Iroh } {
+    let out: Option<Incoming> = .None
+    Iroh.with { mut s => out = s.take_incoming(e).0 }
+    out
+}
+
+fn State.take_incoming(mut s: State, e: Endpoint) -> (Option<Incoming>, bool) {
+    let out: Option<Incoming> = .None
+    let closed = true
+    let _ = s.on_node(e.number) { mut n, _ =>
+        closed = n.is_closing
+        if closed { return }
+        while out.is_none() && !n.visitors.is_empty() {
+            if n.visitors.pop_front() is .Some(v) {
+                if n.quic.incoming(v).is_some() { out = .Some(Incoming { endpoint: e, id: v }) }
+            }
+        }
+    }
+    (out, closed)
+}
+
+/// True only after the peer identity has been authenticated.
+pub fn Connection.is_established(c: Connection) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.was_established() } }
+    out
+}
+
+pub fn Connection.try_open_bi(c: Connection) -> Option<u64> needs { Iroh } {
+    let out: Option<u64> = .None
+    Iroh.with { mut s => { let _ = s.work(c) { mut q, _ => out = q.streams.open(.Bi) } } }
+    out
+}
+
+pub fn Connection.try_accept_bi(c: Connection) -> Option<u64> needs { Iroh } {
+    let out: Option<u64> = .None
+    Iroh.with { mut s =>
+        let _ = s.on_node(c.endpoint.number) { mut n, _ =>
+            let _ = n.quic.with(c.id) { mut q => out = q.streams.accept(.Bi) }
+        }
+    }
+    out
+}
+
+pub fn Connection.readable(c: Connection, id: u64) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.streams.readable(id) } }
+    out
+}
+
+pub fn Connection.writable(c: Connection, id: u64) -> bool needs { Iroh } {
+    let out = false
+    Iroh.with { mut s => if s.connection(c) is .Some(q) { out = q.streams.writable(id) } }
+    out
+}
+
+/// Reads up to `max` bytes without waiting, including the distinction between backpressure and EOF.
+pub fn Connection.try_read(c: Connection, id: u64, max: u64) -> hex2f_iroh.quic.ReadOutcome needs { Iroh } {
+    let out: hex2f_iroh.quic.ReadOutcome = .Closed
+    Iroh.with { mut s =>
+        let _ = s.on_node(c.endpoint.number) { mut n, _ =>
+            let _ = n.quic.with(c.id) { mut q => out = q.streams.read(id, max) }
+        }
+        if out is .Data(_) { s.ring(c.endpoint.number, .Driver) }
+    }
+    out
+}
+
+/// Writes at most what fits in the QUIC send window, without buffering in the adapter.
+pub fn Connection.try_write(c: Connection, id: u64, data: [u8]) -> u64 needs { Iroh } fails { hex2f_iroh.quic.WriteError } {
+    let out: Result<u64, hex2f_iroh.quic.WriteError> = .Err(.Closed)
+    Iroh.with { mut s =>
+        let _ = s.work(c) { mut q, _ => out = try q.streams.write(id, data) }
+    }
+    match out { .Ok(n) => n, .Err(e) => fail e }
+}
+
+pub fn Connection.send_stream(c: Connection, id: u64) -> SendStream { SendStream { connection: c, id } }
+
+pub fn Connection.recv_stream(c: Connection, id: u64) -> RecvStream { RecvStream { connection: c, id } }

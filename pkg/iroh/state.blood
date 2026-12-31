@@ -84,6 +84,8 @@ pub struct State {
     priv bells: hex2f_iroh.net.Bells
     priv waiting: Map<Spot, Vec<u64>>
     priv spots: Map<u64, Spot>
+    priv poll_owners: Vec<u64>
+    priv poll_wakers: Vec<std.sys.Waker>
     /// Things under way that end when their endpoint closes.
     errands: Set<u64>
     jobs: std.VecDeque<Job>
@@ -97,16 +99,18 @@ fn new_state() -> State {
     State {
         next: 1, nodes: Map.new(), seats: Map.new(), keys: Vec.new_linear<hex2f_iroh.base.SecretKey>(), key_owners: []
         sockets: Vec.new_linear<Sockets>(), socket_owners: [], bells: hex2f_iroh.net.Bells.new(), waiting: Map.new(), spots: Map.new()
+        poll_owners: [], poll_wakers: Vec.new_linear<std.sys.Waker>()
         errands: Set.new(), jobs: std.VecDeque.new(), new_jobs: 0, is_over: false
     }
 }
 
 fn drop_state(move s: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Net } {
     s.release_mutex_with { move st =>
-        let State { keys, sockets, bells, .. } = move st
+        let State { keys, sockets, bells, poll_wakers, .. } = move st
         keys.drain_with { move k => k.wipe() }
         sockets.drain_with { move x => x.close() }
         bells.close()
+        poll_wakers.drain_with { move w => w.release() }
     }
 }
 
@@ -164,6 +168,8 @@ fn State.take_sockets(mut s: State, endpoint: u64) -> Option<Sockets> {
 fn State.remove(mut s: State, endpoint: u64) {
     let _ = s.nodes.remove(endpoint)
     let _ = s.seats.remove(endpoint)
+    s.wake_poller(endpoint)
+    s.detach_poller(endpoint)
     for i in 0..s.key_owners.len() {
         if s.key_owners[i] != endpoint { continue }
         let _ = s.key_owners.swap_remove(i) catch { NotFound => break }
@@ -241,6 +247,9 @@ fn State.unhang(mut s: State, bell: u64) {
 
 /// Wakes those who wait at a topic.
 fn State.ring(mut s: State, endpoint: u64, topic: Topic) {
+    if topic is .Endpoint | .Connection(_) | .Stream { .. } | .Whole(_) | .Remote(_) | .Relay(_) {
+        s.wake_poller(endpoint)
+    }
     if topic is .Whole(connection) {
         for spot in s.waiting.keys_view().to_vec() {
             if spot.endpoint != endpoint { continue }

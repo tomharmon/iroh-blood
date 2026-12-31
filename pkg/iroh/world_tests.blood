@@ -270,6 +270,22 @@ test "NATs give way to a direct path, and the relay stays in reserve" {
     must(p.len() == 2 && p[0] == .Ip(w.hosts[1].outside) && p[1].is_relay(), "wrong paths")
 }
 
+test "a relayed peer receives NAT candidates only after application authorization" {
+    let (w, c) = relayed_pair(.Restricted, .Restricted)?
+    w.on(0) { mut n, _ => n.authorize_nat = true }
+    w.on(1) { mut n, _ => n.authorize_nat = true }
+    w.run(3_000_000)
+    let back = w.hosts[1].accepted[0]
+    must(w.is_up(0, c) && w.is_up(1, back), "not connected")
+    assert !w.is_direct(0, c) && !w.is_direct(1, back)
+    let assert .Some(client) = w.hosts[0].node.quic.get(c)
+    assert client.remote_nat_addresses().is_empty()
+    w.on(0) { mut n, now => n.authorize_nat(now, c) }
+    w.on(1) { mut n, now => n.authorize_nat(now, back) }
+    w.run(3_000_000)
+    assert w.is_direct(0, c) && w.is_direct(1, back)
+}
+
 test "through a symmetric NAT and an open one there is a way" {
     let (w, c) = relayed_pair(.Symmetric, .Open)?
     w.run(3_000_000)

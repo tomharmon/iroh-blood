@@ -586,6 +586,19 @@ pub fn Streams.read(mut s: Streams, id: u64, max: u64) -> ReadOutcome {
     .Data(move out)
 }
 
+/// Whether a read would return bytes, EOF, or a reset rather than waiting for more data.
+pub fn Streams.readable(s: Streams, id: u64) -> bool {
+    let .Some(v) = s.receiving.get_view(id) else { return false }
+    !v.stopped.is_some() && (v.reset.is_some() || v.size == .Some(v.data.taken) || v.data.chunks.contains(v.data.read_at))
+}
+
+/// Whether a previously blocked writer can make progress or learn that the peer stopped reading.
+pub fn Streams.writable(s: Streams, id: u64) -> bool {
+    let .Some(v) = s.sending.get_view(id) else { return true }
+    v.stopped.is_some() || v.fin || v.reset.is_some() ||
+        (s.sent_out < s.max_out && s.unacked < s.limits.send_window && v.buffer.end() < v.max)
+}
+
 /// How far a stream has come, without reading any of it.
 @derive(Copy, Eq, Show)
 pub enum Arrival {

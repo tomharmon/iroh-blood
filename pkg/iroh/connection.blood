@@ -52,6 +52,13 @@ pub fn Connection.endpoint(c: Connection) -> Endpoint { c.endpoint }
 /// A number that no other connection of the endpoint ever has.
 pub fn Connection.number(c: Connection) -> u64 { c.id.raw }
 
+/// Allows local NAT candidates to be shared on this established connection.
+pub fn Connection.authorize_nat(c: Connection) needs { Iroh } {
+    Iroh.with { mut s =>
+        let _ = s.stir(c.endpoint.number) { mut n, now => n.authorize_nat(now, c.id) }
+    }
+}
+
 /// Who is on the other side. `.None` only before the handshake is done.
 pub fn Connection.remote_id(c: Connection) -> Option<hex2f_iroh.base.EndpointId> needs { Iroh } {
     let out: Option<hex2f_iroh.base.EndpointId> = .None

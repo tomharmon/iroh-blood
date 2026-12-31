@@ -87,6 +87,7 @@ priv struct Punch {
 priv struct Link {
     peer: hex2f_iroh.base.EndpointId
     is_client: bool
+    nat_authorized: bool
     paths: std.OrderedMap<u32, hex2f_iroh.base.TransportAddr>
     /// Paths that are closed but still have numbers to report.
     past: Map<u32, hex2f_iroh.base.TransportAddr>
@@ -141,6 +142,7 @@ struct NodeOptions {
     remembered_servers: u64 = 256
     max_waiting: u64 = 4096
     retry_lifetime: u64 = 15_000_000
+    authorize_nat: bool = false
 }
 
 struct Node {
@@ -157,6 +159,7 @@ struct Node {
     has_lookup: bool
     has_ip: bool
     has_relays: bool
+    authorize_nat: bool
     /// Datagrams for the network, and for each custom transport.
     udp: std.VecDeque<(hex2f_iroh.base.IpPort, Vec<u8>)>
     custom: Map<u64, std.VecDeque<(hex2f_iroh.base.CustomAddr, Vec<u8>)>>
@@ -196,7 +199,7 @@ fn Node.new(o: NodeOptions) -> Node {
     Node {
         id: o.id, quic: hex2f_iroh.quic.Endpoint.new(hex2f_iroh.quic.EndpointOptions { config: o.quic.clone(), alpns: o.alpns.clone(), seed: o.seed, remembered_servers: o.remembered_servers, max_waiting: o.max_waiting, retry_lifetime: o.retry_lifetime })
         places: Places.new(), remotes: Map.new(), links: Map.new(), soundings: Map.new(), direct: [], home: .None, lines: Map.new()
-        policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays
+        policy: o.policy.clone(), has_lookup: o.has_lookup, has_ip: o.has_ip, has_relays: o.has_relays, authorize_nat: o.authorize_nat
         udp: std.VecDeque.new(), custom: move custom, custom_addrs: Map.new(), visitors: std.VecDeque.new(), alarms: std.BTreeMap.new(), news: [], errands: []
         network: 0, key_log: [], is_closing: false, metrics: Metrics {}
     }
@@ -613,7 +616,7 @@ priv fn Node.enter(mut n: Node, now: u64, id: hex2f_iroh.quic.ConnId) {
     let open = c.paths().filter { p => !p.abandoned }.map { p => p.id }
     n.meet(now, peer)
     n.links.insert(id.raw, Link {
-        peer, is_client, paths: std.OrderedMap.new(), past: Map.new(), selected: .None, was_direct: false
+        peer, is_client, nat_authorized: !n.authorize_nat, paths: std.OrderedMap.new(), past: Map.new(), selected: .None, was_direct: false
         log: PathLog { first: 0, events: std.VecDeque.new() }
     })
     n.metrics.connections_opened += 1
@@ -896,6 +899,8 @@ priv fn Node.open_path(mut n: Node, now: u64, raw: u64, addr: hex2f_iroh.base.Tr
 
 /// Tells a connection which addresses of ours the other side may try.
 priv fn Node.offer_addresses(mut n: Node, id: hex2f_iroh.quic.ConnId) {
+    let .Some(link) = n.links.get_view(id.raw) else { return }
+    if !link.nat_authorized { return }
     let ours = n.direct.map { d => d.addr }
     let _ = n.quic.with(id) { mut c =>
         let offered = c.local_nat_addresses()
@@ -934,7 +939,7 @@ priv fn Node.punch(mut n: Node, now: u64, id: hex2f_iroh.base.EndpointId) {
     // One connection does it for all, and only clients can.
     let chosen: Option<u64> = .None
     for link in n.links_of(id) {
-        if n.links.get_view(link) is .Some(l) { if l.is_client && chosen.is_none() { chosen = .Some(link) } }
+        if n.links.get_view(link) is .Some(l) { if l.is_client && l.nat_authorized && chosen.is_none() { chosen = .Some(link) } }
     }
     let .Some(raw) = chosen else { return }
     let conn = hex2f_iroh.quic.ConnId { raw }
@@ -958,6 +963,15 @@ priv fn Node.punch(mut n: Node, now: u64, id: hex2f_iroh.base.EndpointId) {
     let _ = n.quic.with(conn) { mut c => started = (try c.start_nat_round(now)).is_ok() }
     if !started { return }
     let _ = n.remotes.modify(id) { mut r => r.last_punch = .Some(Punch { at: now, ours: ours.clone(), theirs: theirs.clone() }) }
+}
+
+fn Node.authorize_nat(mut n: Node, now: u64, id: hex2f_iroh.quic.ConnId) {
+    let .Some(link) = n.links.get_view(id.raw) else { return }
+    if link.nat_authorized { return }
+    let peer = link.peer
+    let _ = n.links.modify(id.raw) { mut l => l.nat_authorized = true }
+    n.offer_addresses(id)
+    n.punch(now, peer)
 }
 
 /// Reacts to the device having moved to another network. If `is_major`, our addresses may be gone.
